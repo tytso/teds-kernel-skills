@@ -1,11 +1,11 @@
 # Token Usage Plugin for Antigravity
 
-Displays the total number of tokens consumed, every model used in the current
-Antigravity conversation (including spawned subagents), and the remaining
-5-hour and weekly rolling account quota — in chat, as an interactive **side
-panel** (`aux_pane`) in the Antigravity App, and as a pinned **Artifacts-tab
-side-panel dashboard** (`token_usage.md`) on `antigravity.google.com` Remote
-Control / headless `agy`.
+Displays the total number of tokens consumed, estimated API-equivalent USD
+cost (with cache savings), every model used in the current Antigravity
+conversation (including spawned subagents), and the remaining 5-hour and weekly
+rolling account quota — in chat, as an interactive **side panel** (`aux_pane`)
+in the Antigravity App, and as a pinned **Artifacts-tab side-panel dashboard**
+(`token_usage.md`) on `antigravity.google.com` Remote Control / headless `agy`.
 
 ## Features
 
@@ -23,7 +23,14 @@ Control / headless `agy`.
   panel in the **Artifacts** tab.
 - **Per-model breakdown**: Lists every model identifier invoked in the
   conversation along with call count, uncached input tokens, cache read tokens,
-  optional cache write tokens, output tokens, total tokens, and cache hit rate.
+  optional cache write tokens, output tokens, total tokens, cache hit rate, and
+  estimated API-equivalent USD cost.
+- **API-equivalent cost & cache savings**: Computes per-step, per-model,
+  subagent, and combined USD cost (supporting time-phased rates and placeholder
+  ID resolution) using the bundled `scripts/pricing_catalog.json` (USD per 1M
+  tokens). Reports estimated cache read savings and marks partial totals with
+  `+` when any model is unpriced (unknown models are never given placeholder
+  prices). Escapes `$` as `\$` in Markdown/Artifacts output for KaTeX safety.
 - **Exact Antigravity token accounting**: Treats `input_tokens` (uncached) and
   `cache_read_tokens` as disjoint counts (`total = input + cache_read + cache_write + output`),
   with optional `thinking_tokens` shown for reference without double-counting.
@@ -101,6 +108,9 @@ python3 scripts/token_usage.py --no-quota --no-subagents
 # Override the active model's maximum context window size (tokens)
 python3 scripts/token_usage.py --max-context-tokens 256000
 
+# Override bundled USD-per-1M-tokens rates with a custom pricing catalog
+python3 scripts/token_usage.py --pricing-file /path/to/pricing-catalog.json
+
 # All conversations active in the last 24 hours (default)
 python3 scripts/token_usage.py --all
 
@@ -113,10 +123,10 @@ python3 scripts/token_usage.py --all --hours 5h --format text
 
 ### 4. Optional `agy` CLI Live Status Line
 
-Display live token, context window (`Ctx: <used>/<max> (<pct>%)`), and model
-usage in the `agy` terminal status bar (does **not** invoke `agy usage --json`
-on status-line refresh ticks; reads `context_window.context_window_size` from
-stdin when provided):
+Display live token, estimated cost (`Cost: $0.45`), context window
+(`Ctx: <used>/<max> (<pct>%)`), and model usage in the `agy` terminal status
+bar (does **not** invoke `agy usage --json` on status-line refresh ticks; reads
+`context_window.context_window_size` from stdin when provided):
 
 ```text
 /statusline /path/to/token-usage/scripts/statusline.py
@@ -157,9 +167,9 @@ agy plugin install /path/to/token-usage
 
 If `token-usage_token-usage-mcp` was already running from an earlier version,
 restart it from **MCP Servers** settings (or restart Antigravity) so the host
-picks up `v1.2.0` (`format: "artifact"`, `resources`, and the `aux_pane`
-entrypoint). You can also ask the running language server to restart just this
-server:
+picks up `v1.3.0` (cost tracking, `format: "artifact"`, `resources`, and the
+`aux_pane` entrypoint). You can also ask the running language server to restart
+just this server:
 
 ```bash
 curl -sf -H "Content-Type: application/json" \
@@ -183,3 +193,12 @@ agy plugin validate --strict /path/to/token-usage
 - Set `TOKEN_USAGE_MODEL_CONTEXT_LIMITS` to a JSON object mapping model IDs or
   prefixes to positive integers (e.g., `{"my-model": 512000}`) to override
   built-in context window limits.
+- Set `TOKEN_USAGE_PRICING_FILE` to a JSON pricing catalog path (or pass
+  `--pricing-file`) to override or extend `scripts/pricing_catalog.json`.
+- Set `TOKEN_USAGE_MODEL_PRICING` to a JSON object mapping model IDs or prefixes
+  to `{"input": ..., "cache": ..., "output": ..., "cache_write": ...}` rates
+  (USD per 1M tokens) to override catalog rates (`TOKEN_USAGE_MODEL_PRICING` >
+  `--pricing-file` > `TOKEN_USAGE_PRICING_FILE` > bundled catalog).
+- Costs are API-equivalent USD estimates derived from token counts and do not
+  represent subscription quota drawdowns. Thinking tokens are included in
+  `output_tokens` and are never double-counted.

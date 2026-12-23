@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Parse Antigravity conversation transcripts and report token/model usage.
+"""Parse Antigravity conversation transcripts and report token/model/cost usage.
 
 Zero-dependency Python 3 (3.9+) module and CLI that computes uncached input,
-cache read, optional cache write, output, thinking (informational), and total
-tokens consumed per model for an Antigravity conversation, including any
-spawned subagents whose transcripts are accessible.
+cache read, optional cache write, output, thinking (informational), total
+tokens, and API-equivalent USD cost (with cache savings and unpriced tracking)
+per model for an Antigravity conversation, including any spawned subagents
+whose transcripts are accessible.
 """
 
 from __future__ import annotations
@@ -63,6 +64,15 @@ BUCKET_DURATIONS: Dict[str, timedelta] = {
 PBTXT_TITLE_RE = re.compile(r'(?:^|\s)title\s*:\s*"((?:[^"\\]|\\.)*)"')
 
 CONTEXT_WARNING_PERCENT = 80.0
+
+DEFAULT_PRICING_CATALOG_PATH = Path(__file__).resolve().parent / "pricing_catalog.json"
+MODEL_PRICING_MAX_RATE = 10_000.0
+_PROVIDER_PREFIXES = ("models/", "google/", "anthropic/", "openai/")
+_SAFE_DATE_SUFFIX_RE = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+_SAFE_PREVIEW_DATE_SUFFIX_RE = re.compile(r"-preview-\d{2}-\d{2}$")
+_SAFE_VERSION_SUFFIX_RE = re.compile(r"-(?:00[1-9]|latest)$")
+_SAFE_EFFORT_SUFFIX_RE = re.compile(r"-(?:xhigh|high|medium|low|max)$")
+_BUILTIN_PRICING_CATALOG_CACHE: Optional[Dict[str, Any]] = None
 
 # Known model maximum context window sizes (tokens), ordered specific-before-general.
 MODEL_MAX_CONTEXT_PREFIXES: Tuple[Tuple[str, int], ...] = (
@@ -162,6 +172,456 @@ def resolve_model_max_context(
             return limit, "known_model_table"
 
     return None, None
+
+
+def _parse_pricing_rate(value: Any) -> Optional[float]:
+    """Validate a USD-per-1M-tokens rate (finite non-boolean in [0, 10000])."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    rate = float(value)
+    if not math.isfinite(rate) or rate < 0.0 or rate > MODEL_PRICING_MAX_RATE:
+        return None
+    return rate
+
+
+def _first_present_rate(mapping: Mapping[str, Any], keys: Tuple[str, ...]) -> Tuple[bool, Optional[float]]:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return True, _parse_pricing_rate(mapping[key])
+    return False, None
+
+
+def _normalize_pricing_phase(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, Mapping):
+        return None
+    inp = _parse_pricing_rate(raw.get("input"))
+    cache_present, cache = _first_present_rate(raw, ("cache", "cache_read", "cacheRead"))
+    out = _parse_pricing_rate(raw.get("output"))
+    if inp is None or not cache_present or cache is None or out is None:
+        return None
+    if inp == 0.0 and out == 0.0:
+        return None
+    cw_present, cw = _first_present_rate(
+        raw, ("cache_write", "cacheWrite", "cache_creation", "cacheCreation")
+    )
+    if cw_present and cw is None:
+        return None
+    cache_write = cw if cw_present and cw is not None else inp
+
+    from_dt: Optional[datetime] = None
+    if raw.get("from") is not None:
+        from_dt = _parse_iso_timestamp(raw.get("from"))
+        if from_dt is None:
+            return None
+    until_dt: Optional[datetime] = None
+    if raw.get("until") is not None:
+        until_dt = _parse_iso_timestamp(raw.get("until"))
+        if until_dt is None:
+            return None
+    if from_dt is None and until_dt is None:
+        return None
+    if from_dt is not None and until_dt is not None and from_dt >= until_dt:
+        return None
+    return {
+        "from_dt": from_dt,
+        "until_dt": until_dt,
+        "input": inp,
+        "cache": cache,
+        "cache_write": cache_write,
+        "output": out,
+    }
+
+
+def _normalize_pricing_entry(
+    raw: Any,
+    matched_model: str,
+    source: str,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, Mapping):
+        return None
+    inp = _parse_pricing_rate(raw.get("input"))
+    cache_present, cache = _first_present_rate(raw, ("cache", "cache_read", "cacheRead"))
+    out = _parse_pricing_rate(raw.get("output"))
+    if inp is None or not cache_present or cache is None or out is None:
+        return None
+    if inp == 0.0 and out == 0.0:
+        return None
+    cw_present, cw = _first_present_rate(
+        raw, ("cache_write", "cacheWrite", "cache_creation", "cacheCreation")
+    )
+    if cw_present and cw is None:
+        return None
+    cache_write = cw if cw_present and cw is not None else inp
+
+    phases: List[Dict[str, Any]] = []
+    raw_phases = raw.get("phases")
+    if isinstance(raw_phases, list):
+        for ph in raw_phases:
+            normalized_ph = _normalize_pricing_phase(ph)
+            if normalized_ph is not None:
+                phases.append(normalized_ph)
+
+    return {
+        "input": inp,
+        "cache": cache,
+        "cache_write": cache_write,
+        "output": out,
+        "phases": phases,
+        "matched_model": matched_model,
+        "source": source,
+    }
+
+
+def _parse_pricing_payload(
+    payload: Any,
+    source: str,
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str], Optional[str]]:
+    if not isinstance(payload, Mapping):
+        return {}, {}, None
+    raw_pricing: Any
+    raw_placeholders: Any = None
+    if "pricing" in payload:
+        raw_pricing = payload.get("pricing")
+        raw_placeholders = payload.get("placeholders")
+    elif "placeholders" in payload:
+        raw_pricing = {}
+        raw_placeholders = payload.get("placeholders")
+    else:
+        raw_pricing = payload
+
+    pricing: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw_pricing, Mapping):
+        for key, val in raw_pricing.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            norm_key = key.strip().lower()
+            entry = _normalize_pricing_entry(val, matched_model=norm_key, source=source)
+            if entry is not None:
+                pricing[norm_key] = entry
+
+    placeholders: Dict[str, str] = {}
+    if isinstance(raw_placeholders, Mapping):
+        for key, val in raw_placeholders.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            if not isinstance(val, Mapping):
+                continue
+            target_id = val.get("modelId")
+            if isinstance(target_id, str) and target_id.strip():
+                placeholders[key.strip().upper()] = target_id.strip().lower()
+
+    raw_ver = payload.get("catalogVersion")
+    catalog_version = (
+        raw_ver.strip() if isinstance(raw_ver, str) and raw_ver.strip() else None
+    )
+    return pricing, placeholders, catalog_version
+
+
+def _load_builtin_pricing_catalog() -> Dict[str, Any]:
+    global _BUILTIN_PRICING_CATALOG_CACHE
+    if _BUILTIN_PRICING_CATALOG_CACHE is not None:
+        return _BUILTIN_PRICING_CATALOG_CACHE
+    try:
+        raw_text = DEFAULT_PRICING_CATALOG_PATH.read_text(encoding="utf-8")
+        payload = json.loads(raw_text)
+    except (OSError, json.JSONDecodeError):
+        _BUILTIN_PRICING_CATALOG_CACHE = {
+            "pricing": {},
+            "placeholders": {},
+            "catalog_version": None,
+        }
+        return _BUILTIN_PRICING_CATALOG_CACHE
+
+    pricing, placeholders, catalog_version = _parse_pricing_payload(
+        payload, source="catalog"
+    )
+    _BUILTIN_PRICING_CATALOG_CACHE = {
+        "pricing": pricing,
+        "placeholders": placeholders,
+        "catalog_version": catalog_version,
+    }
+    return _BUILTIN_PRICING_CATALOG_CACHE
+
+
+def load_pricing_catalog(
+    pricing_file: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Load the bundled pricing catalog merged with env/explicit pricing files."""
+    builtin = _load_builtin_pricing_catalog()
+    pricing: Dict[str, Dict[str, Any]] = dict(builtin["pricing"])
+    placeholders: Dict[str, str] = dict(builtin["placeholders"])
+    catalog_version: Optional[str] = builtin["catalog_version"]
+
+    environ = env if env is not None else os.environ
+    env_file = environ.get("TOKEN_USAGE_PRICING_FILE")
+    if isinstance(env_file, str) and env_file.strip():
+        env_path = Path(env_file.strip()).expanduser()
+        try:
+            env_payload = json.loads(env_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            env_payload = None
+        if isinstance(env_payload, Mapping):
+            ep, eph, ever = _parse_pricing_payload(env_payload, source="pricing_file")
+            if ep or eph:
+                pricing.update(ep)
+                placeholders.update(eph)
+                if ever:
+                    catalog_version = ever
+
+    if pricing_file is not None:
+        if not isinstance(pricing_file, str) or not pricing_file.strip():
+            raise ValueError(f"Invalid pricing_file: {pricing_file!r}")
+        explicit_path = Path(pricing_file.strip()).expanduser()
+        if not explicit_path.is_file():
+            raise FileNotFoundError(f"Pricing file not found: {explicit_path}")
+        try:
+            explicit_payload = json.loads(explicit_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in pricing file {explicit_path}: {exc}") from exc
+        if not isinstance(explicit_payload, Mapping):
+            raise ValueError(
+                f"Pricing file {explicit_path} must contain a JSON object."
+            )
+        ep, eph, ever = _parse_pricing_payload(explicit_payload, source="pricing_file")
+        if not ep:
+            raise ValueError(
+                f"Pricing file {explicit_path} contains no valid pricing entries."
+            )
+        pricing.update(ep)
+        placeholders.update(eph)
+        if ever:
+            catalog_version = ever
+
+    return {
+        "pricing": pricing,
+        "placeholders": placeholders,
+        "catalog_version": catalog_version,
+    }
+
+
+def _parse_env_model_pricing(
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Parse TOKEN_USAGE_MODEL_PRICING JSON mapping into {model_or_prefix: rate dict}."""
+    environ = env if env is not None else os.environ
+    raw = environ.get("TOKEN_USAGE_MODEL_PRICING")
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    overrides: Dict[str, Dict[str, Any]] = {}
+    for key, val in parsed.items():
+        if not isinstance(key, str) or not key.strip():
+            continue
+        norm_key = key.strip().lower()
+        entry = _normalize_pricing_entry(val, matched_model=norm_key, source="env_override")
+        if entry is not None:
+            overrides[norm_key] = entry
+    return overrides
+
+
+def _resolve_pricing_at(
+    entry: Mapping[str, Any],
+    at_dt: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    phases = entry.get("phases") or []
+    inp = entry["input"]
+    cache = entry["cache"]
+    cache_write = entry["cache_write"]
+    out = entry["output"]
+    if phases:
+        ts = _utc_now(at_dt)
+        for ph in phases:
+            from_dt = ph.get("from_dt")
+            until_dt = ph.get("until_dt")
+            if (from_dt is None or ts >= from_dt) and (until_dt is None or ts < until_dt):
+                inp = ph["input"]
+                cache = ph["cache"]
+                cache_write = ph["cache_write"]
+                out = ph["output"]
+                break
+    return {
+        "input": float(inp),
+        "cache": float(cache),
+        "cache_write": float(cache_write),
+        "output": float(out),
+        "matched_model": str(entry["matched_model"]),
+        "source": str(entry["source"]),
+    }
+
+
+def _model_slug_candidates(model_raw: str, placeholders: Mapping[str, str]) -> List[str]:
+    ordered: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(cand: str) -> None:
+        c = cand.strip().lower()
+        if c and c not in seen:
+            seen.add(c)
+            ordered.append(c)
+
+    raw_lower = model_raw.strip().lower()
+    _add(raw_lower)
+
+    ph_target = placeholders.get(model_raw.strip().upper())
+    if ph_target:
+        _add(ph_target)
+
+    for base in list(ordered):
+        for prefix in _PROVIDER_PREFIXES:
+            if base.startswith(prefix):
+                stripped = base[len(prefix) :].strip()
+                if stripped:
+                    _add(stripped)
+                    if stripped.upper() in placeholders:
+                        _add(placeholders[stripped.upper()])
+
+    for base in list(ordered):
+        if any(ch in base for ch in ("(", ")", " ")):
+            slug = re.sub(r"[^a-z0-9.]+", "-", base.replace("(", " ").replace(")", " ")).strip("-")
+            if slug:
+                _add(slug)
+                if "claude" in slug:
+                    _add(slug.replace(".", "-"))
+
+    return ordered
+
+
+def _strip_safe_model_suffix(model_key: str) -> Optional[str]:
+    for pattern in (
+        _SAFE_PREVIEW_DATE_SUFFIX_RE,
+        _SAFE_DATE_SUFFIX_RE,
+        _SAFE_VERSION_SUFFIX_RE,
+    ):
+        updated = pattern.sub("", model_key)
+        if updated and updated != model_key:
+            return updated
+    for suffix in ("-preview", "-thinking"):
+        if model_key.endswith(suffix):
+            updated = model_key[: -len(suffix)]
+            if updated:
+                return updated
+    updated = _SAFE_EFFORT_SUFFIX_RE.sub("", model_key)
+    if updated and updated != model_key:
+        return updated
+    return None
+
+
+def resolve_model_pricing(
+    model: Optional[str],
+    at_dt: Optional[datetime] = None,
+    pricing_catalog: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Resolve USD-per-1M-tokens pricing rates and source for the given model."""
+    if not isinstance(model, str):
+        return None, None
+    model_raw = model.strip()
+    model_key = model_raw.lower()
+    if not model_key or model_key == "unknown":
+        return None, None
+
+    env_overrides = _parse_env_model_pricing(env)
+    if env_overrides:
+        if model_key in env_overrides:
+            resolved = _resolve_pricing_at(env_overrides[model_key], at_dt=at_dt)
+            return resolved, resolved["source"]
+        best_prefix: Optional[str] = None
+        for prefix in env_overrides:
+            if model_key.startswith(prefix):
+                if best_prefix is None or len(prefix) > len(best_prefix):
+                    best_prefix = prefix
+        if best_prefix is not None:
+            resolved = _resolve_pricing_at(env_overrides[best_prefix], at_dt=at_dt)
+            return resolved, resolved["source"]
+
+    catalog = (
+        pricing_catalog
+        if pricing_catalog is not None
+        else load_pricing_catalog(env=env)
+    )
+    pricing_map: Mapping[str, Any] = catalog.get("pricing") or {}
+    placeholders: Mapping[str, str] = catalog.get("placeholders") or {}
+    if not pricing_map:
+        return None, None
+
+    candidates = _model_slug_candidates(model_raw, placeholders)
+    for cand in candidates:
+        if cand in pricing_map:
+            resolved = _resolve_pricing_at(pricing_map[cand], at_dt=at_dt)
+            return resolved, resolved["source"]
+
+    for cand in candidates:
+        cur = cand
+        for _ in range(4):
+            nxt = _strip_safe_model_suffix(cur)
+            if not nxt:
+                break
+            cur = nxt
+            if cur in pricing_map:
+                resolved = _resolve_pricing_at(pricing_map[cur], at_dt=at_dt)
+                return resolved, resolved["source"]
+
+    return None, None
+
+
+def compute_token_cost(
+    input_tokens: int,
+    cache_read_tokens: int,
+    cache_creation_tokens: int,
+    output_tokens: int,
+    rate: Mapping[str, Any],
+) -> Dict[str, float]:
+    """Compute API-equivalent USD cost breakdown and cache savings for token counts."""
+    inp = max(0, int(input_tokens or 0))
+    cr = max(0, int(cache_read_tokens or 0))
+    cc = max(0, int(cache_creation_tokens or 0))
+    out = max(0, int(output_tokens or 0))
+
+    in_rate = float(rate["input"])
+    cr_rate = float(rate["cache"])
+    cw_rate = float(rate["cache_write"])
+    out_rate = float(rate["output"])
+
+    input_cost = (inp / 1_000_000.0) * in_rate
+    cache_read_cost = (cr / 1_000_000.0) * cr_rate
+    cache_write_cost = (cc / 1_000_000.0) * cw_rate
+    output_cost = (out / 1_000_000.0) * out_rate
+    total_cost = input_cost + cache_read_cost + cache_write_cost + output_cost
+    cache_savings = (cr / 1_000_000.0) * max(0.0, in_rate - cr_rate)
+
+    return {
+        "input_cost_usd": input_cost,
+        "cache_read_cost_usd": cache_read_cost,
+        "cache_write_cost_usd": cache_write_cost,
+        "output_cost_usd": output_cost,
+        "cost_usd": total_cost,
+        "cache_savings_usd": cache_savings,
+    }
+
+
+def _round_cost(val: Optional[float]) -> Optional[float]:
+    if val is None:
+        return None
+    if not math.isfinite(val):
+        return None
+    return round(val, 6)
+
+
+def _pricing_meta_from_rate(rate: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "input_per_1m": float(rate["input"]),
+        "cache_read_per_1m": float(rate["cache"]),
+        "cache_write_per_1m": float(rate["cache_write"]),
+        "output_per_1m": float(rate["output"]),
+        "matched_model": str(rate["matched_model"]),
+        "source": str(rate["source"]),
+    }
 
 
 def build_context_window_info(
@@ -1124,6 +1584,16 @@ def _cache_hit_rate(input_tokens: int, cache_read_tokens: int) -> float:
     return round((cache_read_tokens / denom) * 100.0, 1)
 
 
+_COST_FIELDS: Tuple[str, ...] = (
+    "input_cost_usd",
+    "cache_read_cost_usd",
+    "cache_write_cost_usd",
+    "output_cost_usd",
+    "cost_usd",
+    "cache_savings_usd",
+)
+
+
 def _new_model_bucket(model: str, created_at: Optional[str]) -> Dict[str, Any]:
     return {
         "model": model,
@@ -1136,13 +1606,23 @@ def _new_model_bucket(model: str, created_at: Optional[str]) -> Dict[str, Any]:
         "thinking_tokens": 0,
         "total_tokens": 0,
         "cache_hit_rate": 0.0,
+        "priced_calls": 0,
+        "unpriced_calls": 0,
+        "input_cost_usd": 0.0,
+        "cache_read_cost_usd": 0.0,
+        "cache_write_cost_usd": 0.0,
+        "output_cost_usd": 0.0,
+        "cost_usd": 0.0,
+        "cache_savings_usd": 0.0,
+        "pricing": None,
         "first_seen": created_at,
         "last_seen": created_at,
     }
 
 
 def _merge_bucket_values(target: Dict[str, Any], rec: Mapping[str, Any]) -> None:
-    target["calls"] += rec.get("calls", 1)
+    calls = rec.get("calls", 1)
+    target["calls"] += calls
     target["input_tokens"] += rec["input_tokens"]
     target["cache_read_tokens"] += rec["cache_read_tokens"]
     target["cache_creation_tokens"] += rec["cache_creation_tokens"]
@@ -1153,12 +1633,42 @@ def _merge_bucket_values(target: Dict[str, Any], rec: Mapping[str, Any]) -> None
     target["cache_hit_rate"] = _cache_hit_rate(
         target["input_tokens"], target["cache_read_tokens"]
     )
+    rec_priced = rec.get("priced_calls")
+    rec_unpriced = rec.get("unpriced_calls")
+    if rec_priced is None and rec_unpriced is None:
+        if rec.get("cost_usd") is not None:
+            rec_priced, rec_unpriced = calls, 0
+        else:
+            rec_priced, rec_unpriced = 0, calls
+    else:
+        rec_priced = int(rec_priced or 0)
+        rec_unpriced = int(rec_unpriced or 0)
+    target["priced_calls"] += rec_priced
+    target["unpriced_calls"] += rec_unpriced
+    if rec_priced > 0:
+        for field in _COST_FIELDS:
+            val = rec.get(field)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                target[field] += float(val)
+    if isinstance(rec.get("pricing"), Mapping):
+        target["pricing"] = dict(rec["pricing"])
     ts_first = rec.get("first_seen") or rec.get("created_at")
     ts_last = rec.get("last_seen") or rec.get("created_at")
     if ts_first and not target["first_seen"]:
         target["first_seen"] = ts_first
     if ts_last:
         target["last_seen"] = ts_last
+
+
+def _finalize_model_bucket(bucket: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(bucket)
+    if out["priced_calls"] == 0 and out["unpriced_calls"] > 0:
+        for field in _COST_FIELDS:
+            out[field] = None
+    else:
+        for field in _COST_FIELDS:
+            out[field] = _round_cost(float(out[field]))
+    return out
 
 
 def _aggregate_models(model_lists: Iterable[List[Dict[str, Any]]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -1173,7 +1683,7 @@ def _aggregate_models(model_lists: Iterable[List[Dict[str, Any]]]) -> Tuple[List
                 order.append(model)
             _merge_bucket_values(buckets[model], item)
 
-    models = [buckets[m] for m in order]
+    models = [_finalize_model_bucket(buckets[m]) for m in order]
     totals = _totals_from_models(models)
     return models, totals
 
@@ -1187,7 +1697,40 @@ def _totals_from_models(models: List[Dict[str, Any]]) -> Dict[str, Any]:
     output_tokens = sum(m["output_tokens"] for m in models)
     thinking_tokens = sum(m["thinking_tokens"] for m in models)
     total_tokens = sum(m["total_tokens"] for m in models)
-    return {
+
+    priced_calls = 0
+    unpriced_calls = 0
+    unpriced_models: List[str] = []
+    seen_unpriced: Set[str] = set()
+    cost_sums: Dict[str, float] = {f: 0.0 for f in _COST_FIELDS}
+
+    for m in models:
+        m_calls = int(m.get("calls") or 0)
+        mp = m.get("priced_calls")
+        mu = m.get("unpriced_calls")
+        if mp is None and mu is None:
+            if m.get("cost_usd") is not None:
+                mp, mu = m_calls, 0
+            else:
+                mp, mu = 0, m_calls
+        else:
+            mp = int(mp or 0)
+            mu = int(mu or 0)
+        priced_calls += mp
+        unpriced_calls += mu
+        if mu > 0:
+            mname = str(m.get("model") or "unknown")
+            if mname not in seen_unpriced:
+                seen_unpriced.add(mname)
+                unpriced_models.append(mname)
+        if mp > 0:
+            for field in _COST_FIELDS:
+                val = m.get(field)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                    cost_sums[field] += float(val)
+
+    all_unpriced = calls > 0 and priced_calls == 0
+    totals: Dict[str, Any] = {
         "calls": calls,
         "input_tokens": input_tokens,
         "cache_read_tokens": cache_read_tokens,
@@ -1198,7 +1741,14 @@ def _totals_from_models(models: List[Dict[str, Any]]) -> Dict[str, Any]:
         "total_tokens": total_tokens,
         "cache_hit_rate": _cache_hit_rate(input_tokens, cache_read_tokens),
         "model_count": len(models),
+        "priced_calls": priced_calls,
+        "unpriced_calls": unpriced_calls,
+        "unpriced_models": unpriced_models,
+        "pricing_complete": unpriced_calls == 0,
     }
+    for field in _COST_FIELDS:
+        totals[field] = None if all_unpriced else _round_cost(cost_sums[field])
+    return totals
 
 
 def _extract_role_from_args(args: Any) -> Optional[str]:
@@ -1330,8 +1880,17 @@ def _parse_steps_usage(
     conversation_id: Optional[str] = None,
     include_subagents: bool = True,
     since: Optional[datetime] = None,
+    pricing_catalog: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     since_utc = _utc_now(since) if since is not None else None
+    default_price_dt = _utc_now(now)
+    catalog = (
+        pricing_catalog
+        if pricing_catalog is not None
+        else load_pricing_catalog(env=env)
+    )
     buckets: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
     latest_context_tokens = 0
@@ -1346,21 +1905,44 @@ def _parse_steps_usage(
         if rec is None:
             continue
         step_dt = _parse_iso_timestamp(rec["created_at"])
-        if step_dt is None and since_utc is not None:
-            if not fallback_mtime_loaded:
-                fallback_mtime_loaded = True
-                try:
-                    fallback_mtime_dt = datetime.fromtimestamp(
-                        path.stat().st_mtime, tz=timezone.utc
-                    )
-                except OSError:
-                    fallback_mtime_dt = None
-            step_dt = fallback_mtime_dt
-        if since_utc is not None and step_dt is not None and step_dt < since_utc:
+        if step_dt is None and not fallback_mtime_loaded:
+            fallback_mtime_loaded = True
+            try:
+                fallback_mtime_dt = datetime.fromtimestamp(
+                    path.stat().st_mtime, tz=timezone.utc
+                )
+            except OSError:
+                fallback_mtime_dt = None
+        effective_dt = step_dt if step_dt is not None else fallback_mtime_dt
+        if since_utc is not None and effective_dt is not None and effective_dt < since_utc:
             continue
-        if step_dt is not None and (last_activity_dt is None or step_dt > last_activity_dt):
-            last_activity_dt = step_dt
+        if effective_dt is not None and (last_activity_dt is None or effective_dt > last_activity_dt):
+            last_activity_dt = effective_dt
         model = rec["model"]
+        price_dt = effective_dt if effective_dt is not None else default_price_dt
+        rate, _ = resolve_model_pricing(
+            model,
+            at_dt=price_dt,
+            pricing_catalog=catalog,
+            env=env,
+        )
+        if rate is not None:
+            step_costs = compute_token_cost(
+                rec["input_tokens"],
+                rec["cache_read_tokens"],
+                rec["cache_creation_tokens"],
+                rec["output_tokens"],
+                rate,
+            )
+            rec["priced_calls"] = 1
+            rec["unpriced_calls"] = 0
+            rec["pricing"] = _pricing_meta_from_rate(rate)
+            rec.update(step_costs)
+        else:
+            rec["priced_calls"] = 0
+            rec["unpriced_calls"] = 1
+            rec["pricing"] = None
+
         if model not in buckets:
             buckets[model] = _new_model_bucket(model, rec["created_at"])
             order.append(model)
@@ -1369,7 +1951,7 @@ def _parse_steps_usage(
         latest_context_input_tokens = rec["total_input_tokens"]
         latest_model = model
 
-    models = [buckets[m] for m in order]
+    models = [_finalize_model_bucket(buckets[m]) for m in order]
     totals = _totals_from_models(models)
     subagent_refs = (
         discover_subagents(path, steps, current_conversation_id=conversation_id)
@@ -1396,8 +1978,11 @@ def parse_transcript_file(
     conversation_id: Optional[str] = None,
     include_subagents: bool = True,
     since: Optional[datetime] = None,
+    pricing_catalog: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Parse a single transcript.jsonl file and aggregate model token usage."""
+    """Parse a single transcript.jsonl file and aggregate model token and cost usage."""
     steps, malformed_lines = _read_jsonl_steps(path)
     return _parse_steps_usage(
         path=path,
@@ -1406,6 +1991,9 @@ def parse_transcript_file(
         conversation_id=conversation_id,
         include_subagents=include_subagents,
         since=since,
+        pricing_catalog=pricing_catalog,
+        env=env,
+        now=now,
     )
 
 
@@ -1429,6 +2017,9 @@ def _analyze_recursive(
     depth: int = 0,
     since: Optional[datetime] = None,
     step_cache: Optional[Dict[Path, Tuple[List[Dict[str, Any]], int]]] = None,
+    pricing_catalog: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     if step_cache is not None and tx_path in step_cache:
         steps, malformed_lines = step_cache[tx_path]
@@ -1439,6 +2030,9 @@ def _analyze_recursive(
             conversation_id=conversation_id,
             include_subagents=include_subagents,
             since=since,
+            pricing_catalog=pricing_catalog,
+            env=env,
+            now=now,
         )
     else:
         parsed = parse_transcript_file(
@@ -1446,6 +2040,9 @@ def _analyze_recursive(
             conversation_id=conversation_id,
             include_subagents=include_subagents,
             since=since,
+            pricing_catalog=pricing_catalog,
+            env=env,
+            now=now,
         )
 
     subagents: List[Dict[str, Any]] = []
@@ -1481,6 +2078,9 @@ def _analyze_recursive(
                     depth=depth + 1,
                     since=since,
                     step_cache=step_cache,
+                    pricing_catalog=pricing_catalog,
+                    env=env,
+                    now=now,
                 )
             except (OSError, ValueError) as exc:
                 unreadable_subagents.append(
@@ -1537,6 +2137,8 @@ def analyze_conversation(
     max_context_tokens: Optional[int] = None,
     runtime_max_context_tokens: Optional[int] = None,
     runtime_used_percent: Optional[float] = None,
+    pricing_file: Optional[str] = None,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Resolve and analyze an Antigravity conversation (and optional subagents/quota)."""
     if max_context_tokens is not None and (
@@ -1548,6 +2150,7 @@ def analyze_conversation(
             f"max_context_tokens must be a positive integer, got {max_context_tokens!r}"
         )
 
+    pricing_catalog = load_pricing_catalog(pricing_file=pricing_file, env=env)
     tx_path, resolved_cid, brain_dir, resolved_by = resolve_transcript_path(
         transcript_path=transcript_path,
         conversation_id=conversation_id,
@@ -1565,6 +2168,9 @@ def analyze_conversation(
         include_subagents=include_subagents,
         visited=visited,
         depth=0,
+        pricing_catalog=pricing_catalog,
+        env=env,
+        now=now,
     )
 
     all_model_lists = [main["models"]] + [s["models"] for s in main["subagents"]]
@@ -1601,6 +2207,10 @@ def analyze_conversation(
         "resolved_by": resolved_by,
         "include_subagents": include_subagents,
         "malformed_lines": main["malformed_lines"],
+        "currency": "USD",
+        "pricing_catalog_version": pricing_catalog.get("catalog_version"),
+        "estimated_cost_usd": combined_totals["cost_usd"],
+        "cache_savings_usd": combined_totals["cache_savings_usd"],
         "latest_context_tokens": main["latest_context_tokens"],
         "latest_context_input_tokens": main.get("latest_context_input_tokens", 0),
         "latest_model": main["latest_model"],
@@ -1644,9 +2254,10 @@ def analyze_all_conversations(
     env: Optional[Mapping[str, str]] = None,
     now: Optional[datetime] = None,
     max_context_tokens: Optional[int] = None,
+    pricing_file: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Analyze all conversations with model calls inside the specified time window."""
-    # Validate window specification and override before invoking external `agy usage --json`.
+    # Validate window specification and overrides before invoking external `agy usage --json`.
     parse_time_window_spec(window_spec)
     if max_context_tokens is not None and (
         isinstance(max_context_tokens, bool)
@@ -1656,6 +2267,7 @@ def analyze_all_conversations(
         raise ValueError(
             f"max_context_tokens must be a positive integer, got {max_context_tokens!r}"
         )
+    pricing_catalog = load_pricing_catalog(pricing_file=pricing_file, env=env)
 
     if quota_data is not None:
         resolved_quota: Optional[Dict[str, Any]] = quota_data
@@ -1794,6 +2406,9 @@ def analyze_all_conversations(
                 depth=0,
                 since=since_dt,
                 step_cache=step_cache,
+                pricing_catalog=pricing_catalog,
+                env=env,
+                now=now,
             )
         except OSError:
             continue
@@ -1834,6 +2449,10 @@ def analyze_all_conversations(
             "resolved_by": "all_scan",
             "include_subagents": include_subagents,
             "malformed_lines": main["malformed_lines"],
+            "currency": "USD",
+            "pricing_catalog_version": pricing_catalog.get("catalog_version"),
+            "estimated_cost_usd": conv_combined_totals["cost_usd"],
+            "cache_savings_usd": conv_combined_totals["cache_savings_usd"],
             "latest_context_tokens": main["latest_context_tokens"],
             "latest_context_input_tokens": main.get("latest_context_input_tokens", 0),
             "latest_model": main["latest_model"],
@@ -1864,12 +2483,101 @@ def analyze_all_conversations(
         "window": window_info,
         "app_data_dirs": [str(d) for d in app_dirs if d.is_dir()],
         "include_subagents": include_subagents,
+        "currency": "USD",
+        "pricing_catalog_version": pricing_catalog.get("catalog_version"),
+        "estimated_cost_usd": combined_totals["cost_usd"],
+        "cache_savings_usd": combined_totals["cache_savings_usd"],
         "conversation_count": len(conversations),
         "conversations": conversations,
         "combined_models": combined_models,
         "combined_totals": combined_totals,
         "quota": resolved_quota,
     }
+
+
+def format_cost_usd(
+    cost_usd: Optional[float],
+    *,
+    partial: bool = False,
+    compact: bool = False,
+    escape_dollar: bool = False,
+    unknown: str = "-",
+) -> str:
+    """Format a USD cost value cleanly, optionally escaping '$' for KaTeX safety."""
+    if cost_usd is None or isinstance(cost_usd, bool) or not isinstance(cost_usd, (int, float)):
+        return unknown
+    val = float(cost_usd)
+    if not math.isfinite(val):
+        return unknown
+    val = max(0.0, val)
+    sym = r"\$" if escape_dollar else "$"
+    suffix = "+" if partial else ""
+    if compact:
+        if val == 0.0:
+            return f"{sym}0.00{suffix}"
+        if val < 0.001:
+            return f"<{sym}0.001{suffix}"
+        if val < 0.9995:
+            return f"{sym}{val:.3f}{suffix}"
+        return f"{sym}{val:,.2f}{suffix}"
+    if val == 0.0:
+        return f"{sym}0.00{suffix}"
+    if val < 0.0001:
+        return f"<{sym}0.0001{suffix}"
+    if val < 0.00995:
+        return f"{sym}{val:.4f}{suffix}"
+    if val < 0.9995:
+        return f"{sym}{val:.3f}{suffix}"
+    return f"{sym}{val:,.2f}{suffix}"
+
+
+def _format_cost_summary(
+    totals: Mapping[str, Any],
+    *,
+    markdown: bool = True,
+) -> str:
+    cost = totals.get("cost_usd")
+    unpriced_calls = int(totals.get("unpriced_calls") or 0)
+    unpriced_models = [str(m) for m in (totals.get("unpriced_models") or [])]
+    if cost is None or isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(float(cost)):
+        if unpriced_models:
+            joined = (
+                ", ".join(f"`{m}`" for m in unpriced_models)
+                if markdown
+                else ", ".join(unpriced_models)
+            )
+            return f"N/A (unpriced: {joined})"
+        return "N/A (unpriced)"
+
+    partial = unpriced_calls > 0
+    cost_str = format_cost_usd(cost, partial=partial, escape_dollar=markdown)
+    notes: List[str] = []
+    saved = totals.get("cache_savings_usd")
+    if isinstance(saved, (int, float)) and not isinstance(saved, bool) and math.isfinite(float(saved)) and float(saved) > 0:
+        notes.append(f"saved {format_cost_usd(saved, escape_dollar=markdown)} via cache")
+    if unpriced_calls > 0:
+        noun = "call" if unpriced_calls == 1 else "calls"
+        notes.append(f"{unpriced_calls:,} unpriced {noun}")
+    note_suffix = f" ({'; '.join(notes)})" if notes else ""
+    return f"**{cost_str}**{note_suffix}" if markdown else f"{cost_str}{note_suffix}"
+
+
+def _unpriced_models_list(
+    models: List[Dict[str, Any]],
+    totals: Mapping[str, Any],
+) -> List[str]:
+    from_totals = totals.get("unpriced_models")
+    if isinstance(from_totals, list) and from_totals:
+        return [str(m) for m in from_totals]
+    out: List[str] = []
+    seen: Set[str] = set()
+    for m in models:
+        if int(m.get("unpriced_calls") or 0) > 0 or m.get("cost_usd") is None:
+            name = str(m.get("model") or "unknown")
+            if name not in seen:
+                seen.add(name)
+                out.append(name)
+    return out
 
 
 def format_compact_tokens(n: int) -> str:
@@ -1960,6 +2668,8 @@ def _model_table_rows(
     totals: Dict[str, Any],
     show_cache_write: bool,
     show_thinking: bool,
+    *,
+    escape_dollar: bool = False,
 ) -> Tuple[List[str], List[List[str]]]:
     headers = ["Model", "Calls", "Input (Uncached)", "Cache Read"]
     if show_cache_write:
@@ -1967,7 +2677,7 @@ def _model_table_rows(
     headers.extend(["Output"])
     if show_thinking:
         headers.append("Thinking*")
-    headers.extend(["Total Tokens", "Cache Hit %"])
+    headers.extend(["Total Tokens", "Cache Hit %", "Est. Cost"])
 
     rows: List[List[str]] = []
     for m in models:
@@ -1982,7 +2692,14 @@ def _model_table_rows(
         row.append(f"{m['output_tokens']:,}")
         if show_thinking:
             row.append(f"{m['thinking_tokens']:,}")
-        row.extend([f"{m['total_tokens']:,}", f"{m['cache_hit_rate']:.1f}%"])
+        m_partial = int(m.get("unpriced_calls") or 0) > 0
+        m_cost = format_cost_usd(
+            m.get("cost_usd"),
+            partial=m_partial,
+            escape_dollar=escape_dollar,
+            unknown="-",
+        )
+        row.extend([f"{m['total_tokens']:,}", f"{m['cache_hit_rate']:.1f}%", m_cost])
         rows.append(row)
 
     total_row = [
@@ -1996,7 +2713,14 @@ def _model_table_rows(
     total_row.append(f"{totals['output_tokens']:,}")
     if show_thinking:
         total_row.append(f"{totals['thinking_tokens']:,}")
-    total_row.extend([f"{totals['total_tokens']:,}", f"{totals['cache_hit_rate']:.1f}%"])
+    t_partial = int(totals.get("unpriced_calls") or 0) > 0
+    t_cost = format_cost_usd(
+        totals.get("cost_usd"),
+        partial=t_partial,
+        escape_dollar=escape_dollar,
+        unknown="-",
+    )
+    total_row.extend([f"{totals['total_tokens']:,}", f"{totals['cache_hit_rate']:.1f}%", t_cost])
     rows.append(total_row)
     return headers, rows
 
@@ -2012,7 +2736,9 @@ def _append_markdown_model_table(
         return
     show_cache_write = totals.get("cache_creation_tokens", 0) > 0
     show_thinking = totals.get("thinking_tokens", 0) > 0
-    headers, rows = _model_table_rows(models, totals, show_cache_write, show_thinking)
+    headers, rows = _model_table_rows(
+        models, totals, show_cache_write, show_thinking, escape_dollar=True
+    )
     aligns = ["---"] + ["---:"] * (len(headers) - 1)
     lines.append("| " + " | ".join(headers) + " |")
     lines.append("| " + " | ".join(aligns) + " |")
@@ -2028,6 +2754,20 @@ def _append_markdown_model_table(
         lines.append(
             "_* Thinking tokens are shown for reference and are not double-counted in Total Tokens._"
         )
+    unpriced_calls = int(totals.get("unpriced_calls") or 0)
+    if unpriced_calls > 0:
+        unpriced_models = _unpriced_models_list(models, totals)
+        models_md = (
+            ", ".join(f"`{m}`" for m in unpriced_models)
+            if unpriced_models
+            else "unknown"
+        )
+        noun = "call" if unpriced_calls == 1 else "calls"
+        lines.append("")
+        lines.append(
+            f"_Cost excludes {unpriced_calls:,} unpriced {noun} ({models_md}); "
+            "unknown models are never assigned placeholder prices._"
+        )
 
 
 def _append_markdown_subagents(
@@ -2039,24 +2779,43 @@ def _append_markdown_subagents(
     heading_prefix: str = "####",
 ) -> None:
     if subagents:
+        main_cost = main_totals.get("cost_usd")
+        main_cost_part = (
+            f" · {format_cost_usd(main_cost, partial=int(main_totals.get('unpriced_calls') or 0) > 0, escape_dollar=True)}"
+            if main_cost is not None
+            else ""
+        )
+        sub_cost = sub_totals.get("cost_usd")
+        sub_cost_part = (
+            f" · {format_cost_usd(sub_cost, partial=int(sub_totals.get('unpriced_calls') or 0) > 0, escape_dollar=True)}"
+            if sub_cost is not None
+            else ""
+        )
         lines.extend(
             [
                 "",
                 f"{heading_prefix} Main vs. Subagents",
                 "",
-                f"- **Main conversation**: {main_totals['total_tokens']:,} tokens ({main_totals['calls']:,} calls)",
-                f"- **Subagents ({len(subagents)})**: {sub_totals['total_tokens']:,} tokens ({sub_totals['calls']:,} calls)",
+                f"- **Main conversation**: {main_totals['total_tokens']:,} tokens ({main_totals['calls']:,} calls){main_cost_part}",
+                f"- **Subagents ({len(subagents)})**: {sub_totals['total_tokens']:,} tokens ({sub_totals['calls']:,} calls){sub_cost_part}",
                 "",
-                "| Subagent ID | Role | Models | Calls | Total Tokens |",
-                "| --- | --- | --- | ---: | ---: |",
+                "| Subagent ID | Role | Models | Calls | Total Tokens | Est. Cost |",
+                "| --- | --- | --- | ---: | ---: | ---: |",
             ]
         )
         for sub in subagents:
             sub_models = ", ".join(f"`{m['model']}`" for m in sub["models"]) or "none"
             role = sub.get("role") or "-"
+            s_totals = sub["totals"]
+            s_cost = format_cost_usd(
+                s_totals.get("cost_usd"),
+                partial=int(s_totals.get("unpriced_calls") or 0) > 0,
+                escape_dollar=True,
+                unknown="-",
+            )
             lines.append(
                 f"| `{sub['conversation_id']}` | {role} | {sub_models} | "
-                f"{sub['totals']['calls']:,} | {sub['totals']['total_tokens']:,} |"
+                f"{s_totals['calls']:,} | {s_totals['total_tokens']:,} | {s_cost} |"
             )
 
     if unreadable:
@@ -2208,6 +2967,16 @@ def _append_text_model_table(
     if show_thinking:
         lines.append("")
         lines.append("* Thinking tokens are shown for reference only (not added to Total Tokens).")
+    unpriced_calls = int(totals.get("unpriced_calls") or 0)
+    if unpriced_calls > 0:
+        unpriced_models = _unpriced_models_list(models, totals)
+        models_txt = ", ".join(unpriced_models) if unpriced_models else "unknown"
+        noun = "call" if unpriced_calls == 1 else "calls"
+        lines.append("")
+        lines.append(
+            f"Note: Cost excludes {unpriced_calls:,} unpriced {noun} ({models_txt}); "
+            "unknown models are never assigned placeholder prices."
+        )
 
 
 def _append_text_subagents(
@@ -2218,19 +2987,38 @@ def _append_text_subagents(
     unreadable: List[Dict[str, Any]],
 ) -> None:
     if subagents:
+        main_cost = main_totals.get("cost_usd")
+        main_cost_part = (
+            f", {format_cost_usd(main_cost, partial=int(main_totals.get('unpriced_calls') or 0) > 0)}"
+            if main_cost is not None
+            else ""
+        )
+        sub_cost = sub_totals.get("cost_usd")
+        sub_cost_part = (
+            f", {format_cost_usd(sub_cost, partial=int(sub_totals.get('unpriced_calls') or 0) > 0)}"
+            if sub_cost is not None
+            else ""
+        )
         lines.extend(
             [
                 "",
-                f"Main conversation : {main_totals['total_tokens']:,} tokens ({main_totals['calls']:,} calls)",
-                f"Subagents ({len(subagents)})     : {sub_totals['total_tokens']:,} tokens ({sub_totals['calls']:,} calls)",
+                f"Main conversation : {main_totals['total_tokens']:,} tokens ({main_totals['calls']:,} calls){main_cost_part}",
+                f"Subagents ({len(subagents)})     : {sub_totals['total_tokens']:,} tokens ({sub_totals['calls']:,} calls){sub_cost_part}",
             ]
         )
         for sub in subagents:
             sub_models = ", ".join(m["model"] for m in sub["models"]) or "none"
             role = f" [{sub['role']}]" if sub.get("role") else ""
+            s_totals = sub["totals"]
+            s_cost = s_totals.get("cost_usd")
+            s_cost_part = (
+                f", {format_cost_usd(s_cost, partial=int(s_totals.get('unpriced_calls') or 0) > 0)}"
+                if s_cost is not None
+                else ""
+            )
             lines.append(
                 f"  - {sub['conversation_id']}{role}: "
-                f"{sub['totals']['total_tokens']:,} tokens ({sub_models})"
+                f"{s_totals['total_tokens']:,} tokens{s_cost_part} ({sub_models})"
             )
 
     if unreadable:
@@ -2319,6 +3107,7 @@ def format_markdown(report: Mapping[str, Any]) -> str:
     lines.extend(
         [
             f"- **Grand Total Tokens**: **{totals['total_tokens']:,}**",
+            f"- **Estimated Cost (API-equiv.)**: {_format_cost_summary(totals, markdown=True)}",
             f"- **Models Consumed**: {models_label}",
             f"- **Total Model Calls**: {totals['calls']:,}",
             f"- **Context Window (Main)**: {_format_context_window_summary(report, markdown=True)}",
@@ -2369,6 +3158,7 @@ def format_all_markdown(report: Mapping[str, Any]) -> str:
         [
             f"- **Conversations Matched**: {report.get('conversation_count', len(conversations))}",
             f"- **Grand Total Tokens**: **{combined_totals['total_tokens']:,}**",
+            f"- **Estimated Cost (API-equiv.)**: {_format_cost_summary(combined_totals, markdown=True)}",
             f"- **Models Consumed**: {models_label}",
             f"- **Total Model Calls**: {combined_totals['calls']:,}",
             "",
@@ -2405,6 +3195,7 @@ def format_all_markdown(report: Mapping[str, Any]) -> str:
                 f"- **Conversation ID**: `{conv_id}`",
                 f"- **Last Activity**: `{conv.get('last_activity') or '-'}`",
                 f"- **Grand Total Tokens**: **{conv_totals['total_tokens']:,}**",
+                f"- **Estimated Cost (API-equiv.)**: {_format_cost_summary(conv_totals, markdown=True)}",
                 f"- **Models Consumed**: {conv_models_label}",
                 f"- **Total Model Calls**: {conv_totals['calls']:,}",
                 f"- **Context Window (Main)**: {_format_context_window_summary(conv, markdown=True)}",
@@ -2461,6 +3252,7 @@ def format_artifact(report: Mapping[str, Any]) -> str:
         "| --- | --- |",
         f"| **Conversation ID** | `{conv_id}` |",
         f"| **Grand Total Tokens** | **{totals['total_tokens']:,}** ({compact_breakdown}) |",
+        f"| **Estimated Cost** | {_format_cost_summary(totals, markdown=True)} |",
         f"| **Models Consumed** | {models_label} |",
         f"| **Total Model Calls** | {totals['calls']:,} |",
         f"| **Context Window** | {ctx_summary} |",
@@ -2543,6 +3335,7 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
         [
             f"| **Conversations Matched** | {report.get('conversation_count', len(conversations))} |",
             f"| **Grand Total Tokens** | **{combined_totals['total_tokens']:,}** ({compact_breakdown}) |",
+            f"| **Estimated Cost** | {_format_cost_summary(combined_totals, markdown=True)} |",
             f"| **Models Consumed** | {models_label} |",
             f"| **Total Model Calls** | {combined_totals['calls']:,} |",
         ]
@@ -2593,6 +3386,7 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
                     f"- **Conversation ID**: `{conv_id}`",
                     f"- **Last Activity**: `{conv.get('last_activity') or '-'}`",
                     f"- **Grand Total Tokens**: **{conv_totals['total_tokens']:,}**",
+                    f"- **Estimated Cost**: {_format_cost_summary(conv_totals, markdown=True)}",
                     f"- **Models Consumed**: {conv_models_label}",
                     f"- **Total Model Calls**: {conv_totals['calls']:,}",
                     f"- **Context Window (Main)**: {_format_context_window_summary(conv, markdown=True, include_bar=True)}",
@@ -2640,6 +3434,7 @@ def format_text(report: Mapping[str, Any]) -> str:
     lines.extend(
         [
             f"Grand Total     : {totals['total_tokens']:,} tokens ({totals['calls']:,} calls)",
+            f"Estimated Cost  : {_format_cost_summary(totals, markdown=False)}",
             f"Models Consumed : {', '.join(model_names) if model_names else 'none recorded'}",
             f"Context Window  : {_format_context_window_summary(report, markdown=False)}",
             "",
@@ -2681,6 +3476,7 @@ def format_all_text(report: Mapping[str, Any]) -> str:
         [
             f"Conversations   : {report.get('conversation_count', len(conversations))}",
             f"Grand Total     : {combined_totals['total_tokens']:,} tokens ({combined_totals['calls']:,} calls)",
+            f"Estimated Cost  : {_format_cost_summary(combined_totals, markdown=False)}",
             f"Models Consumed : {', '.join(model_names) if model_names else 'none recorded'}",
             "",
         ]
@@ -2708,6 +3504,7 @@ def format_all_text(report: Mapping[str, Any]) -> str:
                 f"Conversation ID : {conv_id}",
                 f"Last Activity   : {conv.get('last_activity') or '-'}",
                 f"Grand Total     : {conv_totals['total_tokens']:,} tokens ({conv_totals['calls']:,} calls)",
+                f"Estimated Cost  : {_format_cost_summary(conv_totals, markdown=False)}",
                 f"Models Consumed : {', '.join(conv_model_names) if conv_model_names else 'none recorded'}",
                 f"Context Window  : {_format_context_window_summary(conv, markdown=False)}",
                 "",
@@ -2751,9 +3548,15 @@ def format_all_statusline(report: Mapping[str, Any]) -> str:
     out_str = format_compact_tokens(totals["output_tokens"])
     model_names = [m["model"] for m in models]
     models_part = ", ".join(model_names) if model_names else "unknown"
+    cost_val = totals.get("cost_usd")
+    cost_part = (
+        f" | Cost: {format_cost_usd(cost_val, partial=int(totals.get('unpriced_calls') or 0) > 0, compact=True)}"
+        if cost_val is not None
+        else ""
+    )
     return (
         f"Conversations: {count} | Tokens: {total_str} "
-        f"(in {in_str} | cache {cache_str} | out {out_str}) | Models: {models_part}"
+        f"(in {in_str} | cache {cache_str} | out {out_str}){cost_part} | Models: {models_part}"
     )
 
 
@@ -2861,6 +3664,13 @@ def format_statusline(
     if sub_totals.get("total_tokens", 0) > 0:
         sub_suffix = f" (+sub {format_compact_tokens(sub_totals['total_tokens'])})"
 
+    cost_val = totals.get("cost_usd")
+    cost_part = (
+        f" | Cost: {format_cost_usd(cost_val, partial=int(totals.get('unpriced_calls') or 0) > 0, compact=True)}"
+        if cost_val is not None
+        else ""
+    )
+
     rep_used, rep_max, rep_pct, _ = _extract_report_context(report)
     if rep_used > 0:
         ctx_str = _format_statusline_ctx(
@@ -2878,7 +3688,7 @@ def format_statusline(
     models_part = ", ".join(model_names) if model_names else "unknown"
     return (
         f"Tokens: {total_str} (in {in_str} | cache {cache_str} | out {out_str})"
-        f"{sub_suffix}{ctx_part} | Models: {models_part}"
+        f"{sub_suffix}{cost_part}{ctx_part} | Models: {models_part}"
     )
 
 
@@ -2935,6 +3745,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Override the current model's maximum context window size (positive integer tokens).",
+    )
+    parser.add_argument(
+        "--pricing-file",
+        help="Optional path to a JSON pricing catalog overriding the bundled USD-per-1M-tokens rates.",
     )
     parser.add_argument(
         "--all",
@@ -3000,6 +3814,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 include_quota=include_quota,
                 agy_bin=args.agy_bin,
                 max_context_tokens=args.max_context_tokens,
+                pricing_file=args.pricing_file,
             )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -3053,6 +3868,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 max_context_tokens=args.max_context_tokens,
                 runtime_max_context_tokens=runtime_ctx["max_tokens"],
                 runtime_used_percent=runtime_ctx["used_percent"],
+                pricing_file=args.pricing_file,
             )
         except (FileNotFoundError, ValueError, OSError):
             print(
@@ -3082,8 +3898,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             include_quota=include_quota,
             agy_bin=args.agy_bin,
             max_context_tokens=args.max_context_tokens,
+            pricing_file=args.pricing_file,
         )
-    except (FileNotFoundError, ValueError, OSError) as exc:
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

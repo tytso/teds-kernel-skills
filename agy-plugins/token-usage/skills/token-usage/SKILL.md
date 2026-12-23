@@ -3,19 +3,20 @@ name: token-usage
 description: >-
   Displays the total number of tokens consumed (uncached input, cache read,
   optional cache write, output, grand total, cache hit rate, current context
-  window size, and current model maximum context size), every model used by the
-  current Antigravity conversation (including spawned subagents), and the
-  remaining 5-hour and weekly rolling quota. Use when the user invokes
-  /token-usage or asks how many tokens, which models, or how much quota remains
-  for the current conversation.
+  window size, and current model maximum context size), estimated API-equivalent
+  USD cost (including cache savings and unpriced call tracking), every model
+  used by the current Antigravity conversation (including spawned subagents),
+  and the remaining 5-hour and weekly rolling quota. Use when the user invokes
+  /token-usage or asks how many tokens, how much it cost, which models, or how
+  much quota remains for the current conversation.
 ---
 
 # Token Usage
 
-Report exact token consumption, every model consumed by the current Antigravity
-conversation from its `transcript.jsonl` log (plus accessible subagent
-transcripts), and remaining 5-hour / weekly rolling quota from
-`agy usage --json`.
+Report exact token consumption, estimated API-equivalent USD cost (with cache
+savings), every model consumed by the current Antigravity conversation from its
+`transcript.jsonl` log (plus accessible subagent transcripts), and remaining
+5-hour / weekly rolling quota from `agy usage --json`.
 
 In the **Antigravity App**, calling `get_conversation_token_usage` opens (or
 updates) the interactive **Token Usage** side panel (`aux_pane`). On
@@ -55,7 +56,7 @@ the **Artifacts** side pane.
      {
        "UserFacing": true,
        "RequestFeedback": false,
-       "Summary": "Live token usage, models consumed, and 5-hour/weekly rolling quota for this conversation."
+       "Summary": "Live token usage, estimated API-equivalent cost, models consumed, and 5-hour/weekly rolling quota for this conversation."
      }
      ```
    Never write `token_usage.md` directly via shell redirection, since
@@ -64,14 +65,16 @@ the **Artifacts** side pane.
 
 3. **Chat response**:
    - **If `token_usage.md` was written**: Reply concisely with a 1-line
-     headline containing the exact grand total tokens, models consumed,
-     current context window size (and model maximum context size / `% used`
-     when available, e.g. `Context: 174,929 / 1,048,576 (16.7%)`), and primary
+     headline containing the exact grand total tokens, estimated API-equivalent
+     cost (escaping literal `$` as `\$` for KaTeX safety in chat, e.g.
+     `Est. Cost: \$0.45`, or `N/A` if unpriced), models consumed, current
+     context window size (and model maximum context size / `% used` when
+     available, e.g. `Context: 174,929 / 1,048,576 (16.7%)`), and primary
      5-hour / weekly quota remaining, plus a clickable link
      `[token_usage.md](file://<Artifact Directory Path>/token_usage.md)` rather
      than duplicating the full tables in chat.
    - **If no `Artifact Directory Path` is available (or inline-only was
      requested)**: Present the returned Markdown report verbatim without
-     modifying counts, percentages, reset times, or model identifiers, keeping
-     the note that the currently in-flight assistant response is recorded once
-     the turn completes.
+     modifying counts, costs, percentages, reset times, or model identifiers,
+     keeping the note that the currently in-flight assistant response is recorded
+     once the turn completes.

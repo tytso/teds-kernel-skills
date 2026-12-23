@@ -17,7 +17,7 @@ if SCRIPT_DIR not in sys.path:
 import token_usage  # noqa: E402
 
 SERVER_NAME = "token-usage"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 TOOL_NAME = "get_conversation_token_usage"
 APP_URI = "ui://token-usage/app.html"
@@ -59,7 +59,8 @@ TOOL_DEFINITION: Dict[str, Any] = {
     "description": (
         "Return the total number of tokens consumed (uncached input, cache read, "
         "optional cache write, output, grand total, cache hit rate, current context "
-        "window size, and current model maximum context capacity), "
+        "window size, and current model maximum context capacity), estimated "
+        "API-equivalent USD cost (with cache savings and unpriced call tracking), "
         "every model used by the current Antigravity conversation (optionally including "
         "spawned subagents), and the remaining 5-hour and weekly rolling quota from "
         "`agy usage --json`. Pass conversation_id and app_data_dir from <user_information> "
@@ -293,6 +294,7 @@ def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
                         "name": "Token Usage Panel",
                         "description": (
                             "Interactive side panel showing conversation token usage, "
+                            "estimated API-equivalent USD cost and cache savings, "
                             "models consumed, and 5-hour/weekly rolling quota."
                         ),
                         "mimeType": APP_MIME_TYPE,
