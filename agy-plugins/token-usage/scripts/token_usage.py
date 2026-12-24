@@ -2044,7 +2044,8 @@ def discover_subagents(
     truncated_indices: Set[int] = set()
 
     for step in steps:
-        if step.get("type") == "PLANNER_RESPONSE":
+        step_type = step.get("type")
+        if step_type == "PLANNER_RESPONSE":
             active_roles = []
             tool_calls = step.get("tool_calls")
             if isinstance(tool_calls, list):
@@ -2057,7 +2058,16 @@ def discover_subagents(
             in_subagent_window = bool(active_roles)
             continue
 
+        if step_type == "USER_INPUT":
+            in_subagent_window = False
+            active_roles = []
+            continue
+
         if not in_subagent_window:
+            continue
+
+        tool_name = step.get("tool_name") or step.get("name")
+        if isinstance(tool_name, str) and tool_name and tool_name not in SUBAGENT_TOOL_NAMES:
             continue
 
         candidate_steps.append((step, list(active_roles)))

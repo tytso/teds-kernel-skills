@@ -907,6 +907,46 @@ class TestSecurityHardening(unittest.TestCase):
                 self.assertEqual(db_dir.stat().st_mode & 0o777, 0o700)
                 self.assertEqual(db_path.stat().st_mode & 0o777, 0o600)
 
+    def test_discover_subagents_ignores_user_input_and_unrelated_tools(self) -> None:
+        real_sub = "11111111-1111-1111-1111-111111111111"
+        file_ref = "22222222-2222-2222-2222-222222222222"
+        user_ref = "33333333-3333-3333-3333-333333333333"
+        steps = [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "invoke_subagent", "args": {"Role": "Researcher"}},
+                    {"name": "read_file", "args": {"Path": "/tmp/notes.txt"}},
+                ],
+            },
+            {
+                "step_index": 2,
+                "type": "TOOL_RESULT",
+                "tool_name": "read_file",
+                "content": f"conversation_id: {file_ref}",
+            },
+            {
+                "step_index": 3,
+                "type": "TOOL_RESULT",
+                "tool_name": "invoke_subagent",
+                "content": f"conversation_id: {real_sub}",
+            },
+            {
+                "step_index": 4,
+                "type": "USER_INPUT",
+                "content": f"please check conversation://{user_ref}",
+            },
+            {
+                "step_index": 5,
+                "type": "TOOL_RESULT",
+                "content": f"conversation_id: {user_ref}",
+            },
+        ]
+        found = token_usage.discover_subagents(Path("/tmp/transcript.jsonl"), steps)
+        self.assertEqual([f["conversation_id"] for f in found], [real_sub])
+        self.assertEqual(found[0]["role"], "Researcher")
+
     def test_app_html_postmessage_and_css_hardening(self) -> None:
         html_path = SCRIPTS_DIR.parent / "ui" / "app.html"
         content = html_path.read_text(encoding="utf-8")
