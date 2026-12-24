@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -23,15 +24,14 @@ import preferences  # noqa: E402
 
 RETENTION_SECONDS = 14 * 24 * 3600
 PRUNE_INTERVAL_SECONDS = 24 * 3600
+_VALID_CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def _sanitize_cid(raw: Any) -> Optional[str]:
     if not isinstance(raw, str):
         return None
     cid = raw.strip()
-    if not cid or "\x00" in cid or "/" in cid or "\\" in cid or ".." in cid:
-        return None
-    if Path(cid).is_absolute():
+    if not cid or ".." in cid or not _VALID_CID_RE.match(cid):
         return None
     return cid
 
@@ -39,6 +39,8 @@ def _sanitize_cid(raw: Any) -> Optional[str]:
 def _maybe_prune_old_files(telemetry_dir: Path, now_s: float) -> None:
     marker = telemetry_dir / ".last_prune"
     try:
+        if marker.is_symlink():
+            return
         if marker.is_file() and (now_s - marker.stat().st_mtime) < PRUNE_INTERVAL_SECONDS:
             return
         cutoff = now_s - RETENTION_SECONDS
@@ -46,11 +48,14 @@ def _maybe_prune_old_files(telemetry_dir: Path, now_s: float) -> None:
             if entry.name.startswith(".") or entry.suffix != ".jsonl":
                 continue
             try:
-                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                if not entry.is_symlink() and entry.is_file() and entry.stat().st_mtime < cutoff:
                     entry.unlink()
             except OSError:
                 continue
-        marker.write_text(f"{int(now_s)}\n", encoding="utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(marker), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"{int(now_s)}\n")
     except OSError:
         pass
 
@@ -69,6 +74,10 @@ def process_hook_payload(
         telemetry_dir = preferences.get_telemetry_dir(env=env)
         try:
             telemetry_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(telemetry_dir, 0o700)
+            except OSError:
+                pass
             record: Dict[str, Any]
             if event_name == "PreInvocation":
                 record = {
@@ -89,7 +98,9 @@ def process_hook_payload(
                 return {"decision": "allow"} if event_name == "Stop" else {"injectSteps": [], "terminationBehavior": ""}
             if not target.resolve().is_relative_to(telemetry_dir.resolve()):
                 return {"decision": "allow"} if event_name == "Stop" else {"injectSteps": [], "terminationBehavior": ""}
-            with target.open("a", encoding="utf-8") as fh:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(target), flags, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, separators=(",", ":")) + "\n")
             if event_name == "Stop":
                 _maybe_prune_old_files(telemetry_dir, ts_ns / 1e9)

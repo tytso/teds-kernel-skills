@@ -336,6 +336,16 @@ class TestClaudeSecurityHardening(unittest.TestCase):
             for bad in ("\x1b", "\x07", "\x9b", "\u202e"):
                 self.assertNotIn(bad, out)
 
+    def test_strict_conversation_id_validation(self) -> None:
+        for bad_cid in (".", "..", ".hidden", "abc:stream", "a..b", "a/b", "a\\b", "bad id", ""):
+            with self.assertRaises(ValueError):
+                token_usage._validate_conversation_id(bad_cid)
+        self.assertEqual(
+            token_usage._validate_conversation_id("11111111-1111-1111-1111-111111111111"),
+            "11111111-1111-1111-1111-111111111111",
+        )
+        self.assertEqual(token_usage._validate_conversation_id("agent-a1b2c3"), "agent-a1b2c3")
+
     def test_app_html_postmessage_and_css_hardening(self) -> None:
         content = (SCRIPTS_DIR.parent / "ui" / "app.html").read_text(encoding="utf-8")
         self.assertIn("event.source !== window.parent", content)

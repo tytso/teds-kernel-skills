@@ -818,6 +818,54 @@ class TestSecurityHardening(unittest.TestCase):
             for bad in ("\x1b", "\x07", "\x9b", "\u202e"):
                 self.assertNotIn(bad, out)
 
+    def test_filesystem_permissions_symlinks_and_cid_validation(self) -> None:
+        # Strict conversation ID allowlist rejects '.', leading dot, ':', '..', path separators
+        for bad_cid in (".", "..", ".last_prune", "abc:stream", "a..b", "a/b", "a\\b", "bad id", ""):
+            with self.assertRaises(ValueError):
+                token_usage._validate_conversation_id(bad_cid)
+            self.assertIsNone(telemetry_hook._sanitize_cid(bad_cid))
+            self.assertIsNone(speed_telemetry._sanitize_cid(bad_cid))
+        self.assertEqual(token_usage._validate_conversation_id("12345678-1234-1234-1234-1234567890ab"), "12345678-1234-1234-1234-1234567890ab")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Symlink target rejected by _atomic_write_json
+            victim = Path(tmp) / "victim.json"
+            victim.write_text("original", encoding="utf-8")
+            link = Path(tmp) / "prefs_link.json"
+            link.symlink_to(victim)
+            with self.assertRaises(OSError):
+                preferences._atomic_write_json(link, {"show_sidebar_entrypoint": False})
+            self.assertEqual(victim.read_text(encoding="utf-8"), "original")
+
+            # Preferences, telemetry, and SQLite cache enforce 0o700/0o600 on POSIX
+            if os.name == "posix":
+                prefs_dir = Path(tmp) / "pdata"
+                prefs_file = prefs_dir / "preferences.json"
+                preferences.save_preferences(
+                    {"show_sidebar_entrypoint": False},
+                    env={"TOKEN_USAGE_PREFS_FILE": str(prefs_file)},
+                )
+                self.assertEqual(prefs_dir.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(prefs_file.stat().st_mode & 0o777, 0o600)
+
+                tdir = Path(tmp) / "telemetry"
+                cid = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+                telemetry_hook.process_hook_payload(
+                    {"hookEventName": "Stop", "conversationId": cid},
+                    env={"TOKEN_USAGE_TELEMETRY_DIR": str(tdir)},
+                )
+                self.assertEqual(tdir.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((tdir / f"{cid}.jsonl").stat().st_mode & 0o777, 0o600)
+                self.assertEqual((tdir / ".last_prune").stat().st_mode & 0o777, 0o600)
+
+                db_dir = Path(tmp) / "idxdir"
+                db_path = db_dir / "history_index.sqlite3"
+                con = history_index._open_index_db(db_path)
+                self.assertIsNotNone(con)
+                con.close()
+                self.assertEqual(db_dir.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(db_path.stat().st_mode & 0o777, 0o600)
+
     def test_app_html_postmessage_and_css_hardening(self) -> None:
         html_path = SCRIPTS_DIR.parent / "ui" / "app.html"
         content = html_path.read_text(encoding="utf-8")

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import statistics
 import sys
 from datetime import datetime, timezone
@@ -56,13 +57,14 @@ def _parse_iso_ts(raw: Any) -> Optional[datetime]:
     return dt
 
 
+_VALID_CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
 def _sanitize_cid(cid: Optional[str]) -> Optional[str]:
     if not isinstance(cid, str):
         return None
     cleaned = cid.strip()
-    if not cleaned or "\x00" in cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
-        return None
-    if Path(cleaned).is_absolute():
+    if not cleaned or ".." in cleaned or not _VALID_CID_RE.match(cleaned):
         return None
     return cleaned
 

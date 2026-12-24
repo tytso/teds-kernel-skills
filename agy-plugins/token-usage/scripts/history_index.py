@@ -60,8 +60,20 @@ def get_index_db_path(
 
 def _open_index_db(db_path: Path) -> Optional[sqlite3.Connection]:
     try:
+        if db_path.is_symlink():
+            return None
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(db_path.parent, 0o700)
+        except OSError:
+            pass
         con = sqlite3.connect(str(db_path), timeout=2.0)
+        for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            try:
+                if p.exists() and not p.is_symlink():
+                    os.chmod(p, 0o600)
+            except OSError:
+                pass
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA synchronous=NORMAL")
         con.execute(

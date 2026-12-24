@@ -101,27 +101,44 @@ def get_telemetry_dir(env: Optional[Mapping[str, str]] = None) -> Path:
     return home / ".gemini" / "config" / "token-usage-telemetry"
 
 
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+def _atomic_write_json(
+    path: Path,
+    payload: Mapping[str, Any],
+    *,
+    file_mode: Optional[int] = 0o600,
+    restrict_parent_dir: bool = False,
+) -> None:
+    if path.is_symlink():
+        raise OSError(f"Refusing to write through symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, indent=2) + "\n"
-    try:
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            dir=str(path.parent),
-        )
+    if restrict_parent_dir:
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(text)
-            os.replace(tmp_name, path)
-        except Exception:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    text = json.dumps(payload, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        if file_mode is not None:
             try:
-                os.unlink(tmp_name)
-            except OSError:
+                os.fchmod(fd, file_mode)
+            except (AttributeError, OSError):
                 pass
-            raise
-    except OSError:
-        path.write_text(text, encoding="utf-8")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if path.is_symlink():
+            raise OSError(f"Refusing to replace symlink: {path}")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _read_hooks_enabled(hooks_path: Path) -> Optional[bool]:
@@ -162,6 +179,9 @@ def sync_hooks_json(
         "error": None,
     }
     try:
+        if hooks_path.is_symlink():
+            result["error"] = f"Refusing to modify symlinked hooks.json at {hooks_path}"
+            return result
         if not hooks_path.is_file():
             result["error"] = f"hooks.json not found at {hooks_path}"
             return result
@@ -177,7 +197,8 @@ def sync_hooks_json(
             result["synced"] = True
             return result
         entry["enabled"] = target
-        _atomic_write_json(hooks_path, raw)
+        existing_mode = hooks_path.stat().st_mode & 0o777
+        _atomic_write_json(hooks_path, raw, file_mode=existing_mode, restrict_parent_dir=False)
         result["synced"] = True
         return result
     except (OSError, json.JSONDecodeError) as exc:
@@ -288,7 +309,7 @@ def save_preferences(
     for key, val in updates.items():
         current_disk[key] = parse_bool_value(val)
 
-    _atomic_write_json(prefs_path, current_disk)
+    _atomic_write_json(prefs_path, current_disk, file_mode=0o600, restrict_parent_dir=True)
 
     hooks_sync: Optional[Dict[str, Any]] = None
     if "precision_speed_hooks" in updates:

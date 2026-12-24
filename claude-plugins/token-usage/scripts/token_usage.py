@@ -1104,16 +1104,16 @@ def _safe_int(value: Any) -> Optional[int]:
     return None
 
 
+_VALID_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
 def _validate_conversation_id(conversation_id: str) -> str:
     cid = conversation_id.strip()
     if not cid:
         raise ValueError("conversation_id must not be empty")
-    if "\x00" in cid:
-        raise ValueError(f"Invalid conversation_id: {conversation_id!r}")
-    p = Path(cid)
-    if p.is_absolute() or ".." in p.parts or "/" in cid or "\\" in cid:
+    if ".." in cid or not _VALID_CONVERSATION_ID_RE.match(cid):
         raise ValueError(
-            f"Invalid conversation_id (must be a single identifier, not a path): {conversation_id!r}"
+            f"Invalid conversation_id (must be a single safe identifier): {conversation_id!r}"
         )
     return cid
 
