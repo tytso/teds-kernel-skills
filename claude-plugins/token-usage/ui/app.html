@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'" />
   <title>Token Usage</title>
   <style>
     :root {
@@ -63,7 +64,7 @@
     html, body {
       margin: 0;
       padding: 0;
-      background: var(--bg-primary);
+      background-color: var(--bg-primary);
       color: var(--text-primary);
       font-family: var(--font-family);
       font-size: 13px;
@@ -567,9 +568,10 @@
       };
 
       var CSS_VAR_NAME_RE = /^--[a-zA-Z0-9_-]+$/;
+      var CSS_VAR_VALUE_UNSAFE_RE = /url\s*\(|@import|[;{}<>]|expression\s*\(/i;
 
       function postToHost(payload) {
-        if (window.parent && typeof window.parent.postMessage === "function") {
+        if (window.parent && window.parent !== window && typeof window.parent.postMessage === "function") {
           var targetOrigin = state.hostOrigin || "*";
           window.parent.postMessage(payload, targetOrigin);
         }
@@ -593,7 +595,14 @@
           var keys = Object.keys(vars);
           for (var i = 0; i < keys.length; i++) {
             var k = keys[i];
-            if (CSS_VAR_NAME_RE.test(k) && typeof vars[k] === "string" && document.documentElement.style && document.documentElement.style.setProperty) {
+            if (
+              CSS_VAR_NAME_RE.test(k) &&
+              typeof vars[k] === "string" &&
+              vars[k].length <= 256 &&
+              !CSS_VAR_VALUE_UNSAFE_RE.test(vars[k]) &&
+              document.documentElement.style &&
+              document.documentElement.style.setProperty
+            ) {
               document.documentElement.style.setProperty(k, vars[k]);
             }
           }
@@ -1225,8 +1234,8 @@
       }
 
       function handleMessage(event) {
-        if (!event || (window.parent && event.source !== window.parent)) return;
-        if (state.hostOrigin && event.origin && event.origin !== state.hostOrigin) return;
+        if (!event || !window.parent || window.parent === window || event.source !== window.parent) return;
+        if (state.hostOrigin && event.origin !== state.hostOrigin) return;
         var msg = event.data;
         if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
 

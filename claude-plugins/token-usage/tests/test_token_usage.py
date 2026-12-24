@@ -372,10 +372,15 @@ class TestClaudeSecurityHardening(unittest.TestCase):
 
     def test_app_html_postmessage_and_css_hardening(self) -> None:
         content = (SCRIPTS_DIR.parent / "ui" / "app.html").read_text(encoding="utf-8")
+        self.assertIn('http-equiv="Content-Security-Policy"', content)
+        self.assertIn("default-src 'none'", content)
+        self.assertIn("window.parent !== window", content)
         self.assertIn("event.source !== window.parent", content)
         self.assertIn("state.hostOrigin", content)
         self.assertIn("/^--[a-zA-Z0-9_-]+$/", content)
         self.assertIn("CSS_VAR_NAME_RE.test(k)", content)
+        self.assertIn("CSS_VAR_VALUE_UNSAFE_RE.test(vars[k])", content)
+        self.assertIn("background-color: var(--bg-primary);", content)
         self.assertNotIn('window.parent.postMessage(payload, "*")', content)
 
 
