@@ -2242,9 +2242,9 @@ def _format_cost_summary(
     if cost is None or isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(float(cost)):
         if unpriced_models:
             joined = (
-                ", ".join(f"`{m}`" for m in unpriced_models)
+                ", ".join(_md_code(m) for m in unpriced_models)
                 if markdown
-                else ", ".join(unpriced_models)
+                else ", ".join(_strip_control_chars(m) for m in unpriced_models)
             )
             return f"N/A (unpriced: {joined})"
         return "N/A (unpriced)"

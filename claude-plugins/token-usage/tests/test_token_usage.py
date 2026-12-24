@@ -249,6 +249,21 @@ class TestClaudeSecurityHardening(unittest.TestCase):
                 else:
                     table_pipes = None
 
+        # All-unpriced report must also escape unpriced model names inside Markdown tables
+        unpriced_report = dict(report)
+        unpriced_report["combined_totals"] = {
+            **totals,
+            "cost_usd": None,
+            "unpriced_calls": 1,
+            "unpriced_models": [evil],
+        }
+        unpriced_art = token_usage.format_artifact(unpriced_report)
+        import re as _re
+        outside_unpriced = _re.sub(r"````text.*?````|``.*?``|`.*?`", "", unpriced_art, flags=_re.S)
+        self.assertNotIn("<script>", outside_unpriced)
+        self.assertNotIn("[link](https://evil.test)", outside_unpriced)
+        self.assertNotIn("$y$", outside_unpriced)
+
     def test_app_html_postmessage_and_css_hardening(self) -> None:
         content = (SCRIPTS_DIR.parent / "ui" / "app.html").read_text(encoding="utf-8")
         self.assertIn("event.source !== window.parent", content)

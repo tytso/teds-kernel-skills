@@ -2838,9 +2838,9 @@ def _format_cost_summary(
     if cost is None or isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(float(cost)):
         if unpriced_models:
             joined = (
-                ", ".join(f"`{m}`" for m in unpriced_models)
+                ", ".join(_md_code(m) for m in unpriced_models)
                 if markdown
-                else ", ".join(unpriced_models)
+                else ", ".join(_strip_control_chars(m) for m in unpriced_models)
             )
             return f"N/A (unpriced: {joined})"
         return "N/A (unpriced)"
@@ -3951,7 +3951,7 @@ def _format_activity_line(activity: Mapping[str, Any], *, markdown: bool = True)
             if p_cost is not None
             else ""
         )
-        d_str = f"`{peak['date']}`" if markdown else str(peak["date"])
+        d_str = _md_code(peak["date"]) if markdown else _strip_control_chars(peak["date"])
         parts.append(f"peak {d_str} ({p_tok}{p_cost_part})")
     return " · ".join(parts)
 

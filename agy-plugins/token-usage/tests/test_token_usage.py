@@ -645,8 +645,18 @@ class TestSecurityHardening(unittest.TestCase):
             "sort_by": "tokens",
             "total_sessions": 1,
             "combined_models": report["combined_models"],
-            "combined_totals": report["combined_totals"],
-            "activity": {},
+            "combined_totals": {
+                **report["combined_totals"],
+                "cost_usd": None,
+                "unpriced_calls": 1,
+                "unpriced_models": [evil],
+            },
+            "activity": {
+                "active_days": 1,
+                "current_streak_days": 1,
+                "longest_streak_days": 1,
+                "peak_day": {"date": evil, "tokens": 15, "cost_usd": None},
+            },
             "leaderboard": [
                 {
                     "rank": 1,
@@ -674,6 +684,42 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertNotIn("$x$", outside_code)
             # Dynamic fence must be >= 4 backticks because summary_text contains ```
             self.assertIn("````text", out)
+            table_pipes = None
+            for line in out.splitlines():
+                if line.startswith("|"):
+                    unesc = len(_re.findall(r"(?<!\\)\|", line))
+                    if table_pipes is None:
+                        table_pipes = unesc
+                    else:
+                        self.assertEqual(unesc, table_pipes, f"Pipe mismatch in row: {line}")
+                else:
+                    table_pipes = None
+
+        # All-unpriced single-conversation report must also escape unpriced model names in tables
+        unpriced_report = dict(report)
+        unpriced_report["combined_totals"] = {
+            **report["combined_totals"],
+            "cost_usd": None,
+            "unpriced_calls": 1,
+            "unpriced_models": [evil],
+        }
+        unpriced_art = token_usage.format_artifact(unpriced_report)
+        import re as _re
+        outside_unpriced = _re.sub(r"``.*?``|`.*?`", "", unpriced_art)
+        self.assertNotIn("<script>", outside_unpriced)
+        self.assertNotIn("[click](https://evil.test)", outside_unpriced)
+        self.assertNotIn("$x$", outside_unpriced)
+
+        # Malformed daily_totals keys are skipped by _compute_activity_metrics
+        metrics = history_index._compute_activity_metrics(
+            {
+                "2026-12-23": {"tokens": 100, "output_tokens": 20, "calls": 1, "sessions": 1, "cost_usd": 0.01, "has_priced": True},
+                evil: {"tokens": 9999, "output_tokens": 50, "calls": 1, "sessions": 1, "cost_usd": 0.0, "has_priced": False},
+            },
+            today_utc=datetime(2026, 12, 23, tzinfo=timezone.utc).date(),
+        )
+        self.assertEqual(metrics["active_days"], 1)
+        self.assertEqual(metrics["peak_day"]["date"], "2026-12-23")
 
     def test_app_html_postmessage_and_css_hardening(self) -> None:
         html_path = SCRIPTS_DIR.parent / "ui" / "app.html"

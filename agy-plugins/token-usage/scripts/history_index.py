@@ -381,7 +381,7 @@ def _compute_activity_metrics(
             d_obj = date.fromisoformat(dstr)
             parsed_dates.append(d_obj)
         except ValueError:
-            pass
+            continue
         entry = {
             "date": dstr,
             "tokens": int(val["tokens"]),
@@ -414,7 +414,7 @@ def _compute_activity_metrics(
         cursor = cursor - timedelta(days=1)
 
     return {
-        "active_days": len(sorted_days),
+        "active_days": len(series),
         "current_streak_days": current_streak,
         "longest_streak_days": longest_streak,
         "peak_day": peak_entry,
