@@ -4460,8 +4460,24 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="KEY=VALUE",
         help=(
-            "Set a plugin preference (e.g., show_sidebar_entrypoint=false or "
-            "precision_speed_hooks=true). May be repeated."
+            "Set a plugin preference (e.g., show_sidebar_entrypoint=false, "
+            "precision_speed_hooks=true, or agy_statusline=true). May be repeated."
+        ),
+    )
+    parser.add_argument(
+        "--enable-statusline",
+        action="store_true",
+        help=(
+            "Enable the token-usage live status line in ~/.gemini/antigravity-cli/settings.json "
+            "(shorthand for --set-pref agy_statusline=true)."
+        ),
+    )
+    parser.add_argument(
+        "--disable-statusline",
+        action="store_true",
+        help=(
+            "Disable the token-usage live status line in ~/.gemini/antigravity-cli/settings.json "
+            "and restore any previously saved statusLine (shorthand for --set-pref agy_statusline=false)."
         ),
     )
     parser.add_argument(
@@ -4476,9 +4492,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
-    if args.set_pref:
+    if args.enable_statusline and args.disable_statusline:
+        print(
+            "Error: --enable-statusline and --disable-statusline cannot be used together.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.set_pref or args.enable_statusline or args.disable_statusline:
         updates: Dict[str, Any] = {}
-        for item in args.set_pref:
+        for item in args.set_pref or []:
             if "=" not in item:
                 print(
                     f"Error: Invalid --set-pref {item!r}; expected KEY=VALUE.",
@@ -4487,23 +4510,44 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
             k, v = item.split("=", 1)
             updates[k.strip()] = v.strip()
+        if args.enable_statusline:
+            updates["agy_statusline"] = True
+        elif args.disable_statusline:
+            updates["agy_statusline"] = False
         try:
             prefs = preferences.save_preferences(updates)
         except (ValueError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
+        sls = prefs.get("statusline_sync")
         if args.format == "json":
             print(json.dumps(prefs, indent=2))
-        else:
-            print(f"Preferences saved to {prefs['prefs_path']}")
-            print(f"  show_sidebar_entrypoint : {prefs['show_sidebar_entrypoint']}")
-            print(f"  precision_speed_hooks   : {prefs['precision_speed_hooks']}")
-            hs = prefs.get("hooks_sync")
-            if isinstance(hs, Mapping):
-                if hs.get("synced"):
-                    print(f"  hooks.json synced       : {hs['hooks_path']} (enabled={hs['enabled']})")
-                elif hs.get("error"):
-                    print(f"  hooks.json note         : {hs['error']}")
+            if isinstance(sls, Mapping) and sls.get("error"):
+                return 1
+            return 0
+        print(f"Preferences saved to {prefs['prefs_path']}")
+        print(f"  show_sidebar_entrypoint : {prefs['show_sidebar_entrypoint']}")
+        print(f"  precision_speed_hooks   : {prefs['precision_speed_hooks']}")
+        print(f"  agy_statusline          : {prefs['agy_statusline']}")
+        hs = prefs.get("hooks_sync")
+        if isinstance(hs, Mapping):
+            if hs.get("synced"):
+                print(f"  hooks.json synced       : {hs['hooks_path']} (enabled={hs['enabled']})")
+            elif hs.get("error"):
+                print(f"  hooks.json note         : {hs['error']}")
+        if isinstance(sls, Mapping):
+            if sls.get("synced"):
+                if sls.get("enabled"):
+                    print(f"  agy settings.json       : {sls['settings_path']} (enabled=True)")
+                    print(f"  statusLine command      : {sls['command']}")
+                    print("  Note: If an agy TUI session is already open, run `/statusline on` or restart `agy`.")
+                elif sls.get("restored_previous"):
+                    print(f"  agy settings.json       : {sls['settings_path']} (restored previous statusLine)")
+                else:
+                    print(f"  agy settings.json       : {sls['settings_path']} (disabled)")
+            elif sls.get("error"):
+                print(f"  agy settings.json error : {sls['error']}", file=sys.stderr)
+                return 1
         return 0
 
     if args.show_prefs:
@@ -4514,7 +4558,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Preferences file        : {prefs['prefs_path']}")
             print(f"show_sidebar_entrypoint : {prefs['show_sidebar_entrypoint']}")
             print(f"precision_speed_hooks   : {prefs['precision_speed_hooks']}")
+            print(f"agy_statusline          : {prefs['agy_statusline']}")
             print(f"hooks.json              : {prefs['hooks_path']} (enabled={prefs['hooks_enabled_on_disk']}, writable={prefs['hooks_writable']})")
+            print(
+                f"agy settings.json       : {prefs['statusline_settings_path']} "
+                f"(enabled={prefs['statusline_enabled_on_disk']}, writable={prefs['statusline_writable']})"
+            )
             if prefs.get("env_overrides"):
                 print(f"env overrides           : {prefs['env_overrides']}")
         return 0

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -368,6 +369,116 @@ class TestMcpServerToolsAndPreferences(unittest.TestCase):
                 res_list2 = mcp_server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
                 tools2 = {t["name"]: t for t in res_list2["result"]["tools"]}
                 self.assertNotIn("com.google.antigravity/ui", tools2[mcp_server.LEADERBOARD_TOOL_NAME]["_meta"])
+
+    def test_agy_statusline_mcp_cli_and_backup_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "plugin"
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir(parents=True)
+            statusline_script = scripts_dir / "statusline.py"
+            statusline_script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+            prefs_file = Path(tmp) / "data" / "preferences.json"
+            settings_file = Path(tmp) / "agy-cli" / "settings.json"
+            settings_file.parent.mkdir(parents=True)
+            prior_sl = {
+                "type": "command",
+                "command": "~/.gemini/antigravity-cli/custom-bar.sh",
+                "enabled": True,
+            }
+            settings_file.write_text(
+                json.dumps({"theme": "dark", "statusLine": prior_sl}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+            env = {
+                "TOKEN_USAGE_PREFS_FILE": str(prefs_file),
+                "TOKEN_USAGE_AGY_SETTINGS_FILE": str(settings_file),
+                "PLUGIN_ROOT": str(root),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                # Preference tools are exposed to both model and app UI
+                res_list = mcp_server.handle_message({"jsonrpc": "2.0", "id": 20, "method": "tools/list"})
+                tools = {t["name"]: t for t in res_list["result"]["tools"]}
+                self.assertEqual(
+                    tools[mcp_server.GET_PREFS_TOOL_NAME]["_meta"]["ui"]["visibility"],
+                    ["model", "app"],
+                )
+                self.assertEqual(
+                    tools[mcp_server.UPDATE_PREFS_TOOL_NAME]["_meta"]["ui"]["visibility"],
+                    ["model", "app"],
+                )
+                self.assertIn(
+                    "agy_statusline",
+                    tools[mcp_server.UPDATE_PREFS_TOOL_NAME]["inputSchema"]["properties"],
+                )
+
+                # Enable via MCP tool: writes statusLine, preserves other keys, backs up prior_sl
+                res_en, _ = mcp_server.handle_message_with_notifications(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 21,
+                        "method": "tools/call",
+                        "params": {
+                            "name": mcp_server.UPDATE_PREFS_TOOL_NAME,
+                            "arguments": {"agy_statusline": True},
+                        },
+                    }
+                )
+                self.assertFalse(res_en["result"]["isError"])
+                sc = res_en["result"]["structuredContent"]
+                self.assertTrue(sc["agy_statusline"])
+                self.assertTrue(sc["statusline_enabled_on_disk"])
+                self.assertTrue(sc["statusline_sync"]["synced"])
+
+                on_disk = json.loads(settings_file.read_text(encoding="utf-8"))
+                self.assertEqual(on_disk["theme"], "dark")
+                self.assertEqual(on_disk["statusLine"]["type"], "command")
+                self.assertTrue(on_disk["statusLine"]["enabled"])
+                self.assertIn(str(statusline_script.resolve()), on_disk["statusLine"]["command"])
+
+                # Disable via CLI flag: restores prior_sl verbatim
+                with mock.patch("sys.stdout", new_callable=io.StringIO):
+                    rc_dis = token_usage.main(["--disable-statusline"])
+                self.assertEqual(rc_dis, 0)
+                restored = json.loads(settings_file.read_text(encoding="utf-8"))
+                self.assertEqual(restored["theme"], "dark")
+                self.assertEqual(restored["statusLine"], prior_sl)
+
+                # Disabling again does not clobber the unrelated prior_sl
+                with mock.patch("sys.stdout", new_callable=io.StringIO):
+                    rc_dis2 = token_usage.main(["--disable-statusline"])
+                self.assertEqual(rc_dis2, 0)
+                self.assertEqual(
+                    json.loads(settings_file.read_text(encoding="utf-8"))["statusLine"],
+                    prior_sl,
+                )
+
+                # Enable via CLI flag when no previous statusLine exists, then disable removes key
+                settings_file.write_text(json.dumps({"theme": "dark"}) + "\n", encoding="utf-8")
+                with mock.patch("sys.stdout", new_callable=io.StringIO):
+                    rc_en = token_usage.main(["--enable-statusline"])
+                self.assertEqual(rc_en, 0)
+                self.assertIn("statusLine", json.loads(settings_file.read_text(encoding="utf-8")))
+                with mock.patch("sys.stdout", new_callable=io.StringIO):
+                    rc_dis3 = token_usage.main(["--disable-statusline"])
+                self.assertEqual(rc_dis3, 0)
+                final_disk = json.loads(settings_file.read_text(encoding="utf-8"))
+                self.assertEqual(final_disk, {"theme": "dark"})
+
+                # Conflicting CLI flags rejected with exit code 2
+                with mock.patch("sys.stderr", new_callable=io.StringIO):
+                    rc_conflict = token_usage.main(["--enable-statusline", "--disable-statusline"])
+                self.assertEqual(rc_conflict, 2)
+
+                # Symlinked settings.json refused
+                real_target = Path(tmp) / "real.json"
+                real_target.write_text("{}\n", encoding="utf-8")
+                settings_file.unlink()
+                settings_file.symlink_to(real_target)
+                res_sym = preferences.sync_agy_statusline(True, plugin_root=root, env=env)
+                self.assertFalse(res_sym["synced"])
+                self.assertIn("symlink", res_sym["error"].lower())
 
 
 class TestSecurityHardening(unittest.TestCase):

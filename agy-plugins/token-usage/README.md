@@ -124,7 +124,10 @@ app-only UI tools) exposing:
   - `use_cache` *(boolean, default `true`)*: Use incremental SQLite index cache.
   - `format` *(`"markdown"` | `"artifact"` | `"json"` | `"text"`, default `"markdown"`)*: Text output format.
 
-And app-only preference tools (`get_token_usage_preferences`, `update_token_usage_preferences`) plus the UI resource:
+And preference tools (`get_token_usage_preferences`,
+`update_token_usage_preferences`, available to both chat/agent and the App UI)
+for inspecting and updating `show_sidebar_entrypoint`, `precision_speed_hooks`,
+and `agy_statusline`, plus the UI resource:
 
 - `ui://token-usage/app.html` (`text/html;profile=mcp-app`) — set
   `TOKEN_USAGE_APP_HTML` to point at an alternate file during UI development.
@@ -169,6 +172,11 @@ python3 scripts/token_usage.py --leaderboard --format artifact --no-quota
 python3 scripts/token_usage.py --show-prefs
 python3 scripts/token_usage.py --set-pref show_sidebar_entrypoint=false
 python3 scripts/token_usage.py --set-pref precision_speed_hooks=true
+python3 scripts/token_usage.py --set-pref agy_statusline=true
+
+# Enable or disable the agy TUI live status line in ~/.gemini/antigravity-cli/settings.json
+python3 scripts/token_usage.py --enable-statusline
+python3 scripts/token_usage.py --disable-statusline
 ```
 
 ### 4. Optional `agy` CLI Live Status Line
@@ -176,23 +184,44 @@ python3 scripts/token_usage.py --set-pref precision_speed_hooks=true
 Display live token, estimated cost (`Cost: $0.45`), context window
 (`Ctx: <used>/<max> (<pct>%)`), and model usage in the `agy` terminal status
 bar (does **not** invoke `agy usage --json` on status-line refresh ticks; reads
-`context_window.context_window_size` from stdin when provided):
+`context_window.context_window_size` from stdin when provided).
 
-```text
-/statusline /path/to/token-usage/scripts/statusline.py
-```
+You can enable it in any of three ways:
 
-Or add to `~/.gemini/antigravity-cli/settings.json`:
+1. **In chat (agent / MCP tool):** Ask the agent:
+   > Enable the token-usage status line
+   The agent calls `update_token_usage_preferences(agy_statusline=true)`, which
+   resolves the installed `scripts/statusline.py` path automatically and updates
+   `~/.gemini/antigravity-cli/settings.json` (preserving any previous
+   `statusLine` entry so asking to disable it restores what you had before).
+   If an `agy` TUI session is already open, run `/statusline on` or restart
+   `agy` to reload `settings.json`.
 
-```json
-{
-  "statusLine": {
-    "type": "command",
-    "command": "python3 /path/to/token-usage/scripts/statusline.py",
-    "enabled": true
-  }
-}
-```
+2. **In-TUI slash command (takes effect immediately):**
+   ```text
+   /statusline ~/.gemini/config/plugins/token-usage/scripts/statusline.py
+   ```
+
+3. **Standalone CLI flag (or manual `settings.json` edit):**
+   ```bash
+   python3 ~/.gemini/config/plugins/token-usage/scripts/token_usage.py --enable-statusline
+   # To disable and restore any previous statusLine:
+   python3 ~/.gemini/config/plugins/token-usage/scripts/token_usage.py --disable-statusline
+   ```
+
+   Or add manually to `~/.gemini/antigravity-cli/settings.json`:
+
+   ```json
+   {
+     "statusLine": {
+       "type": "command",
+       "command": "python3 ~/.gemini/config/plugins/token-usage/scripts/statusline.py",
+       "enabled": true
+     }
+   }
+   ```
+
+*(The `~/.gemini/config/plugins/token-usage/...` path applies when installed globally via `agy plugin install` on macOS/Linux. On Windows, use `%USERPROFILE%\.gemini\config\plugins\token-usage\scripts\statusline.py`; if running directly from a workspace checkout via `.agents/plugins.json`, point to your checkout path instead — or use option 1 / `--enable-statusline`, which resolves the installed path automatically.)*
 
 ## Account-Plan Quota Notes
 

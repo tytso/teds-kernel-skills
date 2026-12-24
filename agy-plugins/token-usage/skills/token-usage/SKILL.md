@@ -8,10 +8,13 @@ description: >-
   (including cache savings and unpriced call tracking), every model used by the
   current Antigravity conversation (including spawned subagents), historical
   cross-session leaderboards (ranking heaviest conversations across all time or
-  any window), and the remaining 5-hour and weekly rolling quota. Use when the
-  user invokes /token-usage or asks how many tokens, how much it cost, how fast
-  the model is generating (tok/s), which conversations used the most tokens,
-  which models were used, or how much quota remains.
+  any window), and the remaining 5-hour and weekly rolling quota. Also enables
+  or disables the agy TUI live status line and other token-usage plugin
+  preferences. Use when the user invokes /token-usage or asks how many tokens,
+  how much it cost, how fast the model is generating (tok/s), which
+  conversations used the most tokens, which models were used, how much quota
+  remains, or to enable/disable the token-usage status line or plugin
+  preferences.
 ---
 
 # Token Usage
@@ -50,6 +53,21 @@ the **Artifacts** side pane.
      - `limit`: `10` (or user-requested count up to `100`)
      - `app_data_dir`: optional override from `<user_information>`
      - `format`: `"artifact"` when an `Artifact Directory Path` is present, else `"markdown"`.
+   - **Enable / disable `agy` TUI status line or plugin preferences** (when the
+     user asks to enable or disable the token-usage status line in `agy`, check
+     preferences, or toggle `precision_speed_hooks` / `show_sidebar_entrypoint`):
+     - Call `get_token_usage_preferences` to inspect current state, or
+       `update_token_usage_preferences` with `agy_statusline: true` (or `false`,
+       which restores any previously configured `statusLine`).
+     - **Fallback** if the MCP tool is unavailable: run
+       ```bash
+       python3 <path-to-token-usage-plugin>/scripts/token_usage.py --enable-statusline
+       # or --disable-statusline / --show-prefs
+       ```
+     - After enabling `agy_statusline`, tell the user that `~/.gemini/antigravity-cli/settings.json`
+       was updated and, if they are already in an open `agy` TUI session, to run
+       `/statusline on` or restart `agy` to pick up the change (no `token_usage.md`
+       artifact needs to be written for preference-only requests).
    - **Fallback**: If the MCP tool is unavailable, run
      [token_usage.py](../../scripts/token_usage.py) directly:
      ```bash

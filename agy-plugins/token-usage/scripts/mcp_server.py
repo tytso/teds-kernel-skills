@@ -232,7 +232,10 @@ def _build_leaderboard_tool_definition(show_sidebar_entrypoint: bool) -> Dict[st
 
 GET_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
     "name": GET_PREFS_TOOL_NAME,
-    "description": "Return current token-usage plugin preferences and hooks.json status.",
+    "description": (
+        "Return current token-usage plugin preferences, hooks.json status, "
+        "and agy CLI statusLine status in ~/.gemini/antigravity-cli/settings.json."
+    ),
     "inputSchema": {
         "type": "object",
         "properties": {},
@@ -245,7 +248,7 @@ GET_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
         "openWorldHint": False,
     },
     "_meta": {
-        "ui": {"visibility": ["app"]},
+        "ui": {"visibility": ["model", "app"]},
     },
 }
 
@@ -253,7 +256,8 @@ UPDATE_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
     "name": UPDATE_PREFS_TOOL_NAME,
     "description": (
         "Update persistent token-usage plugin preferences (show_sidebar_entrypoint, "
-        "precision_speed_hooks) and sync hooks.json."
+        "precision_speed_hooks, agy_statusline), sync hooks.json, and enable/disable "
+        "the agy TUI live statusLine in ~/.gemini/antigravity-cli/settings.json."
     ),
     "inputSchema": {
         "type": "object",
@@ -272,6 +276,14 @@ UPDATE_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
                     "millisecond speed telemetry, final-turn coverage, and in-flight timer."
                 ),
             },
+            "agy_statusline": {
+                "type": "boolean",
+                "description": (
+                    "Enable or disable the token-usage live status line in "
+                    "~/.gemini/antigravity-cli/settings.json (disabling restores any "
+                    "previously configured statusLine)."
+                ),
+            },
         },
         "additionalProperties": False,
     },
@@ -282,7 +294,7 @@ UPDATE_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
         "openWorldHint": False,
     },
     "_meta": {
-        "ui": {"visibility": ["app"]},
+        "ui": {"visibility": ["model", "app"]},
     },
 }
 
