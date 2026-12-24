@@ -1,0 +1,977 @@
+{
+  "schemaVersion": 2,
+  "catalogVersion": "2026.12.24.1",
+  "updatedAt": "2026-12-24T00:00:00Z",
+  "currency": "USD",
+  "unit": "usd_per_1m_tokens",
+  "sources": {
+    "anthropic": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "openai": "https://platform.openai.com/docs/pricing",
+    "google": "https://cloud.google.com/vertex-ai/pricing",
+    "models_dev": "https://models.dev/api.json",
+    "litellm": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+  },
+  "models": {
+    "claude-fable-5-2": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 8.0,
+          "cache": 0.2,
+          "cache_write": 10.0,
+          "cache_write_1h": 16.0,
+          "output": 40.0,
+          "fast_multiplier": 2.0
+        }
+      },
+      "max_context_tokens": 1000000,
+      "short": "fable-5.2"
+    },
+    "claude-mythos-5-2": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 8.0,
+          "cache": 0.2,
+          "cache_write": 10.0,
+          "cache_write_1h": 16.0,
+          "output": 40.0,
+          "fast_multiplier": 2.0
+        }
+      },
+      "max_context_tokens": 1000000
+    },
+    "claude-fable-5-1": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 10.0,
+          "cache": 0.25,
+          "cache_write": 12.5,
+          "cache_write_1h": 20.0,
+          "output": 50.0
+        }
+      },
+      "max_context_tokens": 1000000,
+      "short": "fable-5.1"
+    },
+    "claude-mythos-5-1": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 10.0,
+          "cache": 0.25,
+          "cache_write": 12.5,
+          "cache_write_1h": 20.0,
+          "output": 50.0
+        }
+      },
+      "max_context_tokens": 1000000
+    },
+    "claude-fable-5": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 10.0,
+          "cache": 1.0,
+          "cache_write": 12.5,
+          "cache_write_1h": 20.0,
+          "output": 50.0
+        }
+      },
+      "max_context_tokens": 1000000,
+      "short": "fable-5"
+    },
+    "claude-mythos-5": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 10.0,
+          "cache": 1.0,
+          "cache_write": 12.5,
+          "cache_write_1h": 20.0,
+          "output": 50.0
+        }
+      },
+      "max_context_tokens": 1000000
+    },
+    "claude-opus-5-6": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 4.0,
+          "cache": 0.2,
+          "cache_write": 5.0,
+          "cache_write_1h": 8.0,
+          "output": 20.0,
+          "fast_multiplier": 2.0
+        }
+      },
+      "max_context_tokens": 1000000
+    },
+    "claude-opus-5-5": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 4.0,
+          "cache": 0.2,
+          "cache_write": 5.0,
+          "cache_write_1h": 8.0,
+          "output": 20.0,
+          "fast_multiplier": 2.0
+        }
+      },
+      "max_context_tokens": 1000000,
+      "short": "opus-5.5"
+    },
+    "claude-opus-5": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 5.0,
+          "cache": 0.5,
+          "cache_write": 6.25,
+          "cache_write_1h": 10.0,
+          "output": 25.0,
+          "fast_multiplier": 2.0
+        }
+      },
+      "max_context_tokens": 1000000,
+      "short": "opus-5"
+    },
+    "claude-opus-4-8": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 5.0,
+          "cache": 0.5,
+          "cache_write": 6.25,
+          "cache_write_1h": 10.0,
+          "output": 25.0
+        }
+      },
+      "max_context_tokens": 1000000,
+      "short": "opus-4.8"
+    },
+    "claude-opus-4-7": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 5.0,
+          "cache": 0.5,
+          "cache_write": 6.25,
+          "cache_write_1h": 10.0,
+          "output": 25.0
+        }
+      },
+      "max_context_tokens": 1000000,
+      "short": "opus-4.7"
+    },
+    "claude-opus-4-6": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 5.0,
+          "cache": 0.5,
+          "cache_write": 6.25,
+          "cache_write_1h": 10.0,
+          "output": 25.0
+        }
+      },
+      "max_context_tokens": 1000000,
+      "short": "opus-4.6"
+    },
+    "claude-opus-4-5": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 5.0,
+          "cache": 0.5,
+          "cache_write": 6.25,
+          "cache_write_1h": 10.0,
+          "output": 25.0
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "opus-4.5"
+    },
+    "claude-opus-4-1": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 15.0,
+          "cache": 1.5,
+          "cache_write": 18.75,
+          "cache_write_1h": 30.0,
+          "output": 75.0
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "opus-4.1"
+    },
+    "claude-opus-4": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 15.0,
+          "cache": 1.5,
+          "cache_write": 18.75,
+          "cache_write_1h": 30.0,
+          "output": 75.0
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "opus-4"
+    },
+    "claude-sonnet-5-6": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 2.0,
+          "cache": 0.1,
+          "cache_write": 2.5,
+          "cache_write_1h": 4.0,
+          "output": 10.0
+        }
+      },
+      "max_context_tokens": 1000000
+    },
+    "claude-sonnet-5-5": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 2.0,
+          "cache": 0.1,
+          "cache_write": 2.5,
+          "cache_write_1h": 4.0,
+          "output": 10.0
+        }
+      },
+      "max_context_tokens": 1000000,
+      "short": "sonnet-5.5"
+    },
+    "claude-sonnet-5": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 2.0,
+          "cache": 0.2,
+          "cache_write": 2.5,
+          "cache_write_1h": 4.0,
+          "output": 10.0
+        }
+      },
+      "max_context_tokens": 1000000,
+      "short": "sonnet-5"
+    },
+    "claude-sonnet-4-6": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "cache_write_1h": 6.0,
+          "output": 15.0
+        }
+      },
+      "max_context_tokens": 1000000,
+      "short": "sonnet"
+    },
+    "claude-sonnet-4-5": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "cache_write_1h": 6.0,
+          "output": 15.0
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "sonnet-4.5"
+    },
+    "claude-sonnet-4": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "cache_write_1h": 6.0,
+          "output": 15.0
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "sonnet-4"
+    },
+    "claude-haiku-5-5": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 0.1,
+          "cache": 0.01,
+          "cache_write": 0.125,
+          "cache_write_1h": 0.2,
+          "output": 0.5,
+          "tiers": [
+            {
+              "above_prompt_tokens": 100000,
+              "input": 0.5,
+              "cache": 0.05,
+              "cache_write": 0.625,
+              "cache_write_1h": 1.0,
+              "output": 2.5
+            }
+          ]
+        }
+      },
+      "max_context_tokens": 1000000,
+      "short": "haiku-5.5"
+    },
+    "claude-haiku-4-5": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 1.0,
+          "cache": 0.1,
+          "cache_write": 1.25,
+          "cache_write_1h": 2.0,
+          "output": 5.0
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "haiku-4.5"
+    },
+    "claude-opus-4-0": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 15.0,
+          "cache": 1.5,
+          "cache_write": 18.75,
+          "cache_write_1h": 30.0,
+          "output": 75.0
+        }
+      },
+      "max_context_tokens": 200000
+    },
+    "claude-sonnet-4-0": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "cache_write_1h": 6.0,
+          "output": 15.0
+        }
+      },
+      "max_context_tokens": 200000
+    },
+    "claude-3-7-sonnet": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "cache_write_1h": 6.0,
+          "output": 15.0
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "sonnet-3.7"
+    },
+    "claude-3-5-sonnet": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "cache_write_1h": 6.0,
+          "output": 15.0
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "sonnet-3.5"
+    },
+    "claude-3-5-haiku": {
+      "family": "Claude",
+      "channels": {
+        "anthropic_direct": {
+          "input": 0.8,
+          "cache": 0.08,
+          "cache_write": 1.0,
+          "cache_write_1h": 1.6,
+          "output": 4.0
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "haiku-3.5"
+    },
+    "gpt-6.3-astra": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 8.0,
+          "cache": 0.4,
+          "output": 40.0
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-6.3-astra"
+    },
+    "gpt-6.2-astra": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 8.0,
+          "cache": 0.4,
+          "output": 40.0
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-6.2-astra"
+    },
+    "gpt-6.2-sol": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-6.2-sol"
+    },
+    "gpt-6-astra": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 10.0,
+          "cache": 1.0,
+          "output": 50.0
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-6-astra"
+    },
+    "gpt-6.1-sol": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-6.1-sol"
+    },
+    "gpt-6.1-terra": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 1.0,
+          "cache": 0.05,
+          "output": 5.0
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-6.1-terra"
+    },
+    "gpt-6-sol": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 10.0
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-6-sol"
+    },
+    "gpt-6-luna": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 0.1,
+          "cache": 0.01,
+          "output": 0.5
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-6-luna"
+    },
+    "gpt-5.6": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 4.0,
+          "cache": 0.4,
+          "output": 20.0
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-5.6"
+    },
+    "gpt-5.6-sol": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 4.0,
+          "cache": 0.4,
+          "output": 20.0
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-5.6-sol"
+    },
+    "gpt-5.6-terra": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 12.0
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-5.6-terra"
+    },
+    "gpt-5.6-luna": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 0.2,
+          "cache": 0.02,
+          "output": 1.2
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-5.6-luna"
+    },
+    "gpt-5.5": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 5.0,
+          "cache": 0.5,
+          "output": 30.0
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-5.5"
+    },
+    "gpt-5.4": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 2.5,
+          "cache": 0.25,
+          "output": 15.0
+        }
+      },
+      "max_context_tokens": 1050000,
+      "short": "gpt-5.4"
+    },
+    "gpt-5.4-mini": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 4.5
+        }
+      },
+      "max_context_tokens": 400000,
+      "short": "gpt-5.4-mini"
+    },
+    "gpt-5.4-nano": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 0.2,
+          "cache": 0.02,
+          "output": 1.25
+        }
+      },
+      "max_context_tokens": 400000,
+      "short": "gpt-5.4-nano"
+    },
+    "gpt-5.3-codex": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 1.75,
+          "cache": 0.175,
+          "output": 14.0
+        }
+      },
+      "max_context_tokens": 400000,
+      "short": "gpt-5.3-codex"
+    },
+    "gpt-5.2": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 1.75,
+          "cache": 0.175,
+          "output": 14.0
+        }
+      },
+      "max_context_tokens": 400000,
+      "short": "gpt-5.2"
+    },
+    "gpt-5.1": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 1.25,
+          "cache": 0.125,
+          "output": 10.0
+        }
+      },
+      "max_context_tokens": 400000,
+      "short": "gpt-5.1"
+    },
+    "gpt-5": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 1.25,
+          "cache": 0.125,
+          "output": 10.0
+        }
+      },
+      "max_context_tokens": 400000,
+      "short": "gpt-5"
+    },
+    "gpt-5-mini": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 0.25,
+          "cache": 0.025,
+          "output": 2.0
+        }
+      },
+      "max_context_tokens": 400000,
+      "short": "gpt-5-mini"
+    },
+    "gpt-5-nano": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 0.05,
+          "cache": 0.005,
+          "output": 0.4
+        }
+      },
+      "max_context_tokens": 400000,
+      "short": "gpt-5-nano"
+    },
+    "gpt-4.1": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 2.0,
+          "cache": 0.5,
+          "output": 8.0
+        }
+      },
+      "max_context_tokens": 1047576,
+      "short": "gpt-4.1"
+    },
+    "gpt-4.1-mini": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 0.4,
+          "cache": 0.1,
+          "output": 1.6
+        }
+      },
+      "max_context_tokens": 1047576,
+      "short": "gpt-4.1-mini"
+    },
+    "gpt-4o": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 2.5,
+          "cache": 1.25,
+          "output": 10.0
+        }
+      },
+      "max_context_tokens": 128000,
+      "short": "gpt-4o"
+    },
+    "gpt-4o-mini": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 0.15,
+          "cache": 0.075,
+          "output": 0.6
+        }
+      },
+      "max_context_tokens": 128000,
+      "short": "gpt-4o-mini"
+    },
+    "o4-mini": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 1.1,
+          "cache": 0.275,
+          "output": 4.4
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "o4-mini"
+    },
+    "o3": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 2.0,
+          "cache": 0.5,
+          "output": 8.0
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "o3"
+    },
+    "o3-mini": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 1.1,
+          "cache": 0.55,
+          "output": 4.4
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "o3-mini"
+    },
+    "gpt-oss-120b-medium": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 0.8,
+          "cache": 0.1,
+          "output": 2.4
+        }
+      },
+      "max_context_tokens": 128000,
+      "short": "gpt-oss"
+    },
+    "o1": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 15.0,
+          "cache": 7.5,
+          "output": 60.0
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "o1"
+    },
+    "o1-mini": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 1.1,
+          "cache": 0.55,
+          "output": 4.4
+        }
+      },
+      "max_context_tokens": 200000,
+      "short": "o1-mini"
+    },
+    "gpt-5-codex": {
+      "family": "GPT",
+      "channels": {
+        "openai_direct": {
+          "input": 1.25,
+          "cache": 0.125,
+          "output": 10.0
+        }
+      },
+      "max_context_tokens": 400000,
+      "short": "gpt-5-codex"
+    },
+    "gemini-4-helix": {
+      "family": "Gemini",
+      "channels": {
+        "google_gemini": {
+          "input": 0.3,
+          "cache": 0.015,
+          "output": 2.5
+        }
+      },
+      "short": "helix-4"
+    },
+    "gemini-helix": {
+      "family": "Gemini",
+      "channels": {
+        "google_gemini": {
+          "input": 0.3,
+          "cache": 0.015,
+          "output": 2.5
+        }
+      },
+      "short": "helix"
+    },
+    "gemini-3.1-pro-preview": {
+      "family": "Gemini",
+      "channels": {
+        "google_gemini": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 12.0
+        }
+      },
+      "short": "pro-3.1",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.1-pro-preview-customtools": {
+      "family": "Gemini",
+      "channels": {
+        "google_gemini": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 12.0
+        }
+      },
+      "short": "pro-3.1",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.1-pro": {
+      "family": "Gemini",
+      "channels": {
+        "google_gemini": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 12.0
+        }
+      },
+      "short": "pro-3.1",
+      "max_context_tokens": 1048576
+    },
+    "gemini-pro-default": {
+      "family": "Gemini",
+      "channels": {
+        "google_gemini": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 12.0
+        }
+      },
+      "short": "pro-3.1"
+    },
+    "gemini-pro-agent": {
+      "family": "Gemini",
+      "channels": {
+        "google_gemini": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 12.0
+        }
+      },
+      "short": "pro-3.1"
+    },
+    "gemini-3-pro-image-preview": {
+      "family": "Gemini",
+      "channels": {
+        "google_gemini": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 12.0
+        }
+      },
+      "short": "pro-3-img",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3-pro-image": {
+      "family": "Gemini",
+      "channels": {
+        "google_gemini": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 12.0
+        }
+      },
+      "short": "pro-3-img",
+      "max_context_tokens": 1048576
+    },
+    "gemini-2.5-pro": {
+      "family": "Gemini",
+      "channels": {
+        "google_gemini": {
+          "input": 1.25,
+          "cache": 0.125,
+          "output": 10.0
+        }
+      },
+      "short": "pro-2.5",
+      "max_context_tokens": 1048576
+    },
+    "gemini-1.5-pro": {
+      "family": "Gemini",
+      "channels": {
+        "google_gemini": {
+          "input": 1.25,
+          "cache": 0.3125,
+          "output": 5.0
+        }
+      },
+      "short": "pro-1.5",
+      "max_context_tokens": 2097152
+    }
+  },
+  "context_prefixes": {
+    "gemini-1.5-pro": 2097152,
+    "gemini-4-neon": 1048576,
+    "gemini-4-carbon": 1048576,
+    "gemini-4-argon": 1048576,
+    "gemini-4-hydrogen": 1048576,
+    "gemini-helium": 1048576,
+    "gemini-pro-orchestrator": 1048576,
+    "gemini-flash-worker": 1048576,
+    "gemini-3": 1048576,
+    "gemini-2.5": 1048576,
+    "gemini-2.0": 1048576,
+    "gemini-1.5-flash": 1048576,
+    "claude-fable-5": 1000000,
+    "claude-mythos-5": 1000000,
+    "claude-opus-5": 1000000,
+    "claude-sonnet-5": 1000000,
+    "claude-haiku-5": 1000000,
+    "claude-opus-4-8": 1000000,
+    "claude-opus-4-7": 1000000,
+    "claude-opus-4-6": 1000000,
+    "claude-sonnet-4-6": 1000000,
+    "claude-opus-4": 200000,
+    "claude-sonnet-4": 200000,
+    "claude-haiku-4": 200000,
+    "claude-3-": 200000,
+    "gpt-6": 1050000,
+    "gpt-5": 400000,
+    "gpt-4.1": 1047576,
+    "gpt-4o": 128000,
+    "gpt-oss": 128000,
+    "o4-mini": 200000,
+    "o4": 200000,
+    "o3": 200000,
+    "o1": 200000,
+    "codex-mini": 200000
+  }
+}

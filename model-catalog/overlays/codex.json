@@ -1,0 +1,111 @@
+{
+  "target": "codex-plugins/token-usage/scripts/model_catalog.json",
+  "channel": "openai_direct",
+  "fallback_channels": [
+    "openai_direct"
+  ],
+  "alternate_channels": [],
+  "include_families": [
+    "GPT"
+  ],
+  "include_metadata": false,
+  "sources": {
+    "openai": "https://platform.openai.com/docs/pricing",
+    "openai_models": "https://platform.openai.com/docs/models"
+  },
+  "context_prefixes": {
+    "gpt-6": 1050000,
+    "gpt-5.6": 1050000,
+    "gpt-5.5": 1050000,
+    "gpt-5.4-mini": 400000,
+    "gpt-5.4-nano": 400000,
+    "gpt-5.4": 1050000,
+    "gpt-5": 400000,
+    "gpt-4.1": 1047576,
+    "gpt-4o": 128000,
+    "o4-mini": 200000,
+    "o3": 200000,
+    "o1": 200000,
+    "codex-mini": 200000
+  },
+  "usable_context_prefixes": {
+    "gpt-6": 922000,
+    "gpt-5.6": 922000,
+    "gpt-5.5": 922000,
+    "gpt-5.4-mini": 272000,
+    "gpt-5.4-nano": 272000,
+    "gpt-5.4": 922000,
+    "gpt-5": 272000
+  },
+  "model_overrides": {
+    "gpt-6.3-astra": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-6.2-astra": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-6.2-sol": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-6-astra": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-6.1-sol": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-6.1-terra": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-6-sol": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-6-luna": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-5.6": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-5.6-sol": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-5.6-terra": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-5.6-luna": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-5.5": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-5.4": {
+      "usable_context_tokens": 922000
+    },
+    "gpt-5.4-mini": {
+      "usable_context_tokens": 272000
+    },
+    "gpt-5.4-nano": {
+      "usable_context_tokens": 272000
+    },
+    "gpt-5.3-codex": {
+      "usable_context_tokens": 272000
+    },
+    "gpt-5.2": {
+      "usable_context_tokens": 272000
+    },
+    "gpt-5.1": {
+      "usable_context_tokens": 272000
+    },
+    "gpt-5": {
+      "usable_context_tokens": 272000
+    },
+    "gpt-5-mini": {
+      "usable_context_tokens": 272000
+    },
+    "gpt-5-nano": {
+      "usable_context_tokens": 272000
+    },
+    "gpt-5-codex": {
+      "usable_context_tokens": 272000
+    }
+  }
+}

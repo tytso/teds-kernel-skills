@@ -38,7 +38,7 @@ see [Differences from the Antigravity plugin](#differences-from-the-antigravity-
   API-equivalent USD cost.
 - **API-equivalent cost & cache savings**: Computes per-call, per-model,
   subagent, and combined USD cost using the bundled
-  `scripts/pricing_catalog.json` (USD per 1M tokens), including separate 5-minute
+  `scripts/model_catalog.json` (USD per 1M tokens and model context limits), including separate 5-minute
   and 1-hour cache write rates, prompt-size price tiers, fast mode, US-only
   inference, web searches, and time-phased rates. Marks partial totals with `+`
   when any call is unpriced (unknown models are never given placeholder prices).
@@ -450,7 +450,7 @@ The directory is created with mode `0700` and the database with mode `0600`.
   prefixes to positive integers (e.g., `{"my-model": 512000}`) to override
   built-in context window limits.
 - Set `TOKEN_USAGE_PRICING_FILE` to a JSON pricing catalog path (or pass
-  `--pricing-file`) to override or extend `scripts/pricing_catalog.json`.
+  `--model-catalog` / `--pricing-file`) to override or extend `scripts/model_catalog.json`.
 - Set `TOKEN_USAGE_MODEL_PRICING` to a JSON object mapping model IDs or prefixes
   to `{"input": ..., "cache": ..., "output": ..., "cache_write": ...,
   "cache_write_1h": ...}` rates (USD per 1M tokens) to override catalog rates

@@ -170,13 +170,23 @@ def _pricing_fingerprint(
     ver = str(pricing_catalog.get("catalog_version") or "unknown")
     environ = env if env is not None else os.environ
     env_override = environ.get("TOKEN_USAGE_MODEL_PRICING") or ""
-    env_file = environ.get("TOKEN_USAGE_PRICING_FILE") or ""
-    if env_override or env_file:
+    env_channel = environ.get("TOKEN_USAGE_BILLING_CHANNEL") or ""
+    env_files = [
+        f
+        for f in (
+            environ.get("TOKEN_USAGE_MODEL_CATALOG") or "",
+            environ.get("TOKEN_USAGE_PRICING_FILE") or "",
+        )
+        if f
+    ]
+    if env_override or env_channel or env_files:
         h = hashlib.sha256()
         h.update(env_override.encode("utf-8"))
         h.update(b"\x00")
-        h.update(env_file.encode("utf-8"))
-        if env_file:
+        h.update(env_channel.encode("utf-8"))
+        for env_file in env_files:
+            h.update(b"\x00")
+            h.update(env_file.encode("utf-8"))
             try:
                 st = Path(env_file).expanduser().stat()
                 h.update(f"\x00{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))

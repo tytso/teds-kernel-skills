@@ -52,7 +52,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import speed_telemetry  # noqa: E402
-DEFAULT_PRICING_CATALOG_PATH = SCRIPT_DIR / "pricing_catalog.json"
+DEFAULT_MODEL_CATALOG_PATH = SCRIPT_DIR / "model_catalog.json"
+DEFAULT_PRICING_CATALOG_PATH = DEFAULT_MODEL_CATALOG_PATH
 DEFAULT_APP_HTML_PATH = SCRIPT_DIR.parent / "ui" / "app.html"
 MODEL_PRICING_MAX_RATE = 10_000.0
 # Cache write multipliers relative to base input, used when a pricing entry
@@ -66,19 +67,6 @@ _SAFE_DATE_SUFFIX_RE = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
 _SAFE_VERSION_SUFFIX_RE = re.compile(r"-latest$")
 _SAFE_EFFORT_SUFFIX_RE = re.compile(r"-(?:xhigh|high|medium|low|max)$")
 _BUILTIN_PRICING_CATALOG_CACHE: Optional[Dict[str, Any]] = None
-
-# Known model maximum context window sizes (tokens), ordered specific-before-general.
-MODEL_MAX_CONTEXT_PREFIXES: Tuple[Tuple[str, int], ...] = (
-    # Codex reports each model's usable window in its token_count events;
-    # this table is only a fallback for rollouts that lack it.
-    ("gpt-5", 272_000),
-    ("gpt-4.1", 1_047_576),
-    ("gpt-4o", 128_000),
-    ("o4-mini", 200_000),
-    ("o3", 200_000),
-    ("o1", 200_000),
-    ("codex-mini", 200_000),
-)
 
 
 def normalize_model_id(model: str) -> str:
@@ -117,6 +105,7 @@ def resolve_model_max_context(
     override_max_tokens: Optional[int] = None,
     runtime_max_tokens: Optional[int] = None,
     env: Optional[Mapping[str, str]] = None,
+    pricing_catalog: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Optional[int], Optional[str]]:
     """Resolve maximum context window tokens and source for the given model."""
     if override_max_tokens is not None:
@@ -150,10 +139,28 @@ def resolve_model_max_context(
         if best_prefix is not None:
             return env_limits[best_prefix], "env_override"
 
+    catalog = (
+        pricing_catalog
+        if pricing_catalog is not None
+        else load_pricing_catalog(env=env)
+    )
+    usable_limits: Mapping[str, int] = catalog.get("usable_context_limits") or {}
+    context_limits: Mapping[str, int] = catalog.get("context_limits") or {}
+    usable_prefixes: Sequence[Tuple[str, int]] = catalog.get("usable_context_prefixes") or ()
+    context_prefixes: Sequence[Tuple[str, int]] = catalog.get("context_prefixes") or ()
+
     normalized = normalize_model_id(model_key)
-    for prefix, limit in MODEL_MAX_CONTEXT_PREFIXES:
-        if normalized.startswith(prefix):
-            return limit, "known_model_table"
+    for limit_map in (usable_limits, context_limits):
+        candidate: Optional[str] = normalized
+        while candidate:
+            if candidate in limit_map:
+                return limit_map[candidate], "model_catalog"
+            candidate = _strip_safe_model_suffix(candidate)
+
+    for prefix_table in (usable_prefixes, context_prefixes):
+        for prefix, limit in prefix_table:
+            if normalized.startswith(prefix):
+                return limit, "model_catalog"
 
     return None, None
 
@@ -264,29 +271,112 @@ def _normalize_pricing_entry(
     }
 
 
+def _parse_positive_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _parse_prefix_table(raw: Any) -> List[Tuple[str, int]]:
+    out: List[Tuple[str, int]] = []
+    if isinstance(raw, Mapping):
+        for key, val in raw.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            limit = _parse_positive_int(val)
+            if limit is not None:
+                out.append((key.strip().lower(), limit))
+    return out
+
+
 def _parse_pricing_payload(
     payload: Any,
     source: str,
-) -> Tuple[Dict[str, Dict[str, Any]], Optional[str]]:
+) -> Dict[str, Any]:
+    empty: Dict[str, Any] = {
+        "pricing": {},
+        "context_limits": {},
+        "usable_context_limits": {},
+        "context_prefixes": [],
+        "usable_context_prefixes": [],
+        "channel": None,
+        "catalog_version": None,
+    }
     if not isinstance(payload, Mapping):
-        return {}, None
-    raw_pricing = payload.get("pricing") if "pricing" in payload else payload
+        return empty
 
     pricing: Dict[str, Dict[str, Any]] = {}
-    if isinstance(raw_pricing, Mapping):
-        for key, val in raw_pricing.items():
-            if not isinstance(key, str) or not key.strip():
+    context_limits: Dict[str, int] = {}
+    usable_context_limits: Dict[str, int] = {}
+
+    if isinstance(payload.get("models"), Mapping):
+        for key, val in payload["models"].items():
+            if not isinstance(key, str) or not key.strip() or not isinstance(val, Mapping):
                 continue
             norm_key = key.strip().lower()
-            entry = _normalize_pricing_entry(val, matched_model=norm_key, source=source)
+            max_ctx = _parse_positive_int(val.get("max_context_tokens"))
+            if max_ctx is not None:
+                context_limits[norm_key] = max_ctx
+            usable_ctx = _parse_positive_int(val.get("usable_context_tokens"))
+            if usable_ctx is not None:
+                usable_context_limits[norm_key] = usable_ctx
+            raw_pricing_block = val.get("pricing") if isinstance(val.get("pricing"), Mapping) else val
+            entry = _normalize_pricing_entry(raw_pricing_block, matched_model=norm_key, source=source)
             if entry is not None:
+                raw_ch = val.get("channel_pricing")
+                if isinstance(raw_ch, Mapping):
+                    ch_map: Dict[str, Dict[str, Any]] = {}
+                    for ch_name, ch_val in raw_ch.items():
+                        if not isinstance(ch_name, str) or not ch_name.strip():
+                            continue
+                        ch_entry = _normalize_pricing_entry(
+                            ch_val, matched_model=norm_key, source=f"{source}:{ch_name.strip().lower()}"
+                        )
+                        if ch_entry is not None:
+                            ch_map[ch_name.strip().lower()] = ch_entry
+                    if ch_map:
+                        entry["channel_pricing"] = ch_map
                 pricing[norm_key] = entry
+    else:
+        raw_pricing = payload.get("pricing") if "pricing" in payload else payload
+        if isinstance(raw_pricing, Mapping):
+            for key, val in raw_pricing.items():
+                if not isinstance(key, str) or not key.strip():
+                    continue
+                norm_key = key.strip().lower()
+                if isinstance(val, Mapping):
+                    max_ctx = _parse_positive_int(val.get("max_context_tokens"))
+                    if max_ctx is not None:
+                        context_limits[norm_key] = max_ctx
+                    usable_ctx = _parse_positive_int(val.get("usable_context_tokens"))
+                    if usable_ctx is not None:
+                        usable_context_limits[norm_key] = usable_ctx
+                entry = _normalize_pricing_entry(val, matched_model=norm_key, source=source)
+                if entry is not None:
+                    pricing[norm_key] = entry
+
+    context_prefixes = _parse_prefix_table(payload.get("context_prefixes"))
+    usable_context_prefixes = _parse_prefix_table(payload.get("usable_context_prefixes"))
 
     raw_ver = payload.get("catalogVersion")
     catalog_version = (
         raw_ver.strip() if isinstance(raw_ver, str) and raw_ver.strip() else None
     )
-    return pricing, catalog_version
+    raw_channel = payload.get("channel")
+    channel = (
+        raw_channel.strip().lower()
+        if isinstance(raw_channel, str) and raw_channel.strip()
+        else None
+    )
+    return {
+        "pricing": pricing,
+        "context_limits": context_limits,
+        "usable_context_limits": usable_context_limits,
+        "context_prefixes": context_prefixes,
+        "usable_context_prefixes": usable_context_prefixes,
+        "channel": channel,
+        "catalog_version": catalog_version,
+    }
 
 
 def _load_builtin_pricing_catalog() -> Dict[str, Any]:
@@ -294,48 +384,79 @@ def _load_builtin_pricing_catalog() -> Dict[str, Any]:
     if _BUILTIN_PRICING_CATALOG_CACHE is not None:
         return _BUILTIN_PRICING_CATALOG_CACHE
     try:
-        raw_text = DEFAULT_PRICING_CATALOG_PATH.read_text(encoding="utf-8")
+        raw_text = DEFAULT_MODEL_CATALOG_PATH.read_text(encoding="utf-8")
         payload = json.loads(raw_text)
     except (OSError, json.JSONDecodeError):
         _BUILTIN_PRICING_CATALOG_CACHE = {
             "pricing": {},
+            "context_limits": {},
+            "usable_context_limits": {},
+            "context_prefixes": [],
+            "usable_context_prefixes": [],
+            "channel": None,
             "catalog_version": None,
         }
         return _BUILTIN_PRICING_CATALOG_CACHE
 
-    pricing, catalog_version = _parse_pricing_payload(
-        payload, source="catalog"
-    )
-    _BUILTIN_PRICING_CATALOG_CACHE = {
-        "pricing": pricing,
-        "catalog_version": catalog_version,
-    }
+    _BUILTIN_PRICING_CATALOG_CACHE = _parse_pricing_payload(payload, source="catalog")
     return _BUILTIN_PRICING_CATALOG_CACHE
+
+
+def _merge_catalog_prefixes(
+    base: Sequence[Tuple[str, int]],
+    override: Sequence[Tuple[str, int]],
+) -> List[Tuple[str, int]]:
+    if not override:
+        return list(base)
+    override_keys = {k for k, _ in override}
+    return list(override) + [(k, v) for k, v in base if k not in override_keys]
 
 
 def load_pricing_catalog(
     pricing_file: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Load the bundled pricing catalog merged with env/explicit pricing files."""
+    """Load the bundled model catalog merged with env/explicit catalog files."""
     builtin = _load_builtin_pricing_catalog()
     pricing: Dict[str, Dict[str, Any]] = dict(builtin["pricing"])
+    context_limits: Dict[str, int] = dict(builtin.get("context_limits") or {})
+    usable_context_limits: Dict[str, int] = dict(builtin.get("usable_context_limits") or {})
+    context_prefixes: List[Tuple[str, int]] = list(builtin.get("context_prefixes") or [])
+    usable_context_prefixes: List[Tuple[str, int]] = list(builtin.get("usable_context_prefixes") or [])
+    channel: Optional[str] = builtin.get("channel")
     catalog_version: Optional[str] = builtin["catalog_version"]
 
     environ = env if env is not None else os.environ
-    env_file = environ.get("TOKEN_USAGE_PRICING_FILE")
-    if isinstance(env_file, str) and env_file.strip():
-        env_path = Path(env_file.strip()).expanduser()
-        try:
-            env_payload = json.loads(env_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            env_payload = None
-        if isinstance(env_payload, Mapping):
-            ep, ever = _parse_pricing_payload(env_payload, source="pricing_file")
-            if ep:
-                pricing.update(ep)
-                if ever:
-                    catalog_version = ever
+    for env_var in ("TOKEN_USAGE_MODEL_CATALOG", "TOKEN_USAGE_PRICING_FILE"):
+        env_file = environ.get(env_var)
+        if isinstance(env_file, str) and env_file.strip():
+            env_path = Path(env_file.strip()).expanduser()
+            try:
+                env_payload = json.loads(env_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                env_payload = None
+            if isinstance(env_payload, Mapping):
+                parsed = _parse_pricing_payload(env_payload, source="pricing_file")
+                if (
+                    parsed["pricing"]
+                    or parsed["context_limits"]
+                    or parsed["usable_context_limits"]
+                    or parsed["context_prefixes"]
+                    or parsed["usable_context_prefixes"]
+                ):
+                    pricing.update(parsed["pricing"])
+                    context_limits.update(parsed["context_limits"])
+                    usable_context_limits.update(parsed["usable_context_limits"])
+                    context_prefixes = _merge_catalog_prefixes(
+                        context_prefixes, parsed["context_prefixes"]
+                    )
+                    usable_context_prefixes = _merge_catalog_prefixes(
+                        usable_context_prefixes, parsed["usable_context_prefixes"]
+                    )
+                    if parsed["channel"]:
+                        channel = parsed["channel"]
+                    if parsed["catalog_version"]:
+                        catalog_version = parsed["catalog_version"]
 
     if pricing_file is not None:
         if not isinstance(pricing_file, str) or not pricing_file.strip():
@@ -351,19 +472,37 @@ def load_pricing_catalog(
             raise ValueError(
                 f"Pricing file {explicit_path} must contain a JSON object."
             )
-        ep, ever = _parse_pricing_payload(explicit_payload, source="pricing_file")
-        if not ep:
+        parsed = _parse_pricing_payload(explicit_payload, source="pricing_file")
+        if not parsed["pricing"]:
             raise ValueError(
                 f"Pricing file {explicit_path} contains no valid pricing entries."
             )
-        pricing.update(ep)
-        if ever:
-            catalog_version = ever
+        pricing.update(parsed["pricing"])
+        context_limits.update(parsed["context_limits"])
+        usable_context_limits.update(parsed["usable_context_limits"])
+        context_prefixes = _merge_catalog_prefixes(
+            context_prefixes, parsed["context_prefixes"]
+        )
+        usable_context_prefixes = _merge_catalog_prefixes(
+            usable_context_prefixes, parsed["usable_context_prefixes"]
+        )
+        if parsed["channel"]:
+            channel = parsed["channel"]
+        if parsed["catalog_version"]:
+            catalog_version = parsed["catalog_version"]
 
     return {
         "pricing": pricing,
+        "context_limits": context_limits,
+        "usable_context_limits": usable_context_limits,
+        "context_prefixes": context_prefixes,
+        "usable_context_prefixes": usable_context_prefixes,
+        "channel": channel,
         "catalog_version": catalog_version,
     }
+
+
+load_model_catalog = load_pricing_catalog
 
 
 def _parse_env_model_pricing(
@@ -2266,6 +2405,7 @@ def _analyze_session(
         override_max_tokens=max_context_tokens,
         runtime_max_tokens=runtime_max,
         env=env,
+        pricing_catalog=pricing_catalog,
     )
     ctx_info = build_context_window_info(
         used_tokens=latest_total,
@@ -4084,7 +4224,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--pricing-file",
-        help="Optional path to a JSON pricing catalog overriding the bundled USD-per-1M-tokens rates.",
+        "--model-catalog",
+        dest="pricing_file",
+        help="Optional path to a JSON model/pricing catalog overriding the bundled rates and context limits.",
     )
     parser.add_argument(
         "--all",

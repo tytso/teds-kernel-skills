@@ -54,8 +54,8 @@ in the Antigravity App, and as a pinned **Artifacts-tab side-panel dashboard**
   estimated API-equivalent USD cost.
 - **API-equivalent cost & cache savings**: Computes per-step, per-model,
   subagent, and combined USD cost (supporting time-phased rates and placeholder
-  ID resolution) using the bundled `scripts/pricing_catalog.json` (USD per 1M
-  tokens). Reports estimated cache read savings and marks partial totals with
+  ID resolution) using the bundled `scripts/model_catalog.json` (USD per 1M
+  tokens and model context limits). Reports estimated cache read savings and marks partial totals with
   `+` when any model is unpriced (unknown models are never given placeholder
   prices). Escapes `$` as `\$` in Markdown/Artifacts output for KaTeX safety.
 - **Exact Antigravity token accounting**: Treats `input_tokens` (uncached) and
@@ -277,8 +277,11 @@ agy plugin validate --strict /path/to/token-usage
 - Set `TOKEN_USAGE_MODEL_CONTEXT_LIMITS` to a JSON object mapping model IDs or
   prefixes to positive integers (e.g., `{"my-model": 512000}`) to override
   built-in context window limits.
-- Set `TOKEN_USAGE_PRICING_FILE` to a JSON pricing catalog path (or pass
-  `--pricing-file`) to override or extend `scripts/pricing_catalog.json`.
+- Set `TOKEN_USAGE_MODEL_CATALOG` or `TOKEN_USAGE_PRICING_FILE` to a JSON
+  catalog path (or pass `--model-catalog` / `--pricing-file`) to override or
+  extend `scripts/model_catalog.json`. Set `TOKEN_USAGE_BILLING_CHANNEL` to
+  select an alternate billing channel (e.g. `anthropic_direct`, `openai_direct`)
+  when defined in the catalog.
 - Set `TOKEN_USAGE_MODEL_PRICING` to a JSON object mapping model IDs or prefixes
   to `{"input": ..., "cache": ..., "output": ..., "cache_write": ...}` rates
   (USD per 1M tokens) to override catalog rates (`TOKEN_USAGE_MODEL_PRICING` >

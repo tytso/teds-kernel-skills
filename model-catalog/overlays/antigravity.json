@@ -1,0 +1,2805 @@
+{
+  "target": "agy-plugins/token-usage/scripts/model_catalog.json",
+  "channel": "google_antigravity",
+  "fallback_channels": [
+    "google_antigravity",
+    "google_gemini",
+    "anthropic_direct",
+    "openai_direct"
+  ],
+  "alternate_channels": [
+    "anthropic_direct",
+    "openai_direct",
+    "google_gemini"
+  ],
+  "include_families": [
+    "Gemini",
+    "Claude",
+    "GPT"
+  ],
+  "include_metadata": true,
+  "context_prefixes": {
+    "gemini-1.5-pro": 2097152,
+    "gemini-4-neon": 1048576,
+    "gemini-4-carbon": 1048576,
+    "gemini-4-argon": 1048576,
+    "gemini-4-hydrogen": 1048576,
+    "gemini-helium": 1048576,
+    "gemini-pro-orchestrator": 1048576,
+    "gemini-flash-worker": 1048576,
+    "gemini-3": 1048576,
+    "gemini-2.5": 1048576,
+    "gemini-2.0": 1048576,
+    "gemini-1.5-flash": 1048576,
+    "claude-fable-5": 1000000,
+    "claude-mythos-5": 1000000,
+    "claude-opus-5": 1000000,
+    "claude-sonnet-5": 1000000,
+    "claude-haiku-5": 1000000,
+    "claude-opus-4-8": 1000000,
+    "claude-opus-4-7": 1000000,
+    "claude-opus-4-6": 1000000,
+    "claude-sonnet-4-6": 1000000,
+    "claude-opus-4": 200000,
+    "claude-sonnet-4": 200000,
+    "claude-haiku-4": 200000,
+    "claude-3-": 200000,
+    "gpt-4.1": 1047576,
+    "gpt-5": 400000,
+    "gpt-4o": 128000,
+    "gpt-oss": 128000,
+    "o1": 200000,
+    "o3": 200000,
+    "o4": 200000,
+    "gemini-for-google-3": 1048576
+  },
+  "model_overrides": {
+    "claude-fable-5-2": {
+      "channels": {
+        "google_antigravity": {
+          "input": 8.0,
+          "cache": 0.2,
+          "output": 40.0
+        }
+      }
+    },
+    "claude-fable-5-1": {
+      "channels": {
+        "google_antigravity": {
+          "input": 10.0,
+          "cache": 0.25,
+          "output": 50.0
+        }
+      }
+    },
+    "claude-fable-5": {
+      "channels": {
+        "google_antigravity": {
+          "input": 10.0,
+          "cache": 1.0,
+          "output": 50.0
+        }
+      }
+    },
+    "claude-opus-5-5": {
+      "channels": {
+        "google_antigravity": {
+          "input": 4.0,
+          "cache": 0.2,
+          "output": 20.0
+        }
+      }
+    },
+    "claude-opus-5": {
+      "channels": {
+        "google_antigravity": {
+          "input": 5.0,
+          "cache": 0.5,
+          "output": 25.0
+        }
+      }
+    },
+    "claude-opus-4-8": {
+      "channels": {
+        "google_antigravity": {
+          "input": 5.0,
+          "cache": 0.5,
+          "output": 25.0
+        }
+      }
+    },
+    "claude-opus-4-7": {
+      "channels": {
+        "google_antigravity": {
+          "input": 5.0,
+          "cache": 0.5,
+          "output": 25.0
+        }
+      }
+    },
+    "claude-opus-4-6": {
+      "channels": {
+        "google_antigravity": {
+          "input": 5.0,
+          "cache": 0.5,
+          "output": 25.0
+        }
+      }
+    },
+    "claude-opus-4-5": {
+      "channels": {
+        "google_antigravity": {
+          "input": 5.0,
+          "cache": 0.5,
+          "output": 25.0
+        }
+      }
+    },
+    "claude-opus-4-1": {
+      "channels": {
+        "google_antigravity": {
+          "input": 15.0,
+          "cache": 1.5,
+          "cache_write": 18.75,
+          "output": 75.0
+        }
+      }
+    },
+    "claude-opus-4": {
+      "channels": {
+        "google_antigravity": {
+          "input": 15.0,
+          "cache": 1.5,
+          "cache_write": 18.75,
+          "output": 75.0
+        }
+      }
+    },
+    "claude-sonnet-5-5": {
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0
+        }
+      }
+    },
+    "claude-sonnet-5": {
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 10.0
+        }
+      }
+    },
+    "claude-sonnet-4-6": {
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.3,
+          "output": 15.0
+        }
+      }
+    },
+    "claude-sonnet-4-5": {
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.3,
+          "output": 15.0
+        }
+      }
+    },
+    "claude-sonnet-4": {
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "output": 15.0
+        }
+      }
+    },
+    "claude-haiku-5-5": {
+      "channels": {
+        "google_antigravity": {
+          "input": 0.1,
+          "cache": 0.01,
+          "output": 0.5
+        }
+      }
+    },
+    "claude-haiku-4-5": {
+      "channels": {
+        "google_antigravity": {
+          "input": 1.0,
+          "cache": 0.1,
+          "output": 5.0
+        }
+      }
+    },
+    "claude-3-7-sonnet": {
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "output": 15.0
+        }
+      }
+    },
+    "claude-3-5-sonnet": {
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "output": 15.0
+        }
+      }
+    },
+    "claude-3-5-haiku": {
+      "channels": {
+        "google_antigravity": {
+          "input": 0.8,
+          "cache": 0.08,
+          "cache_write": 1.0,
+          "output": 4.0
+        }
+      }
+    },
+    "gemini-pro-orchestrator": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "orch-carbon",
+      "max_context_tokens": 1048576
+    },
+    "orchestrator-carbon": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "orch-carbon"
+    },
+    "gemini-pro-orchestrator-argon": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "orch-argon",
+      "max_context_tokens": 1048576
+    },
+    "orchestrator-argon": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "orch-argon"
+    },
+    "gemini-pro-orchestrator-neon": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "orch-neon",
+      "max_context_tokens": 1048576
+    },
+    "orchestrator-neon": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "orch-neon"
+    },
+    "orchestrator-worker-neon": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon-4"
+    },
+    "gemini-neon-worker-agy": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon-4"
+    },
+    "gemini-4-neon-worker-agy": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon-4",
+      "max_context_tokens": 1048576
+    },
+    "orchestrator-opus-5-5": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 4.0,
+          "cache": 0.2,
+          "output": 20.0
+        }
+      },
+      "short": "orch-opus-5.5"
+    },
+    "orchestrator-claude-opus-5-5": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 4.0,
+          "cache": 0.2,
+          "output": 20.0
+        }
+      },
+      "short": "orch-opus-5.5"
+    },
+    "claude-opus-5-5-orchestrator": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 4.0,
+          "cache": 0.2,
+          "output": 20.0
+        }
+      },
+      "short": "orch-opus-5.5",
+      "max_context_tokens": 1000000
+    },
+    "gemini-4-carbon-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "carbon-4-high",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-carbon-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "carbon-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-carbon-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "carbon-4-low",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-carbon": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "carbon-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-carbon-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "carbon-high"
+    },
+    "gemini-carbon-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "carbon"
+    },
+    "gemini-carbon-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "carbon-low"
+    },
+    "gemini-carbon": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "carbon"
+    },
+    "gemini-4-argon-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon-4-high",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-argon-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-argon-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon-4-low",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-argon-b": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-argon-f": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-argon-trial": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-argon-disabled": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-argon": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-argon-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon-high"
+    },
+    "gemini-argon-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon"
+    },
+    "gemini-argon-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon-low"
+    },
+    "gemini-argon-b": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon"
+    },
+    "gemini-argon-f": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon"
+    },
+    "gemini-argon-trial": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon"
+    },
+    "gemini-argon-disabled": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon"
+    },
+    "gemini-argon": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0,
+          "phases": [
+            {
+              "until": "2026-12-01T00:00:00Z",
+              "input": 2.0,
+              "cache": 0.1,
+              "output": 10.0
+            },
+            {
+              "from": "2026-12-01T00:00:00Z",
+              "input": 4.0,
+              "cache": 0.2,
+              "output": 20.0
+            }
+          ]
+        }
+      },
+      "short": "argon"
+    },
+    "gemini-4-neon-xhigh": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon-4-xhigh",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-neon-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon-4-high",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-neon-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-neon-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon-4-low",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-neon-tiered": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-neon": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-neon-xhigh": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon-xhigh"
+    },
+    "gemini-neon-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon-high"
+    },
+    "gemini-neon-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon"
+    },
+    "gemini-neon-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon-low"
+    },
+    "gemini-neon-tiered": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon"
+    },
+    "gemini-neon": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.15,
+          "output": 15.0
+        }
+      },
+      "short": "neon"
+    },
+    "gemini-4-hydrogen-xhigh": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen-4-xhigh",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-hydrogen-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen-4-high",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-hydrogen-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-hydrogen-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen-4-low",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-hydrogen-tiered": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-hydrogen": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-flash-worker-agy": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen-4",
+      "max_context_tokens": 1048576
+    },
+    "gemini-hydrogen-xhigh": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen-xhigh"
+    },
+    "gemini-hydrogen-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen-high"
+    },
+    "gemini-hydrogen-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen"
+    },
+    "gemini-hydrogen-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen-low"
+    },
+    "gemini-hydrogen-tiered": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen"
+    },
+    "gemini-hydrogen": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "hydrogen"
+    },
+    "gemini-4-helium-max": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium-4-max"
+    },
+    "gemini-4-helium-xhigh": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium-4-xhigh"
+    },
+    "gemini-4-helium-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium-4-high"
+    },
+    "gemini-4-helium-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium-4"
+    },
+    "gemini-4-helium-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium-4-low"
+    },
+    "gemini-4-helium-tiered": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium-4"
+    },
+    "gemini-4-helium-preview": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium-4"
+    },
+    "gemini-4-helium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium-4"
+    },
+    "gemini-helium-max": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium-max",
+      "max_context_tokens": 1048576
+    },
+    "gemini-helium-xhigh": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium-xhigh",
+      "max_context_tokens": 1048576
+    },
+    "gemini-helium-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium-high",
+      "max_context_tokens": 1048576
+    },
+    "gemini-helium-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium",
+      "max_context_tokens": 1048576
+    },
+    "gemini-helium-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium-low",
+      "max_context_tokens": 1048576
+    },
+    "gemini-helium-tiered": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium",
+      "max_context_tokens": 1048576
+    },
+    "gemini-helium-preview": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium",
+      "max_context_tokens": 1048576
+    },
+    "gemini-helium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.075,
+          "output": 7.5
+        }
+      },
+      "short": "helium",
+      "max_context_tokens": 1048576
+    },
+    "gemini-4-helix-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.015,
+          "output": 2.5
+        }
+      },
+      "short": "helix-4-high"
+    },
+    "gemini-4-helix-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.015,
+          "output": 2.5
+        }
+      },
+      "short": "helix-4"
+    },
+    "gemini-4-helix-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.015,
+          "output": 2.5
+        }
+      },
+      "short": "helix-4-low"
+    },
+    "gemini-helix-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.015,
+          "output": 2.5
+        }
+      },
+      "short": "helix-high"
+    },
+    "gemini-helix-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.015,
+          "output": 2.5
+        }
+      },
+      "short": "helix"
+    },
+    "gemini-helix-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.015,
+          "output": 2.5
+        }
+      },
+      "short": "helix-low"
+    },
+    "gemini-3.8-flash-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.8-high",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.8-flash-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.8",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.8-flash-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.03,
+          "output": 2.5
+        }
+      },
+      "short": "flash-3.8-low",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.8-flash-tiered": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.8",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.8-flash-n": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.8",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.8-flash": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.8",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.7-flash-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.7-high",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.7-flash-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.7",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.7-flash-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.03,
+          "output": 2.5
+        }
+      },
+      "short": "flash-3.7-low",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.7-flash-tiered": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.7",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.7-flash-safety-le": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.7",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.7-flash": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.7",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.6-flash-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.6-high",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.6-flash-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.6",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.6-flash-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.03,
+          "output": 2.5
+        }
+      },
+      "short": "flash-3.6-low",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.6-flash": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.75,
+          "cache": 0.075,
+          "output": 3.75,
+          "phases": [
+            {
+              "until": "2027-01-01T00:00:00Z",
+              "input": 0.75,
+              "cache": 0.075,
+              "output": 3.75
+            },
+            {
+              "from": "2027-01-01T00:00:00Z",
+              "input": 1.5,
+              "cache": 0.15,
+              "output": 7.5
+            }
+          ]
+        }
+      },
+      "short": "flash-3.6",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.5-flash-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.15,
+          "output": 9.0
+        }
+      },
+      "short": "flash-3.5-high",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.5-flash-medium": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.15,
+          "output": 9.0
+        }
+      },
+      "short": "flash-3.5",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.5-flash-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.15,
+          "output": 9.0
+        }
+      },
+      "short": "flash-3.5-low",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.5-flash-extra-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.03,
+          "output": 2.5
+        }
+      },
+      "short": "flash-3.5-xlow",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.5-flash": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.15,
+          "output": 9.0
+        }
+      },
+      "short": "flash-3.5",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3-flash-a": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.15,
+          "output": 9.0
+        }
+      },
+      "short": "flash-3.5",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3-flash-b": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.15,
+          "output": 9.0
+        }
+      },
+      "short": "flash-3.5",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3-flash-d": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.15,
+          "output": 9.0
+        }
+      },
+      "short": "flash-3.5",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3-flash-agent": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0.15,
+          "output": 9.0
+        }
+      },
+      "short": "flash-3.5",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.5-flash-lite": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.03,
+          "output": 2.5
+        }
+      },
+      "short": "flash-3.5-lite",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.1-pro-high": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 12.0
+        }
+      },
+      "short": "pro-3.1-high",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.1-pro-low": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 12.0
+        }
+      },
+      "short": "pro-3.1-low",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.1-pro-low-thinking": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 12.0
+        }
+      },
+      "short": "pro-3.1-low",
+      "max_context_tokens": 1048576
+    },
+    "gemini-pro-b": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.2,
+          "output": 12.0
+        }
+      },
+      "short": "pro-3.1"
+    },
+    "gemini-3.1-flash-lite-preview": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.25,
+          "cache": 0.025,
+          "output": 1.5
+        }
+      },
+      "short": "flash-3.1-lite",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.1-flash-lite": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.25,
+          "cache": 0.025,
+          "output": 1.5
+        }
+      },
+      "short": "flash-3.1-lite",
+      "max_context_tokens": 1048576
+    },
+    "gemini-for-google-3.1-flash": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.5,
+          "cache": 0.05,
+          "output": 3.0
+        }
+      },
+      "short": "flash-3.1",
+      "max_context_tokens": 1048576
+    },
+    "gemini-nano-banana-3": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0,
+          "output": 7.5
+        }
+      },
+      "short": "nano-banana-3"
+    },
+    "nano-banana-3": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 1.5,
+          "cache": 0,
+          "output": 7.5
+        }
+      },
+      "short": "nano-banana-3"
+    },
+    "gemini-3.1-flash-image-preview": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.5,
+          "cache": 0.05,
+          "output": 3.0
+        }
+      },
+      "short": "flash-3.1-img",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3.1-flash-image": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.5,
+          "cache": 0.05,
+          "output": 3.0
+        }
+      },
+      "short": "flash-3.1-img",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3-flash-preview": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.5,
+          "cache": 0.05,
+          "output": 3.0
+        }
+      },
+      "short": "flash-3",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3-flash-c": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.5,
+          "cache": 0.05,
+          "output": 3.0
+        }
+      },
+      "short": "flash-3",
+      "max_context_tokens": 1048576
+    },
+    "gemini-3-flash": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.5,
+          "cache": 0.05,
+          "output": 3.0
+        }
+      },
+      "short": "flash-3",
+      "max_context_tokens": 1048576
+    },
+    "gemini-2.5-flash-image-preview": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.03,
+          "output": 2.5
+        }
+      },
+      "short": "flash-2.5-img",
+      "max_context_tokens": 1048576
+    },
+    "gemini-2.5-flash-image": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.03,
+          "output": 2.5
+        }
+      },
+      "short": "flash-2.5-img",
+      "max_context_tokens": 1048576
+    },
+    "gemini-2.5-flash": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.3,
+          "cache": 0.03,
+          "output": 2.5
+        }
+      },
+      "short": "flash-2.5",
+      "max_context_tokens": 1048576
+    },
+    "gemini-2.5-flash-lite": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.1,
+          "cache": 0.01,
+          "output": 0.4
+        }
+      },
+      "short": "flash-2.5-lite",
+      "max_context_tokens": 1048576
+    },
+    "claude-fable-5-2-max": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 8.0,
+          "cache": 0.2,
+          "output": 40.0
+        }
+      },
+      "short": "fable-5.2-max",
+      "max_context_tokens": 1000000
+    },
+    "claude-fable-5-2-high": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 8.0,
+          "cache": 0.2,
+          "output": 40.0
+        }
+      },
+      "short": "fable-5.2-high",
+      "max_context_tokens": 1000000
+    },
+    "claude-fable-5-2-medium": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 8.0,
+          "cache": 0.2,
+          "output": 40.0
+        }
+      },
+      "short": "fable-5.2",
+      "max_context_tokens": 1000000
+    },
+    "claude-fable-5-2-low": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 8.0,
+          "cache": 0.2,
+          "output": 40.0
+        }
+      },
+      "short": "fable-5.2-low",
+      "max_context_tokens": 1000000
+    },
+    "claude-opus-5-5-max": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 4.0,
+          "cache": 0.2,
+          "output": 20.0
+        }
+      },
+      "short": "opus-5.5-max",
+      "max_context_tokens": 1000000
+    },
+    "claude-opus-5-5-high": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 4.0,
+          "cache": 0.2,
+          "output": 20.0
+        }
+      },
+      "short": "opus-5.5-high",
+      "max_context_tokens": 1000000
+    },
+    "claude-opus-5-5-medium": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 4.0,
+          "cache": 0.2,
+          "output": 20.0
+        }
+      },
+      "short": "opus-5.5",
+      "max_context_tokens": 1000000
+    },
+    "claude-opus-5-5-low": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 4.0,
+          "cache": 0.2,
+          "output": 20.0
+        }
+      },
+      "short": "opus-5.5-low",
+      "max_context_tokens": 1000000
+    },
+    "claude-opus-4-6-thinking": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 5.0,
+          "cache": 0.5,
+          "output": 25.0
+        }
+      },
+      "short": "opus",
+      "max_context_tokens": 1000000
+    },
+    "claude-opus-4-5-thinking": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 5.0,
+          "cache": 0.5,
+          "output": 25.0
+        }
+      },
+      "short": "opus-4.5",
+      "max_context_tokens": 200000
+    },
+    "claude-sonnet-5-5-max": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0
+        }
+      },
+      "short": "sonnet-5.5-max",
+      "max_context_tokens": 1000000
+    },
+    "claude-sonnet-5-5-high": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0
+        }
+      },
+      "short": "sonnet-5.5-high",
+      "max_context_tokens": 1000000
+    },
+    "claude-sonnet-5-5-medium": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0
+        }
+      },
+      "short": "sonnet-5.5",
+      "max_context_tokens": 1000000
+    },
+    "claude-sonnet-5-5-low": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 2.0,
+          "cache": 0.1,
+          "output": 10.0
+        }
+      },
+      "short": "sonnet-5.5-low",
+      "max_context_tokens": 1000000
+    },
+    "claude-sonnet-4-5-thinking": {
+      "family": "Claude",
+      "channels": {
+        "google_antigravity": {
+          "input": 3.0,
+          "cache": 0.3,
+          "output": 15.0
+        }
+      },
+      "short": "sonnet-4.5",
+      "max_context_tokens": 200000
+    },
+    "gemini-1.5-flash": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.075,
+          "cache": 0.01875,
+          "output": 0.3
+        }
+      },
+      "short": "flash-1.5",
+      "max_context_tokens": 1048576
+    },
+    "gemini-2.0-flash": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.1,
+          "cache": 0.025,
+          "output": 0.4
+        }
+      },
+      "short": "flash-2.0",
+      "max_context_tokens": 1048576
+    },
+    "gemini-2.0-flash-lite": {
+      "family": "Gemini",
+      "channels": {
+        "google_antigravity": {
+          "input": 0.075,
+          "cache": 0.01875,
+          "output": 0.3
+        }
+      },
+      "short": "flash-2.0-lite",
+      "max_context_tokens": 1048576
+    }
+  },
+  "placeholders": {
+    "MODEL_PLACEHOLDER_M667": {
+      "modelId": "gemini-pro-orchestrator",
+      "label": "Orchestrator (Carbon)"
+    },
+    "MODEL_PLACEHOLDER_M681": {
+      "modelId": "gemini-pro-orchestrator-argon",
+      "label": "Orchestrator (Argon)"
+    },
+    "MODEL_PLACEHOLDER_M537": {
+      "modelId": "gemini-pro-orchestrator-neon",
+      "label": "Orchestrator (Neon)"
+    },
+    "MODEL_PLACEHOLDER_M669": {
+      "modelId": "gemini-flash-worker-agy",
+      "label": "Orchestrator Worker (Hydrogen)"
+    },
+    "MODEL_PLACEHOLDER_M535": {
+      "modelId": "gemini-4-neon-xhigh",
+      "label": "Gemini 4 Neon (XHigh)"
+    },
+    "MODEL_PLACEHOLDER_M429": {
+      "modelId": "gemini-4-carbon-high",
+      "label": "Gemini 4 Carbon (High)"
+    },
+    "MODEL_PLACEHOLDER_M427": {
+      "modelId": "gemini-4-carbon-high",
+      "label": "Gemini 4 Carbon (High)"
+    },
+    "MODEL_PLACEHOLDER_M437": {
+      "modelId": "gemini-4-carbon-medium",
+      "label": "Gemini 4 Carbon (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M438": {
+      "modelId": "gemini-4-carbon-low",
+      "label": "Gemini 4 Carbon (Low)"
+    },
+    "MODEL_PLACEHOLDER_M528": {
+      "modelId": "gemini-4-hydrogen-xhigh",
+      "label": "Gemini 4 Hydrogen (XHigh)"
+    },
+    "MODEL_PLACEHOLDER_M525": {
+      "modelId": "gemini-4-hydrogen-high",
+      "label": "Gemini 4 Hydrogen (High)"
+    },
+    "MODEL_PLACEHOLDER_M526": {
+      "modelId": "gemini-4-hydrogen-medium",
+      "label": "Gemini 4 Hydrogen (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M527": {
+      "modelId": "gemini-4-hydrogen-low",
+      "label": "Gemini 4 Hydrogen (Low)"
+    },
+    "MODEL_PLACEHOLDER_M417": {
+      "modelId": "gemini-4-argon-high",
+      "label": "Gemini 4 Argon (High)"
+    },
+    "MODEL_PLACEHOLDER_M418": {
+      "modelId": "gemini-4-argon-medium",
+      "label": "Gemini 4 Argon (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M419": {
+      "modelId": "gemini-4-argon-low",
+      "label": "Gemini 4 Argon (Low)"
+    },
+    "MODEL_PLACEHOLDER_M318": {
+      "modelId": "gemini-3.8-flash-high",
+      "label": "Gemini 3.8 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M319": {
+      "modelId": "gemini-3.8-flash-medium",
+      "label": "Gemini 3.8 Flash (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M320": {
+      "modelId": "gemini-3.8-flash-low",
+      "label": "Gemini 3.8 Flash (Low)"
+    },
+    "MODEL_PLACEHOLDER_M322": {
+      "modelId": "gemini-3.8-flash-tiered",
+      "label": "Gemini 3.8 Flash (Tiered)"
+    },
+    "MODEL_PLACEHOLDER_M298": {
+      "modelId": "gemini-3.7-flash-high",
+      "label": "Gemini 3.7 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M299": {
+      "modelId": "gemini-3.7-flash-medium",
+      "label": "Gemini 3.7 Flash (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M300": {
+      "modelId": "gemini-3.7-flash-low",
+      "label": "Gemini 3.7 Flash (Low)"
+    },
+    "MODEL_PLACEHOLDER_M301": {
+      "modelId": "gemini-3.7-flash-tiered",
+      "label": "Gemini 3.7 Flash (Tiered)"
+    },
+    "MODEL_PLACEHOLDER_M264": {
+      "modelId": "gemini-3.6-flash-high",
+      "label": "Gemini 3.6 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M71": {
+      "modelId": "gemini-3.6-flash-high",
+      "label": "Gemini 3.6 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M72": {
+      "modelId": "gemini-3.6-flash-medium",
+      "label": "Gemini 3.6 Flash (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M73": {
+      "modelId": "gemini-3.6-flash-low",
+      "label": "Gemini 3.6 Flash (Low)"
+    },
+    "MODEL_PLACEHOLDER_M196": {
+      "modelId": "gemini-3.6-flash",
+      "label": "Gemini 3.6 Flash"
+    },
+    "MODEL_PLACEHOLDER_M149": {
+      "modelId": "gemini-3.5-flash-high",
+      "label": "Gemini 3.5 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M132": {
+      "modelId": "gemini-3.5-flash-high",
+      "label": "Gemini 3.5 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M84": {
+      "modelId": "gemini-3.5-flash-high",
+      "label": "Gemini 3.5 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M15": {
+      "modelId": "gemini-3.5-flash-high",
+      "label": "Gemini 3.5 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M133": {
+      "modelId": "gemini-3.5-flash",
+      "label": "Gemini 3.5 Flash"
+    },
+    "MODEL_PLACEHOLDER_M20": {
+      "modelId": "gemini-3.5-flash",
+      "label": "Gemini 3.5 Flash"
+    },
+    "MODEL_PLACEHOLDER_M187": {
+      "modelId": "gemini-3.5-flash-extra-low",
+      "label": "Gemini 3.5 Flash (Extra Low)"
+    },
+    "MODEL_PLACEHOLDER_M198": {
+      "modelId": "gemini-3.5-flash-lite",
+      "label": "Gemini 3.5 Flash Lite"
+    },
+    "MODEL_PLACEHOLDER_M37": {
+      "modelId": "gemini-3.1-pro-high",
+      "label": "Gemini 3.1 Pro (High)"
+    },
+    "MODEL_PLACEHOLDER_M16": {
+      "modelId": "gemini-3.1-pro-high",
+      "label": "Gemini 3.1 Pro (High)"
+    },
+    "MODEL_PLACEHOLDER_M36": {
+      "modelId": "gemini-3.1-pro-low",
+      "label": "Gemini 3.1 Pro (Low)"
+    },
+    "MODEL_PLACEHOLDER_M50": {
+      "modelId": "gemini-3.1-flash-lite",
+      "label": "Gemini 3.1 Flash Lite"
+    },
+    "MODEL_PLACEHOLDER_M59": {
+      "modelId": "gemini-for-google-3.1-flash",
+      "label": "Gemini for Google 3.1 Flash"
+    },
+    "MODEL_PLACEHOLDER_M21": {
+      "modelId": "gemini-3.1-flash-image",
+      "label": "Gemini 3.1 Flash Image"
+    },
+    "MODEL_GOOGLE_GEMINI_3_1_FLASH_IMAGE_PREVIEW": {
+      "modelId": "gemini-3.1-flash-image-preview",
+      "label": "Gemini 3.1 Flash Image"
+    },
+    "MODEL_PLACEHOLDER_M47": {
+      "modelId": "gemini-3-flash",
+      "label": "Gemini 3 Flash"
+    },
+    "MODEL_PLACEHOLDER_M18": {
+      "modelId": "gemini-3-flash",
+      "label": "Gemini 3 Flash"
+    },
+    "MODEL_PLACEHOLDER_M9": {
+      "modelId": "gemini-3-pro-image",
+      "label": "Gemini 3 Pro Image"
+    },
+    "MODEL_GOOGLE_GEMINI_3_PRO_IMAGE_PREVIEW": {
+      "modelId": "gemini-3-pro-image-preview",
+      "label": "Gemini 3 Pro Image"
+    },
+    "MODEL_GOOGLE_GEMINI_2_5_PRO": {
+      "modelId": "gemini-2.5-pro",
+      "label": "Gemini 2.5 Pro"
+    },
+    "MODEL_GOOGLE_GEMINI_2_5_FLASH_IMAGE_PREVIEW": {
+      "modelId": "gemini-2.5-flash-image-preview",
+      "label": "Gemini 2.5 Flash Image"
+    },
+    "MODEL_GOOGLE_GEMINI_2_5_FLASH": {
+      "modelId": "gemini-2.5-flash",
+      "label": "Gemini 2.5 Flash"
+    },
+    "MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING": {
+      "modelId": "gemini-2.5-flash",
+      "label": "Gemini 2.5 Flash (Thinking)"
+    },
+    "MODEL_PLACEHOLDER_M330": {
+      "modelId": "gemini-2.5-flash-lite",
+      "label": "Gemini 2.5 Flash Lite"
+    },
+    "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE": {
+      "modelId": "gemini-2.5-flash-lite",
+      "label": "Gemini 2.5 Flash Lite"
+    },
+    "MODEL_PLACEHOLDER_M406": {
+      "modelId": "claude-opus-5-5-max",
+      "label": "Claude Opus 5.5 (Max)"
+    },
+    "MODEL_PLACEHOLDER_M402": {
+      "modelId": "claude-opus-5-5-high",
+      "label": "Claude Opus 5.5 (High)"
+    },
+    "MODEL_PLACEHOLDER_M401": {
+      "modelId": "claude-opus-5-5-medium",
+      "label": "Claude Opus 5.5 (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M400": {
+      "modelId": "claude-opus-5-5-low",
+      "label": "Claude Opus 5.5 (Low)"
+    },
+    "MODEL_PLACEHOLDER_M368": {
+      "modelId": "claude-opus-5-5",
+      "label": "Claude Opus 5.5"
+    },
+    "MODEL_PLACEHOLDER_M407": {
+      "modelId": "claude-sonnet-5-5-max",
+      "label": "Claude Sonnet 5.5 (Max)"
+    },
+    "MODEL_PLACEHOLDER_M405": {
+      "modelId": "claude-sonnet-5-5-high",
+      "label": "Claude Sonnet 5.5 (High)"
+    },
+    "MODEL_PLACEHOLDER_M404": {
+      "modelId": "claude-sonnet-5-5-medium",
+      "label": "Claude Sonnet 5.5 (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M403": {
+      "modelId": "claude-sonnet-5-5-low",
+      "label": "Claude Sonnet 5.5 (Low)"
+    },
+    "MODEL_PLACEHOLDER_M254": {
+      "modelId": "claude-opus-4-8",
+      "label": "Claude Opus 4.8"
+    },
+    "MODEL_PLACEHOLDER_M26": {
+      "modelId": "claude-opus-4-6-thinking",
+      "label": "Claude Opus 4.6 (Thinking)"
+    },
+    "MODEL_PLACEHOLDER_M35": {
+      "modelId": "claude-sonnet-4-6",
+      "label": "Claude Sonnet 4.6 (Thinking)"
+    },
+    "MODEL_PLACEHOLDER_M12": {
+      "modelId": "claude-opus-4-5-thinking",
+      "label": "Claude Opus 4.5 (Thinking)"
+    },
+    "MODEL_PLACEHOLDER_M11": {
+      "modelId": "claude-opus-4-5",
+      "label": "Claude Opus 4.5"
+    },
+    "MODEL_CLAUDE_4_5_SONNET_THINKING": {
+      "modelId": "claude-sonnet-4-5-thinking",
+      "label": "Claude Sonnet 4.5 (Thinking)"
+    },
+    "MODEL_CLAUDE_4_5_SONNET": {
+      "modelId": "claude-sonnet-4-5",
+      "label": "Claude Sonnet 4.5"
+    },
+    "MODEL_OPENAI_GPT_OSS_120B_MEDIUM": {
+      "modelId": "gpt-oss-120b-medium",
+      "label": "GPT-OSS 120B (Medium)"
+    }
+  }
+}

@@ -168,7 +168,15 @@ def _pricing_fingerprint(
     ver = str(pricing_catalog.get("catalog_version") or "unknown")
     environ = env if env is not None else os.environ
     env_override = environ.get("TOKEN_USAGE_MODEL_PRICING") or ""
-    files = [f for f in (pricing_file or "", environ.get("TOKEN_USAGE_PRICING_FILE") or "") if f]
+    files = [
+        f
+        for f in (
+            pricing_file or "",
+            environ.get("TOKEN_USAGE_MODEL_CATALOG") or "",
+            environ.get("TOKEN_USAGE_PRICING_FILE") or "",
+        )
+        if f
+    ]
     if not env_override and not files:
         return ver
     h = hashlib.sha256()

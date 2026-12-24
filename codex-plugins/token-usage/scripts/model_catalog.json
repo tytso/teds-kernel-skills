@@ -1,0 +1,325 @@
+{
+  "schemaVersion": 2,
+  "catalogVersion": "2026.12.24.1",
+  "updatedAt": "2026-12-24T00:00:00Z",
+  "channel": "openai_direct",
+  "currency": "USD",
+  "unit": "usd_per_1m_tokens",
+  "sources": {
+    "openai": "https://platform.openai.com/docs/pricing",
+    "openai_models": "https://platform.openai.com/docs/models"
+  },
+  "models": {
+    "gpt-6.3-astra": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 8.0,
+        "cache": 0.4,
+        "output": 40.0
+      }
+    },
+    "gpt-6.2-astra": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 8.0,
+        "cache": 0.4,
+        "output": 40.0
+      }
+    },
+    "gpt-6.2-sol": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0
+      }
+    },
+    "gpt-6-astra": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 10.0,
+        "cache": 1.0,
+        "output": 50.0
+      }
+    },
+    "gpt-6.1-sol": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0
+      }
+    },
+    "gpt-6.1-terra": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 1.0,
+        "cache": 0.05,
+        "output": 5.0
+      }
+    },
+    "gpt-6-sol": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 10.0
+      }
+    },
+    "gpt-6-luna": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 0.1,
+        "cache": 0.01,
+        "output": 0.5
+      }
+    },
+    "gpt-5.6": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.4,
+        "output": 20.0
+      }
+    },
+    "gpt-5.6-sol": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.4,
+        "output": 20.0
+      }
+    },
+    "gpt-5.6-terra": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gpt-5.6-luna": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 0.2,
+        "cache": 0.02,
+        "output": 1.2
+      }
+    },
+    "gpt-5.5": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 5.0,
+        "cache": 0.5,
+        "output": 30.0
+      }
+    },
+    "gpt-5.4": {
+      "max_context_tokens": 1050000,
+      "usable_context_tokens": 922000,
+      "pricing": {
+        "input": 2.5,
+        "cache": 0.25,
+        "output": 15.0
+      }
+    },
+    "gpt-5.4-mini": {
+      "max_context_tokens": 400000,
+      "usable_context_tokens": 272000,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 4.5
+      }
+    },
+    "gpt-5.4-nano": {
+      "max_context_tokens": 400000,
+      "usable_context_tokens": 272000,
+      "pricing": {
+        "input": 0.2,
+        "cache": 0.02,
+        "output": 1.25
+      }
+    },
+    "gpt-5.3-codex": {
+      "max_context_tokens": 400000,
+      "usable_context_tokens": 272000,
+      "pricing": {
+        "input": 1.75,
+        "cache": 0.175,
+        "output": 14.0
+      }
+    },
+    "gpt-5.2": {
+      "max_context_tokens": 400000,
+      "usable_context_tokens": 272000,
+      "pricing": {
+        "input": 1.75,
+        "cache": 0.175,
+        "output": 14.0
+      }
+    },
+    "gpt-5.1": {
+      "max_context_tokens": 400000,
+      "usable_context_tokens": 272000,
+      "pricing": {
+        "input": 1.25,
+        "cache": 0.125,
+        "output": 10.0
+      }
+    },
+    "gpt-5": {
+      "max_context_tokens": 400000,
+      "usable_context_tokens": 272000,
+      "pricing": {
+        "input": 1.25,
+        "cache": 0.125,
+        "output": 10.0
+      }
+    },
+    "gpt-5-mini": {
+      "max_context_tokens": 400000,
+      "usable_context_tokens": 272000,
+      "pricing": {
+        "input": 0.25,
+        "cache": 0.025,
+        "output": 2.0
+      }
+    },
+    "gpt-5-nano": {
+      "max_context_tokens": 400000,
+      "usable_context_tokens": 272000,
+      "pricing": {
+        "input": 0.05,
+        "cache": 0.005,
+        "output": 0.4
+      }
+    },
+    "gpt-4.1": {
+      "max_context_tokens": 1047576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.5,
+        "output": 8.0
+      }
+    },
+    "gpt-4.1-mini": {
+      "max_context_tokens": 1047576,
+      "pricing": {
+        "input": 0.4,
+        "cache": 0.1,
+        "output": 1.6
+      }
+    },
+    "gpt-4o": {
+      "max_context_tokens": 128000,
+      "pricing": {
+        "input": 2.5,
+        "cache": 1.25,
+        "output": 10.0
+      }
+    },
+    "gpt-4o-mini": {
+      "max_context_tokens": 128000,
+      "pricing": {
+        "input": 0.15,
+        "cache": 0.075,
+        "output": 0.6
+      }
+    },
+    "o4-mini": {
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 1.1,
+        "cache": 0.275,
+        "output": 4.4
+      }
+    },
+    "o3": {
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.5,
+        "output": 8.0
+      }
+    },
+    "o3-mini": {
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 1.1,
+        "cache": 0.55,
+        "output": 4.4
+      }
+    },
+    "gpt-oss-120b-medium": {
+      "max_context_tokens": 128000,
+      "pricing": {
+        "input": 0.8,
+        "cache": 0.1,
+        "output": 2.4
+      }
+    },
+    "o1": {
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 15.0,
+        "cache": 7.5,
+        "output": 60.0
+      }
+    },
+    "o1-mini": {
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 1.1,
+        "cache": 0.55,
+        "output": 4.4
+      }
+    },
+    "gpt-5-codex": {
+      "max_context_tokens": 400000,
+      "usable_context_tokens": 272000,
+      "pricing": {
+        "input": 1.25,
+        "cache": 0.125,
+        "output": 10.0
+      }
+    }
+  },
+  "context_prefixes": {
+    "gpt-6": 1050000,
+    "gpt-5.6": 1050000,
+    "gpt-5.5": 1050000,
+    "gpt-5.4-mini": 400000,
+    "gpt-5.4-nano": 400000,
+    "gpt-5.4": 1050000,
+    "gpt-5": 400000,
+    "gpt-4.1": 1047576,
+    "gpt-4o": 128000,
+    "o4-mini": 200000,
+    "o3": 200000,
+    "o1": 200000,
+    "codex-mini": 200000
+  },
+  "usable_context_prefixes": {
+    "gpt-6": 922000,
+    "gpt-5.6": 922000,
+    "gpt-5.5": 922000,
+    "gpt-5.4-mini": 272000,
+    "gpt-5.4-nano": 272000,
+    "gpt-5.4": 922000,
+    "gpt-5": 272000
+  }
+}

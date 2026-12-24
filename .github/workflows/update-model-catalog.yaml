@@ -1,0 +1,59 @@
+name: Update Model Catalog
+
+on:
+  schedule:
+    # Weekly on Mondays at 06:00 UTC
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      add_new:
+        description: 'Also add newly discovered models from models.dev'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update-catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Pull upstream pricing and context window updates
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ inputs.add_new }}" = "true" ]; then
+            EXTRA_ARGS="--add-new"
+          fi
+          python3 scripts/update_model_catalog.py --sync --report-file /tmp/catalog-update-report.md $EXTRA_ARGS
+
+      - name: Verify sync and run plugin test suites
+        run: |
+          python3 scripts/sync_model_catalog.py --check
+          python3 -m unittest discover -s scripts/tests
+          python3 -m unittest discover -s agy-plugins/token-usage/tests
+          python3 -m unittest discover -s claude-plugins/token-usage/tests
+          if [ -d codex-plugins/token-usage/tests ]; then
+            python3 -m unittest discover -s codex-plugins/token-usage/tests
+          fi
+
+      - name: Open Pull Request if catalog changed
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: chore/update-model-catalog
+          commit-message: 'model-catalog: update pricing and context limits from upstream feeds'
+          title: 'model-catalog: update pricing and context limits'
+          body-path: /tmp/catalog-update-report.md
+          delete-branch: true

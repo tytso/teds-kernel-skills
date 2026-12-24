@@ -29,7 +29,7 @@ see [Differences from the Antigravity plugin](#differences-from-the-antigravity-
   the thread total Codex itself reports. Rollouts from Codex versions that did
   not write these records fall back to the `token_count` events.
 - **API-equivalent cost & cache savings**: Prices each response with the bundled
-  `scripts/pricing_catalog.json` (OpenAI rates, USD per 1M tokens), reports the
+  `scripts/model_catalog.json` (OpenAI rates, USD per 1M tokens, and model context limits), reports the
   savings from cached input, and marks partial totals with `+` when a model is
   unpriced (unknown models are never given placeholder prices).
 - **Context window**: Reports the context used by the latest response against

@@ -1,0 +1,3247 @@
+{
+  "schemaVersion": 2,
+  "catalogVersion": "2026.12.24.1",
+  "updatedAt": "2026-12-24T00:00:00Z",
+  "channel": "google_antigravity",
+  "currency": "USD",
+  "unit": "usd_per_1m_tokens",
+  "sources": {
+    "anthropic": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "openai": "https://platform.openai.com/docs/pricing",
+    "google": "https://cloud.google.com/vertex-ai/pricing",
+    "models_dev": "https://models.dev/api.json",
+    "litellm": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+  },
+  "models": {
+    "claude-fable-5-2": {
+      "short": "fable-5.2",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 8.0,
+        "cache": 0.2,
+        "output": 40.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 8.0,
+          "cache": 0.2,
+          "cache_write": 10.0,
+          "cache_write_1h": 16.0,
+          "output": 40.0,
+          "fast_multiplier": 2.0
+        }
+      }
+    },
+    "claude-mythos-5-2": {
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 8.0,
+        "cache": 0.2,
+        "cache_write": 10.0,
+        "cache_write_1h": 16.0,
+        "output": 40.0,
+        "fast_multiplier": 2.0
+      }
+    },
+    "claude-fable-5-1": {
+      "short": "fable-5.1",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 10.0,
+        "cache": 0.25,
+        "output": 50.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 10.0,
+          "cache": 0.25,
+          "cache_write": 12.5,
+          "cache_write_1h": 20.0,
+          "output": 50.0
+        }
+      }
+    },
+    "claude-mythos-5-1": {
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 10.0,
+        "cache": 0.25,
+        "cache_write": 12.5,
+        "cache_write_1h": 20.0,
+        "output": 50.0
+      }
+    },
+    "claude-fable-5": {
+      "short": "fable-5",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 10.0,
+        "cache": 1.0,
+        "output": 50.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 10.0,
+          "cache": 1.0,
+          "cache_write": 12.5,
+          "cache_write_1h": 20.0,
+          "output": 50.0
+        }
+      }
+    },
+    "claude-mythos-5": {
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 10.0,
+        "cache": 1.0,
+        "cache_write": 12.5,
+        "cache_write_1h": 20.0,
+        "output": 50.0
+      }
+    },
+    "claude-opus-5-6": {
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.2,
+        "cache_write": 5.0,
+        "cache_write_1h": 8.0,
+        "output": 20.0,
+        "fast_multiplier": 2.0
+      }
+    },
+    "claude-opus-5-5": {
+      "short": "opus-5.5",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.2,
+        "output": 20.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 4.0,
+          "cache": 0.2,
+          "cache_write": 5.0,
+          "cache_write_1h": 8.0,
+          "output": 20.0,
+          "fast_multiplier": 2.0
+        }
+      }
+    },
+    "claude-opus-5": {
+      "short": "opus-5",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 5.0,
+        "cache": 0.5,
+        "output": 25.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 5.0,
+          "cache": 0.5,
+          "cache_write": 6.25,
+          "cache_write_1h": 10.0,
+          "output": 25.0,
+          "fast_multiplier": 2.0
+        }
+      }
+    },
+    "claude-opus-4-8": {
+      "short": "opus-4.8",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 5.0,
+        "cache": 0.5,
+        "output": 25.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 5.0,
+          "cache": 0.5,
+          "cache_write": 6.25,
+          "cache_write_1h": 10.0,
+          "output": 25.0
+        }
+      }
+    },
+    "claude-opus-4-7": {
+      "short": "opus-4.7",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 5.0,
+        "cache": 0.5,
+        "output": 25.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 5.0,
+          "cache": 0.5,
+          "cache_write": 6.25,
+          "cache_write_1h": 10.0,
+          "output": 25.0
+        }
+      }
+    },
+    "claude-opus-4-6": {
+      "short": "opus-4.6",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 5.0,
+        "cache": 0.5,
+        "output": 25.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 5.0,
+          "cache": 0.5,
+          "cache_write": 6.25,
+          "cache_write_1h": 10.0,
+          "output": 25.0
+        }
+      }
+    },
+    "claude-opus-4-5": {
+      "short": "opus-4.5",
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 5.0,
+        "cache": 0.5,
+        "output": 25.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 5.0,
+          "cache": 0.5,
+          "cache_write": 6.25,
+          "cache_write_1h": 10.0,
+          "output": 25.0
+        }
+      }
+    },
+    "claude-opus-4-1": {
+      "short": "opus-4.1",
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 15.0,
+        "cache": 1.5,
+        "cache_write": 18.75,
+        "output": 75.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 15.0,
+          "cache": 1.5,
+          "cache_write": 18.75,
+          "cache_write_1h": 30.0,
+          "output": 75.0
+        }
+      }
+    },
+    "claude-opus-4": {
+      "short": "opus-4",
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 15.0,
+        "cache": 1.5,
+        "cache_write": 18.75,
+        "output": 75.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 15.0,
+          "cache": 1.5,
+          "cache_write": 18.75,
+          "cache_write_1h": 30.0,
+          "output": 75.0
+        }
+      }
+    },
+    "claude-sonnet-5-6": {
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "cache_write": 2.5,
+        "cache_write_1h": 4.0,
+        "output": 10.0
+      }
+    },
+    "claude-sonnet-5-5": {
+      "short": "sonnet-5.5",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 2.0,
+          "cache": 0.1,
+          "cache_write": 2.5,
+          "cache_write_1h": 4.0,
+          "output": 10.0
+        }
+      }
+    },
+    "claude-sonnet-5": {
+      "short": "sonnet-5",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 10.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 2.0,
+          "cache": 0.2,
+          "cache_write": 2.5,
+          "cache_write_1h": 4.0,
+          "output": 10.0
+        }
+      }
+    },
+    "claude-sonnet-4-6": {
+      "short": "sonnet",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.3,
+        "output": 15.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "cache_write_1h": 6.0,
+          "output": 15.0
+        }
+      }
+    },
+    "claude-sonnet-4-5": {
+      "short": "sonnet-4.5",
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.3,
+        "output": 15.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "cache_write_1h": 6.0,
+          "output": 15.0
+        }
+      }
+    },
+    "claude-sonnet-4": {
+      "short": "sonnet-4",
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.3,
+        "cache_write": 3.75,
+        "output": 15.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "cache_write_1h": 6.0,
+          "output": 15.0
+        }
+      }
+    },
+    "claude-haiku-5-5": {
+      "short": "haiku-5.5",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 0.1,
+        "cache": 0.01,
+        "output": 0.5
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 0.1,
+          "cache": 0.01,
+          "cache_write": 0.125,
+          "cache_write_1h": 0.2,
+          "output": 0.5,
+          "tiers": [
+            {
+              "above_prompt_tokens": 100000,
+              "input": 0.5,
+              "cache": 0.05,
+              "cache_write": 0.625,
+              "cache_write_1h": 1.0,
+              "output": 2.5
+            }
+          ]
+        }
+      }
+    },
+    "claude-haiku-4-5": {
+      "short": "haiku-4.5",
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 1.0,
+        "cache": 0.1,
+        "output": 5.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 1.0,
+          "cache": 0.1,
+          "cache_write": 1.25,
+          "cache_write_1h": 2.0,
+          "output": 5.0
+        }
+      }
+    },
+    "claude-opus-4-0": {
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 15.0,
+        "cache": 1.5,
+        "cache_write": 18.75,
+        "cache_write_1h": 30.0,
+        "output": 75.0
+      }
+    },
+    "claude-sonnet-4-0": {
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.3,
+        "cache_write": 3.75,
+        "cache_write_1h": 6.0,
+        "output": 15.0
+      }
+    },
+    "claude-3-7-sonnet": {
+      "short": "sonnet-3.7",
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.3,
+        "cache_write": 3.75,
+        "output": 15.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "cache_write_1h": 6.0,
+          "output": 15.0
+        }
+      }
+    },
+    "claude-3-5-sonnet": {
+      "short": "sonnet-3.5",
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.3,
+        "cache_write": 3.75,
+        "output": 15.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 3.0,
+          "cache": 0.3,
+          "cache_write": 3.75,
+          "cache_write_1h": 6.0,
+          "output": 15.0
+        }
+      }
+    },
+    "claude-3-5-haiku": {
+      "short": "haiku-3.5",
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 0.8,
+        "cache": 0.08,
+        "cache_write": 1.0,
+        "output": 4.0
+      },
+      "channel_pricing": {
+        "anthropic_direct": {
+          "input": 0.8,
+          "cache": 0.08,
+          "cache_write": 1.0,
+          "cache_write_1h": 1.6,
+          "output": 4.0
+        }
+      }
+    },
+    "gpt-6.3-astra": {
+      "short": "gpt-6.3-astra",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 8.0,
+        "cache": 0.4,
+        "output": 40.0
+      }
+    },
+    "gpt-6.2-astra": {
+      "short": "gpt-6.2-astra",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 8.0,
+        "cache": 0.4,
+        "output": 40.0
+      }
+    },
+    "gpt-6.2-sol": {
+      "short": "gpt-6.2-sol",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0
+      }
+    },
+    "gpt-6-astra": {
+      "short": "gpt-6-astra",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 10.0,
+        "cache": 1.0,
+        "output": 50.0
+      }
+    },
+    "gpt-6.1-sol": {
+      "short": "gpt-6.1-sol",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0
+      }
+    },
+    "gpt-6.1-terra": {
+      "short": "gpt-6.1-terra",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 1.0,
+        "cache": 0.05,
+        "output": 5.0
+      }
+    },
+    "gpt-6-sol": {
+      "short": "gpt-6-sol",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 10.0
+      }
+    },
+    "gpt-6-luna": {
+      "short": "gpt-6-luna",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 0.1,
+        "cache": 0.01,
+        "output": 0.5
+      }
+    },
+    "gpt-5.6": {
+      "short": "gpt-5.6",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.4,
+        "output": 20.0
+      }
+    },
+    "gpt-5.6-sol": {
+      "short": "gpt-5.6-sol",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.4,
+        "output": 20.0
+      }
+    },
+    "gpt-5.6-terra": {
+      "short": "gpt-5.6-terra",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gpt-5.6-luna": {
+      "short": "gpt-5.6-luna",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 0.2,
+        "cache": 0.02,
+        "output": 1.2
+      }
+    },
+    "gpt-5.5": {
+      "short": "gpt-5.5",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 5.0,
+        "cache": 0.5,
+        "output": 30.0
+      }
+    },
+    "gpt-5.4": {
+      "short": "gpt-5.4",
+      "family": "GPT",
+      "max_context_tokens": 1050000,
+      "pricing": {
+        "input": 2.5,
+        "cache": 0.25,
+        "output": 15.0
+      }
+    },
+    "gpt-5.4-mini": {
+      "short": "gpt-5.4-mini",
+      "family": "GPT",
+      "max_context_tokens": 400000,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 4.5
+      }
+    },
+    "gpt-5.4-nano": {
+      "short": "gpt-5.4-nano",
+      "family": "GPT",
+      "max_context_tokens": 400000,
+      "pricing": {
+        "input": 0.2,
+        "cache": 0.02,
+        "output": 1.25
+      }
+    },
+    "gpt-5.3-codex": {
+      "short": "gpt-5.3-codex",
+      "family": "GPT",
+      "max_context_tokens": 400000,
+      "pricing": {
+        "input": 1.75,
+        "cache": 0.175,
+        "output": 14.0
+      }
+    },
+    "gpt-5.2": {
+      "short": "gpt-5.2",
+      "family": "GPT",
+      "max_context_tokens": 400000,
+      "pricing": {
+        "input": 1.75,
+        "cache": 0.175,
+        "output": 14.0
+      }
+    },
+    "gpt-5.1": {
+      "short": "gpt-5.1",
+      "family": "GPT",
+      "max_context_tokens": 400000,
+      "pricing": {
+        "input": 1.25,
+        "cache": 0.125,
+        "output": 10.0
+      }
+    },
+    "gpt-5": {
+      "short": "gpt-5",
+      "family": "GPT",
+      "max_context_tokens": 400000,
+      "pricing": {
+        "input": 1.25,
+        "cache": 0.125,
+        "output": 10.0
+      }
+    },
+    "gpt-5-mini": {
+      "short": "gpt-5-mini",
+      "family": "GPT",
+      "max_context_tokens": 400000,
+      "pricing": {
+        "input": 0.25,
+        "cache": 0.025,
+        "output": 2.0
+      }
+    },
+    "gpt-5-nano": {
+      "short": "gpt-5-nano",
+      "family": "GPT",
+      "max_context_tokens": 400000,
+      "pricing": {
+        "input": 0.05,
+        "cache": 0.005,
+        "output": 0.4
+      }
+    },
+    "gpt-4.1": {
+      "short": "gpt-4.1",
+      "family": "GPT",
+      "max_context_tokens": 1047576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.5,
+        "output": 8.0
+      }
+    },
+    "gpt-4.1-mini": {
+      "short": "gpt-4.1-mini",
+      "family": "GPT",
+      "max_context_tokens": 1047576,
+      "pricing": {
+        "input": 0.4,
+        "cache": 0.1,
+        "output": 1.6
+      }
+    },
+    "gpt-4o": {
+      "short": "gpt-4o",
+      "family": "GPT",
+      "max_context_tokens": 128000,
+      "pricing": {
+        "input": 2.5,
+        "cache": 1.25,
+        "output": 10.0
+      }
+    },
+    "gpt-4o-mini": {
+      "short": "gpt-4o-mini",
+      "family": "GPT",
+      "max_context_tokens": 128000,
+      "pricing": {
+        "input": 0.15,
+        "cache": 0.075,
+        "output": 0.6
+      }
+    },
+    "o4-mini": {
+      "short": "o4-mini",
+      "family": "GPT",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 1.1,
+        "cache": 0.275,
+        "output": 4.4
+      }
+    },
+    "o3": {
+      "short": "o3",
+      "family": "GPT",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.5,
+        "output": 8.0
+      }
+    },
+    "o3-mini": {
+      "short": "o3-mini",
+      "family": "GPT",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 1.1,
+        "cache": 0.55,
+        "output": 4.4
+      }
+    },
+    "gpt-oss-120b-medium": {
+      "short": "gpt-oss",
+      "family": "GPT",
+      "max_context_tokens": 128000,
+      "pricing": {
+        "input": 0.8,
+        "cache": 0.1,
+        "output": 2.4
+      }
+    },
+    "o1": {
+      "short": "o1",
+      "family": "GPT",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 15.0,
+        "cache": 7.5,
+        "output": 60.0
+      }
+    },
+    "o1-mini": {
+      "short": "o1-mini",
+      "family": "GPT",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 1.1,
+        "cache": 0.55,
+        "output": 4.4
+      }
+    },
+    "gpt-5-codex": {
+      "short": "gpt-5-codex",
+      "family": "GPT",
+      "max_context_tokens": 400000,
+      "pricing": {
+        "input": 1.25,
+        "cache": 0.125,
+        "output": 10.0
+      }
+    },
+    "gemini-4-helix": {
+      "short": "helix-4",
+      "family": "Gemini",
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.015,
+        "output": 2.5
+      }
+    },
+    "gemini-helix": {
+      "short": "helix",
+      "family": "Gemini",
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.015,
+        "output": 2.5
+      }
+    },
+    "gemini-3.1-pro-preview": {
+      "short": "pro-3.1",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gemini-3.1-pro-preview-customtools": {
+      "short": "pro-3.1",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gemini-3.1-pro": {
+      "short": "pro-3.1",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gemini-pro-default": {
+      "short": "pro-3.1",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gemini-pro-agent": {
+      "short": "pro-3.1",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gemini-3-pro-image-preview": {
+      "short": "pro-3-img",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gemini-3-pro-image": {
+      "short": "pro-3-img",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gemini-2.5-pro": {
+      "short": "pro-2.5",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.25,
+        "cache": 0.125,
+        "output": 10.0
+      }
+    },
+    "gemini-1.5-pro": {
+      "short": "pro-1.5",
+      "family": "Gemini",
+      "max_context_tokens": 2097152,
+      "pricing": {
+        "input": 1.25,
+        "cache": 0.3125,
+        "output": 5.0
+      }
+    },
+    "gemini-pro-orchestrator": {
+      "short": "orch-carbon",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "orchestrator-carbon": {
+      "short": "orch-carbon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-pro-orchestrator-argon": {
+      "short": "orch-argon",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "orchestrator-argon": {
+      "short": "orch-argon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-pro-orchestrator-neon": {
+      "short": "orch-neon",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "orchestrator-neon": {
+      "short": "orch-neon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "orchestrator-worker-neon": {
+      "short": "neon-4",
+      "family": "Gemini",
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-neon-worker-agy": {
+      "short": "neon-4",
+      "family": "Gemini",
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-4-neon-worker-agy": {
+      "short": "neon-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "orchestrator-opus-5-5": {
+      "short": "orch-opus-5.5",
+      "family": "Claude",
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.2,
+        "output": 20.0
+      }
+    },
+    "orchestrator-claude-opus-5-5": {
+      "short": "orch-opus-5.5",
+      "family": "Claude",
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.2,
+        "output": 20.0
+      }
+    },
+    "claude-opus-5-5-orchestrator": {
+      "short": "orch-opus-5.5",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.2,
+        "output": 20.0
+      }
+    },
+    "gemini-4-carbon-high": {
+      "short": "carbon-4-high",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-4-carbon-medium": {
+      "short": "carbon-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-4-carbon-low": {
+      "short": "carbon-4-low",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-4-carbon": {
+      "short": "carbon-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-carbon-high": {
+      "short": "carbon-high",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-carbon-medium": {
+      "short": "carbon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-carbon-low": {
+      "short": "carbon-low",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-carbon": {
+      "short": "carbon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-4-argon-high": {
+      "short": "argon-4-high",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-4-argon-medium": {
+      "short": "argon-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-4-argon-low": {
+      "short": "argon-4-low",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-4-argon-b": {
+      "short": "argon-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-4-argon-f": {
+      "short": "argon-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-4-argon-trial": {
+      "short": "argon-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-4-argon-disabled": {
+      "short": "argon-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-4-argon": {
+      "short": "argon-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-argon-high": {
+      "short": "argon-high",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-argon-medium": {
+      "short": "argon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-argon-low": {
+      "short": "argon-low",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-argon-b": {
+      "short": "argon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-argon-f": {
+      "short": "argon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-argon-trial": {
+      "short": "argon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-argon-disabled": {
+      "short": "argon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-argon": {
+      "short": "argon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0,
+        "phases": [
+          {
+            "until": "2026-12-01T00:00:00Z",
+            "input": 2.0,
+            "cache": 0.1,
+            "output": 10.0
+          },
+          {
+            "from": "2026-12-01T00:00:00Z",
+            "input": 4.0,
+            "cache": 0.2,
+            "output": 20.0
+          }
+        ]
+      }
+    },
+    "gemini-4-neon-xhigh": {
+      "short": "neon-4-xhigh",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-4-neon-high": {
+      "short": "neon-4-high",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-4-neon-medium": {
+      "short": "neon-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-4-neon-low": {
+      "short": "neon-4-low",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-4-neon-tiered": {
+      "short": "neon-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-4-neon": {
+      "short": "neon-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-neon-xhigh": {
+      "short": "neon-xhigh",
+      "family": "Gemini",
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-neon-high": {
+      "short": "neon-high",
+      "family": "Gemini",
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-neon-medium": {
+      "short": "neon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-neon-low": {
+      "short": "neon-low",
+      "family": "Gemini",
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-neon-tiered": {
+      "short": "neon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-neon": {
+      "short": "neon",
+      "family": "Gemini",
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.15,
+        "output": 15.0
+      }
+    },
+    "gemini-4-hydrogen-xhigh": {
+      "short": "hydrogen-4-xhigh",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-hydrogen-high": {
+      "short": "hydrogen-4-high",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-hydrogen-medium": {
+      "short": "hydrogen-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-hydrogen-low": {
+      "short": "hydrogen-4-low",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-hydrogen-tiered": {
+      "short": "hydrogen-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-hydrogen": {
+      "short": "hydrogen-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-flash-worker-agy": {
+      "short": "hydrogen-4",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-hydrogen-xhigh": {
+      "short": "hydrogen-xhigh",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-hydrogen-high": {
+      "short": "hydrogen-high",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-hydrogen-medium": {
+      "short": "hydrogen",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-hydrogen-low": {
+      "short": "hydrogen-low",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-hydrogen-tiered": {
+      "short": "hydrogen",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-hydrogen": {
+      "short": "hydrogen",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-helium-max": {
+      "short": "helium-4-max",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-helium-xhigh": {
+      "short": "helium-4-xhigh",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-helium-high": {
+      "short": "helium-4-high",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-helium-medium": {
+      "short": "helium-4",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-helium-low": {
+      "short": "helium-4-low",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-helium-tiered": {
+      "short": "helium-4",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-helium-preview": {
+      "short": "helium-4",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-helium": {
+      "short": "helium-4",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-helium-max": {
+      "short": "helium-max",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-helium-xhigh": {
+      "short": "helium-xhigh",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-helium-high": {
+      "short": "helium-high",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-helium-medium": {
+      "short": "helium",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-helium-low": {
+      "short": "helium-low",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-helium-tiered": {
+      "short": "helium",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-helium-preview": {
+      "short": "helium",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-helium": {
+      "short": "helium",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.075,
+        "output": 7.5
+      }
+    },
+    "gemini-4-helix-high": {
+      "short": "helix-4-high",
+      "family": "Gemini",
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.015,
+        "output": 2.5
+      }
+    },
+    "gemini-4-helix-medium": {
+      "short": "helix-4",
+      "family": "Gemini",
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.015,
+        "output": 2.5
+      }
+    },
+    "gemini-4-helix-low": {
+      "short": "helix-4-low",
+      "family": "Gemini",
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.015,
+        "output": 2.5
+      }
+    },
+    "gemini-helix-high": {
+      "short": "helix-high",
+      "family": "Gemini",
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.015,
+        "output": 2.5
+      }
+    },
+    "gemini-helix-medium": {
+      "short": "helix",
+      "family": "Gemini",
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.015,
+        "output": 2.5
+      }
+    },
+    "gemini-helix-low": {
+      "short": "helix-low",
+      "family": "Gemini",
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.015,
+        "output": 2.5
+      }
+    },
+    "gemini-3.8-flash-high": {
+      "short": "flash-3.8-high",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.8-flash-medium": {
+      "short": "flash-3.8",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.8-flash-low": {
+      "short": "flash-3.8-low",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.03,
+        "output": 2.5
+      }
+    },
+    "gemini-3.8-flash-tiered": {
+      "short": "flash-3.8",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.8-flash-n": {
+      "short": "flash-3.8",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.8-flash": {
+      "short": "flash-3.8",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.7-flash-high": {
+      "short": "flash-3.7-high",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.7-flash-medium": {
+      "short": "flash-3.7",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.7-flash-low": {
+      "short": "flash-3.7-low",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.03,
+        "output": 2.5
+      }
+    },
+    "gemini-3.7-flash-tiered": {
+      "short": "flash-3.7",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.7-flash-safety-le": {
+      "short": "flash-3.7",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.7-flash": {
+      "short": "flash-3.7",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.6-flash-high": {
+      "short": "flash-3.6-high",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.6-flash-medium": {
+      "short": "flash-3.6",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.6-flash-low": {
+      "short": "flash-3.6-low",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.03,
+        "output": 2.5
+      }
+    },
+    "gemini-3.6-flash": {
+      "short": "flash-3.6",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.75,
+        "cache": 0.075,
+        "output": 3.75,
+        "phases": [
+          {
+            "until": "2027-01-01T00:00:00Z",
+            "input": 0.75,
+            "cache": 0.075,
+            "output": 3.75
+          },
+          {
+            "from": "2027-01-01T00:00:00Z",
+            "input": 1.5,
+            "cache": 0.15,
+            "output": 7.5
+          }
+        ]
+      }
+    },
+    "gemini-3.5-flash-high": {
+      "short": "flash-3.5-high",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.15,
+        "output": 9.0
+      }
+    },
+    "gemini-3.5-flash-medium": {
+      "short": "flash-3.5",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.15,
+        "output": 9.0
+      }
+    },
+    "gemini-3.5-flash-low": {
+      "short": "flash-3.5-low",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.15,
+        "output": 9.0
+      }
+    },
+    "gemini-3.5-flash-extra-low": {
+      "short": "flash-3.5-xlow",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.03,
+        "output": 2.5
+      }
+    },
+    "gemini-3.5-flash": {
+      "short": "flash-3.5",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.15,
+        "output": 9.0
+      }
+    },
+    "gemini-3-flash-a": {
+      "short": "flash-3.5",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.15,
+        "output": 9.0
+      }
+    },
+    "gemini-3-flash-b": {
+      "short": "flash-3.5",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.15,
+        "output": 9.0
+      }
+    },
+    "gemini-3-flash-d": {
+      "short": "flash-3.5",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.15,
+        "output": 9.0
+      }
+    },
+    "gemini-3-flash-agent": {
+      "short": "flash-3.5",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 1.5,
+        "cache": 0.15,
+        "output": 9.0
+      }
+    },
+    "gemini-3.5-flash-lite": {
+      "short": "flash-3.5-lite",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.03,
+        "output": 2.5
+      }
+    },
+    "gemini-3.1-pro-high": {
+      "short": "pro-3.1-high",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gemini-3.1-pro-low": {
+      "short": "pro-3.1-low",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gemini-3.1-pro-low-thinking": {
+      "short": "pro-3.1-low",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gemini-pro-b": {
+      "short": "pro-3.1",
+      "family": "Gemini",
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.2,
+        "output": 12.0
+      }
+    },
+    "gemini-3.1-flash-lite-preview": {
+      "short": "flash-3.1-lite",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.25,
+        "cache": 0.025,
+        "output": 1.5
+      }
+    },
+    "gemini-3.1-flash-lite": {
+      "short": "flash-3.1-lite",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.25,
+        "cache": 0.025,
+        "output": 1.5
+      }
+    },
+    "gemini-for-google-3.1-flash": {
+      "short": "flash-3.1",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.5,
+        "cache": 0.05,
+        "output": 3.0
+      }
+    },
+    "gemini-nano-banana-3": {
+      "short": "nano-banana-3",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0,
+        "output": 7.5
+      }
+    },
+    "nano-banana-3": {
+      "short": "nano-banana-3",
+      "family": "Gemini",
+      "pricing": {
+        "input": 1.5,
+        "cache": 0,
+        "output": 7.5
+      }
+    },
+    "gemini-3.1-flash-image-preview": {
+      "short": "flash-3.1-img",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.5,
+        "cache": 0.05,
+        "output": 3.0
+      }
+    },
+    "gemini-3.1-flash-image": {
+      "short": "flash-3.1-img",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.5,
+        "cache": 0.05,
+        "output": 3.0
+      }
+    },
+    "gemini-3-flash-preview": {
+      "short": "flash-3",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.5,
+        "cache": 0.05,
+        "output": 3.0
+      }
+    },
+    "gemini-3-flash-c": {
+      "short": "flash-3",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.5,
+        "cache": 0.05,
+        "output": 3.0
+      }
+    },
+    "gemini-3-flash": {
+      "short": "flash-3",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.5,
+        "cache": 0.05,
+        "output": 3.0
+      }
+    },
+    "gemini-2.5-flash-image-preview": {
+      "short": "flash-2.5-img",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.03,
+        "output": 2.5
+      }
+    },
+    "gemini-2.5-flash-image": {
+      "short": "flash-2.5-img",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.03,
+        "output": 2.5
+      }
+    },
+    "gemini-2.5-flash": {
+      "short": "flash-2.5",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.3,
+        "cache": 0.03,
+        "output": 2.5
+      }
+    },
+    "gemini-2.5-flash-lite": {
+      "short": "flash-2.5-lite",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.1,
+        "cache": 0.01,
+        "output": 0.4
+      }
+    },
+    "claude-fable-5-2-max": {
+      "short": "fable-5.2-max",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 8.0,
+        "cache": 0.2,
+        "output": 40.0
+      }
+    },
+    "claude-fable-5-2-high": {
+      "short": "fable-5.2-high",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 8.0,
+        "cache": 0.2,
+        "output": 40.0
+      }
+    },
+    "claude-fable-5-2-medium": {
+      "short": "fable-5.2",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 8.0,
+        "cache": 0.2,
+        "output": 40.0
+      }
+    },
+    "claude-fable-5-2-low": {
+      "short": "fable-5.2-low",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 8.0,
+        "cache": 0.2,
+        "output": 40.0
+      }
+    },
+    "claude-opus-5-5-max": {
+      "short": "opus-5.5-max",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.2,
+        "output": 20.0
+      }
+    },
+    "claude-opus-5-5-high": {
+      "short": "opus-5.5-high",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.2,
+        "output": 20.0
+      }
+    },
+    "claude-opus-5-5-medium": {
+      "short": "opus-5.5",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.2,
+        "output": 20.0
+      }
+    },
+    "claude-opus-5-5-low": {
+      "short": "opus-5.5-low",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 4.0,
+        "cache": 0.2,
+        "output": 20.0
+      }
+    },
+    "claude-opus-4-6-thinking": {
+      "short": "opus",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 5.0,
+        "cache": 0.5,
+        "output": 25.0
+      }
+    },
+    "claude-opus-4-5-thinking": {
+      "short": "opus-4.5",
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 5.0,
+        "cache": 0.5,
+        "output": 25.0
+      }
+    },
+    "claude-sonnet-5-5-max": {
+      "short": "sonnet-5.5-max",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0
+      }
+    },
+    "claude-sonnet-5-5-high": {
+      "short": "sonnet-5.5-high",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0
+      }
+    },
+    "claude-sonnet-5-5-medium": {
+      "short": "sonnet-5.5",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0
+      }
+    },
+    "claude-sonnet-5-5-low": {
+      "short": "sonnet-5.5-low",
+      "family": "Claude",
+      "max_context_tokens": 1000000,
+      "pricing": {
+        "input": 2.0,
+        "cache": 0.1,
+        "output": 10.0
+      }
+    },
+    "claude-sonnet-4-5-thinking": {
+      "short": "sonnet-4.5",
+      "family": "Claude",
+      "max_context_tokens": 200000,
+      "pricing": {
+        "input": 3.0,
+        "cache": 0.3,
+        "output": 15.0
+      }
+    },
+    "gemini-1.5-flash": {
+      "short": "flash-1.5",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.075,
+        "cache": 0.01875,
+        "output": 0.3
+      }
+    },
+    "gemini-2.0-flash": {
+      "short": "flash-2.0",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.1,
+        "cache": 0.025,
+        "output": 0.4
+      }
+    },
+    "gemini-2.0-flash-lite": {
+      "short": "flash-2.0-lite",
+      "family": "Gemini",
+      "max_context_tokens": 1048576,
+      "pricing": {
+        "input": 0.075,
+        "cache": 0.01875,
+        "output": 0.3
+      }
+    }
+  },
+  "context_prefixes": {
+    "gemini-1.5-pro": 2097152,
+    "gemini-4-neon": 1048576,
+    "gemini-4-carbon": 1048576,
+    "gemini-4-argon": 1048576,
+    "gemini-4-hydrogen": 1048576,
+    "gemini-helium": 1048576,
+    "gemini-pro-orchestrator": 1048576,
+    "gemini-flash-worker": 1048576,
+    "gemini-3": 1048576,
+    "gemini-2.5": 1048576,
+    "gemini-2.0": 1048576,
+    "gemini-1.5-flash": 1048576,
+    "claude-fable-5": 1000000,
+    "claude-mythos-5": 1000000,
+    "claude-opus-5": 1000000,
+    "claude-sonnet-5": 1000000,
+    "claude-haiku-5": 1000000,
+    "claude-opus-4-8": 1000000,
+    "claude-opus-4-7": 1000000,
+    "claude-opus-4-6": 1000000,
+    "claude-sonnet-4-6": 1000000,
+    "claude-opus-4": 200000,
+    "claude-sonnet-4": 200000,
+    "claude-haiku-4": 200000,
+    "claude-3-": 200000,
+    "gpt-4.1": 1047576,
+    "gpt-5": 400000,
+    "gpt-4o": 128000,
+    "gpt-oss": 128000,
+    "o1": 200000,
+    "o3": 200000,
+    "o4": 200000,
+    "gemini-for-google-3": 1048576
+  },
+  "placeholders": {
+    "MODEL_PLACEHOLDER_M667": {
+      "modelId": "gemini-pro-orchestrator",
+      "label": "Orchestrator (Carbon)"
+    },
+    "MODEL_PLACEHOLDER_M681": {
+      "modelId": "gemini-pro-orchestrator-argon",
+      "label": "Orchestrator (Argon)"
+    },
+    "MODEL_PLACEHOLDER_M537": {
+      "modelId": "gemini-pro-orchestrator-neon",
+      "label": "Orchestrator (Neon)"
+    },
+    "MODEL_PLACEHOLDER_M669": {
+      "modelId": "gemini-flash-worker-agy",
+      "label": "Orchestrator Worker (Hydrogen)"
+    },
+    "MODEL_PLACEHOLDER_M535": {
+      "modelId": "gemini-4-neon-xhigh",
+      "label": "Gemini 4 Neon (XHigh)"
+    },
+    "MODEL_PLACEHOLDER_M429": {
+      "modelId": "gemini-4-carbon-high",
+      "label": "Gemini 4 Carbon (High)"
+    },
+    "MODEL_PLACEHOLDER_M427": {
+      "modelId": "gemini-4-carbon-high",
+      "label": "Gemini 4 Carbon (High)"
+    },
+    "MODEL_PLACEHOLDER_M437": {
+      "modelId": "gemini-4-carbon-medium",
+      "label": "Gemini 4 Carbon (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M438": {
+      "modelId": "gemini-4-carbon-low",
+      "label": "Gemini 4 Carbon (Low)"
+    },
+    "MODEL_PLACEHOLDER_M528": {
+      "modelId": "gemini-4-hydrogen-xhigh",
+      "label": "Gemini 4 Hydrogen (XHigh)"
+    },
+    "MODEL_PLACEHOLDER_M525": {
+      "modelId": "gemini-4-hydrogen-high",
+      "label": "Gemini 4 Hydrogen (High)"
+    },
+    "MODEL_PLACEHOLDER_M526": {
+      "modelId": "gemini-4-hydrogen-medium",
+      "label": "Gemini 4 Hydrogen (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M527": {
+      "modelId": "gemini-4-hydrogen-low",
+      "label": "Gemini 4 Hydrogen (Low)"
+    },
+    "MODEL_PLACEHOLDER_M417": {
+      "modelId": "gemini-4-argon-high",
+      "label": "Gemini 4 Argon (High)"
+    },
+    "MODEL_PLACEHOLDER_M418": {
+      "modelId": "gemini-4-argon-medium",
+      "label": "Gemini 4 Argon (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M419": {
+      "modelId": "gemini-4-argon-low",
+      "label": "Gemini 4 Argon (Low)"
+    },
+    "MODEL_PLACEHOLDER_M318": {
+      "modelId": "gemini-3.8-flash-high",
+      "label": "Gemini 3.8 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M319": {
+      "modelId": "gemini-3.8-flash-medium",
+      "label": "Gemini 3.8 Flash (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M320": {
+      "modelId": "gemini-3.8-flash-low",
+      "label": "Gemini 3.8 Flash (Low)"
+    },
+    "MODEL_PLACEHOLDER_M322": {
+      "modelId": "gemini-3.8-flash-tiered",
+      "label": "Gemini 3.8 Flash (Tiered)"
+    },
+    "MODEL_PLACEHOLDER_M298": {
+      "modelId": "gemini-3.7-flash-high",
+      "label": "Gemini 3.7 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M299": {
+      "modelId": "gemini-3.7-flash-medium",
+      "label": "Gemini 3.7 Flash (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M300": {
+      "modelId": "gemini-3.7-flash-low",
+      "label": "Gemini 3.7 Flash (Low)"
+    },
+    "MODEL_PLACEHOLDER_M301": {
+      "modelId": "gemini-3.7-flash-tiered",
+      "label": "Gemini 3.7 Flash (Tiered)"
+    },
+    "MODEL_PLACEHOLDER_M264": {
+      "modelId": "gemini-3.6-flash-high",
+      "label": "Gemini 3.6 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M71": {
+      "modelId": "gemini-3.6-flash-high",
+      "label": "Gemini 3.6 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M72": {
+      "modelId": "gemini-3.6-flash-medium",
+      "label": "Gemini 3.6 Flash (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M73": {
+      "modelId": "gemini-3.6-flash-low",
+      "label": "Gemini 3.6 Flash (Low)"
+    },
+    "MODEL_PLACEHOLDER_M196": {
+      "modelId": "gemini-3.6-flash",
+      "label": "Gemini 3.6 Flash"
+    },
+    "MODEL_PLACEHOLDER_M149": {
+      "modelId": "gemini-3.5-flash-high",
+      "label": "Gemini 3.5 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M132": {
+      "modelId": "gemini-3.5-flash-high",
+      "label": "Gemini 3.5 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M84": {
+      "modelId": "gemini-3.5-flash-high",
+      "label": "Gemini 3.5 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M15": {
+      "modelId": "gemini-3.5-flash-high",
+      "label": "Gemini 3.5 Flash (High)"
+    },
+    "MODEL_PLACEHOLDER_M133": {
+      "modelId": "gemini-3.5-flash",
+      "label": "Gemini 3.5 Flash"
+    },
+    "MODEL_PLACEHOLDER_M20": {
+      "modelId": "gemini-3.5-flash",
+      "label": "Gemini 3.5 Flash"
+    },
+    "MODEL_PLACEHOLDER_M187": {
+      "modelId": "gemini-3.5-flash-extra-low",
+      "label": "Gemini 3.5 Flash (Extra Low)"
+    },
+    "MODEL_PLACEHOLDER_M198": {
+      "modelId": "gemini-3.5-flash-lite",
+      "label": "Gemini 3.5 Flash Lite"
+    },
+    "MODEL_PLACEHOLDER_M37": {
+      "modelId": "gemini-3.1-pro-high",
+      "label": "Gemini 3.1 Pro (High)"
+    },
+    "MODEL_PLACEHOLDER_M16": {
+      "modelId": "gemini-3.1-pro-high",
+      "label": "Gemini 3.1 Pro (High)"
+    },
+    "MODEL_PLACEHOLDER_M36": {
+      "modelId": "gemini-3.1-pro-low",
+      "label": "Gemini 3.1 Pro (Low)"
+    },
+    "MODEL_PLACEHOLDER_M50": {
+      "modelId": "gemini-3.1-flash-lite",
+      "label": "Gemini 3.1 Flash Lite"
+    },
+    "MODEL_PLACEHOLDER_M59": {
+      "modelId": "gemini-for-google-3.1-flash",
+      "label": "Gemini for Google 3.1 Flash"
+    },
+    "MODEL_PLACEHOLDER_M21": {
+      "modelId": "gemini-3.1-flash-image",
+      "label": "Gemini 3.1 Flash Image"
+    },
+    "MODEL_GOOGLE_GEMINI_3_1_FLASH_IMAGE_PREVIEW": {
+      "modelId": "gemini-3.1-flash-image-preview",
+      "label": "Gemini 3.1 Flash Image"
+    },
+    "MODEL_PLACEHOLDER_M47": {
+      "modelId": "gemini-3-flash",
+      "label": "Gemini 3 Flash"
+    },
+    "MODEL_PLACEHOLDER_M18": {
+      "modelId": "gemini-3-flash",
+      "label": "Gemini 3 Flash"
+    },
+    "MODEL_PLACEHOLDER_M9": {
+      "modelId": "gemini-3-pro-image",
+      "label": "Gemini 3 Pro Image"
+    },
+    "MODEL_GOOGLE_GEMINI_3_PRO_IMAGE_PREVIEW": {
+      "modelId": "gemini-3-pro-image-preview",
+      "label": "Gemini 3 Pro Image"
+    },
+    "MODEL_GOOGLE_GEMINI_2_5_PRO": {
+      "modelId": "gemini-2.5-pro",
+      "label": "Gemini 2.5 Pro"
+    },
+    "MODEL_GOOGLE_GEMINI_2_5_FLASH_IMAGE_PREVIEW": {
+      "modelId": "gemini-2.5-flash-image-preview",
+      "label": "Gemini 2.5 Flash Image"
+    },
+    "MODEL_GOOGLE_GEMINI_2_5_FLASH": {
+      "modelId": "gemini-2.5-flash",
+      "label": "Gemini 2.5 Flash"
+    },
+    "MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING": {
+      "modelId": "gemini-2.5-flash",
+      "label": "Gemini 2.5 Flash (Thinking)"
+    },
+    "MODEL_PLACEHOLDER_M330": {
+      "modelId": "gemini-2.5-flash-lite",
+      "label": "Gemini 2.5 Flash Lite"
+    },
+    "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE": {
+      "modelId": "gemini-2.5-flash-lite",
+      "label": "Gemini 2.5 Flash Lite"
+    },
+    "MODEL_PLACEHOLDER_M406": {
+      "modelId": "claude-opus-5-5-max",
+      "label": "Claude Opus 5.5 (Max)"
+    },
+    "MODEL_PLACEHOLDER_M402": {
+      "modelId": "claude-opus-5-5-high",
+      "label": "Claude Opus 5.5 (High)"
+    },
+    "MODEL_PLACEHOLDER_M401": {
+      "modelId": "claude-opus-5-5-medium",
+      "label": "Claude Opus 5.5 (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M400": {
+      "modelId": "claude-opus-5-5-low",
+      "label": "Claude Opus 5.5 (Low)"
+    },
+    "MODEL_PLACEHOLDER_M368": {
+      "modelId": "claude-opus-5-5",
+      "label": "Claude Opus 5.5"
+    },
+    "MODEL_PLACEHOLDER_M407": {
+      "modelId": "claude-sonnet-5-5-max",
+      "label": "Claude Sonnet 5.5 (Max)"
+    },
+    "MODEL_PLACEHOLDER_M405": {
+      "modelId": "claude-sonnet-5-5-high",
+      "label": "Claude Sonnet 5.5 (High)"
+    },
+    "MODEL_PLACEHOLDER_M404": {
+      "modelId": "claude-sonnet-5-5-medium",
+      "label": "Claude Sonnet 5.5 (Medium)"
+    },
+    "MODEL_PLACEHOLDER_M403": {
+      "modelId": "claude-sonnet-5-5-low",
+      "label": "Claude Sonnet 5.5 (Low)"
+    },
+    "MODEL_PLACEHOLDER_M254": {
+      "modelId": "claude-opus-4-8",
+      "label": "Claude Opus 4.8"
+    },
+    "MODEL_PLACEHOLDER_M26": {
+      "modelId": "claude-opus-4-6-thinking",
+      "label": "Claude Opus 4.6 (Thinking)"
+    },
+    "MODEL_PLACEHOLDER_M35": {
+      "modelId": "claude-sonnet-4-6",
+      "label": "Claude Sonnet 4.6 (Thinking)"
+    },
+    "MODEL_PLACEHOLDER_M12": {
+      "modelId": "claude-opus-4-5-thinking",
+      "label": "Claude Opus 4.5 (Thinking)"
+    },
+    "MODEL_PLACEHOLDER_M11": {
+      "modelId": "claude-opus-4-5",
+      "label": "Claude Opus 4.5"
+    },
+    "MODEL_CLAUDE_4_5_SONNET_THINKING": {
+      "modelId": "claude-sonnet-4-5-thinking",
+      "label": "Claude Sonnet 4.5 (Thinking)"
+    },
+    "MODEL_CLAUDE_4_5_SONNET": {
+      "modelId": "claude-sonnet-4-5",
+      "label": "Claude Sonnet 4.5"
+    },
+    "MODEL_OPENAI_GPT_OSS_120B_MEDIUM": {
+      "modelId": "gpt-oss-120b-medium",
+      "label": "GPT-OSS 120B (Medium)"
+    }
+  }
+}
