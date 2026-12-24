@@ -7,6 +7,7 @@
     "name": "Theodore Ts'o",
     "email": "tytso@mit.edu"
   },
+  "repository": "https://github.com/tytso/claude-token-usage",
   "icon": "./assets/logo.svg",
   "keywords": ["tokens", "usage", "cost", "quota", "statusline"]
 }

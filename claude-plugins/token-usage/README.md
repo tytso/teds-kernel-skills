@@ -6,7 +6,7 @@ conversation (including spawned subagents), and the remaining 5-hour and weekly
 rolling account quota — in chat, as an interactive **panel** in the Claude
 desktop app (and other hosts that render MCP Apps), as an optional **dashboard artifact**, and in the status line.
 
-This is the Claude counterpart of [`agy-plugins/token-usage`](../../agy-plugins/token-usage/README.md);
+This is the Claude counterpart of [`agy-plugins/token-usage`](https://github.com/tytso/agy-token-usage);
 see [Differences from the Antigravity plugin](#differences-from-the-antigravity-plugin).
 
 ## Features
@@ -84,15 +84,28 @@ see [Differences from the Antigravity plugin](#differences-from-the-antigravity-
 
 ## Installation
 
-Run these commands in a terminal, using an absolute path. They install the plugin
-for the `claude` CLI and for local Code sessions in the Claude desktop app, which
-share the same `~/.claude` settings (the plugin directory doubles as a one-plugin
-marketplace):
+Inside a Claude Code session, install directly from GitHub:
+
+```text
+/plugin install https://github.com/tytso/claude-token-usage
+```
+
+Or from a terminal:
 
 ```bash
-claude plugin marketplace add /path/to/claude-plugins/token-usage
+claude plugin install https://github.com/tytso/claude-token-usage
+```
+
+On older versions of Claude Code that require registering the marketplace first:
+
+```bash
+claude plugin marketplace add tytso/claude-token-usage
 claude plugin install token-usage@teds-token-usage
 ```
+
+These commands install the plugin for the `claude` CLI and for local Code
+sessions in the Claude desktop app, which share the same `~/.claude` settings
+(the repository doubles as a one-plugin marketplace).
 
 To load the plugin:
 
@@ -100,12 +113,21 @@ To load the plugin:
 - **Desktop app**: Start a new Code session. If `/token-usage` is not listed, quit
   and reopen the app.
 
-Run `claude plugin list` to check the installation.
+Run `claude plugin list` to check the installation. The installation covers only
+sessions that run on this computer, not cloud or SSH sessions.
 
-The plugin runs in place from its source directory, so keep that directory where
-it is (and its volume mounted). Changes to it take effect the next time the plugin
-is loaded. The installation covers only sessions that run on this computer, not
-cloud or SSH sessions.
+### Install from a local checkout
+
+To install from a local checkout instead (using an absolute path):
+
+```bash
+claude plugin marketplace add /path/to/claude-plugins/token-usage
+claude plugin install token-usage@teds-token-usage
+```
+
+When installed from a local path, the plugin runs in place from its source
+directory, so keep that directory where it is (and its volume mounted). Changes
+to it take effect the next time the plugin is loaded.
 
 ### Try it without installing
 
@@ -409,6 +431,11 @@ The directory is created with mode `0700` and the database with mode `0600`.
 
 ## Notes
 
+- The primary repository where this plugin is developed is at
+  https://github.com/tytso/teds-kernel-skills. It is mirrored to
+  https://github.com/tytso/claude-token-usage as a standalone repository
+  containing only this plugin to make it easier to install using
+  `/plugin install`.
 - Counts reflect completed responses written to the session transcript; the
   currently in-flight response is recorded after the turn finishes.
 - Claude Code's transcript format and `/usage` text are internal and can change

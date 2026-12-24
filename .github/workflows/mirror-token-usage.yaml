@@ -1,4 +1,4 @@
-name: Mirror token-usage Plugin
+name: Mirror token-usage Plugins
 
 on:
   push:
@@ -6,12 +6,23 @@ on:
       - main
     paths:
       - 'agy-plugins/token-usage/**'
+      - 'claude-plugins/token-usage/**'
       - '.github/workflows/**'
   workflow_dispatch:
 
 jobs:
   mirror:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - prefix: agy-plugins/token-usage
+            repo: tytso/agy-token-usage
+            branch: agy-token-usage-split
+          - prefix: claude-plugins/token-usage
+            repo: tytso/claude-token-usage
+            branch: claude-token-usage-split
     steps:
       - name: Checkout repository with full history
         uses: actions/checkout@v4
@@ -19,7 +30,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Push subdirectory to mirror repository
+      - name: Push ${{ matrix.prefix }} to ${{ matrix.repo }}
         env:
           MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
         run: |
@@ -27,5 +38,5 @@ jobs:
             echo "Error: MIRROR_TOKEN secret is not set or empty."
             exit 1
           fi
-          git subtree split --prefix=agy-plugins/token-usage -b token-usage-split
-          git push --force "https://x-access-token:${MIRROR_TOKEN}@github.com/tytso/agy-token-usage.git" token-usage-split:main
+          git subtree split --prefix="${{ matrix.prefix }}" -b "${{ matrix.branch }}"
+          git push --force "https://x-access-token:${MIRROR_TOKEN}@github.com/${{ matrix.repo }}.git" "${{ matrix.branch }}:main"
