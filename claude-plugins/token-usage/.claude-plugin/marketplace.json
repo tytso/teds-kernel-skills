@@ -1,0 +1,15 @@
+{
+  "name": "teds-token-usage",
+  "description": "Token usage, cost and quota reporting for Claude Code",
+  "owner": {
+    "name": "Theodore Ts'o",
+    "email": "tytso@mit.edu"
+  },
+  "plugins": [
+    {
+      "name": "token-usage",
+      "source": "./",
+      "description": "Token, cost, model and rolling quota usage for the current Claude Code conversation"
+    }
+  ]
+}

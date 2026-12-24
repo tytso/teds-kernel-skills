@@ -1,0 +1,12 @@
+{
+  "name": "token-usage",
+  "displayName": "Token Usage",
+  "version": "1.1.0",
+  "description": "Displays conversation token totals, estimated API-equivalent USD cost (with cache savings), per-model breakdowns (including subagents), and 5-hour/weekly rolling quota remaining, with an interactive panel in hosts that render MCP Apps and an optional HTML dashboard.",
+  "author": {
+    "name": "Theodore Ts'o",
+    "email": "tytso@mit.edu"
+  },
+  "icon": "./assets/logo.svg",
+  "keywords": ["tokens", "usage", "cost", "quota", "statusline"]
+}
