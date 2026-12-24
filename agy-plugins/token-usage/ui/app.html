@@ -441,11 +441,46 @@
       width: max-content;
     }
 
+    .heatmap-matrix {
+      display: grid;
+      gap: 3px;
+      align-items: center;
+      width: max-content;
+    }
+
+    .heatmap-col-label {
+      font-size: 9px;
+      line-height: 1.1;
+      color: var(--text-tertiary);
+      text-align: center;
+      white-space: nowrap;
+      overflow: visible;
+      user-select: none;
+    }
+
+    .heatmap-col-label.left {
+      text-align: left;
+    }
+
+    .heatmap-row-label {
+      font-size: 10px;
+      line-height: 1;
+      color: var(--text-tertiary);
+      text-align: right;
+      padding-right: 5px;
+      white-space: nowrap;
+      user-select: none;
+    }
+
     .heat-cell {
       width: 11px;
       height: 11px;
       border-radius: 2px;
       background: var(--heat-0);
+    }
+    .heat-cell.md {
+      width: 13px;
+      height: 13px;
     }
     .heat-cell.l1 { background: var(--heat-1); }
     .heat-cell.l2 { background: var(--heat-2); }
@@ -1371,22 +1406,339 @@
         return card;
       }
 
-      function renderHeatmapCard(activity) {
-        var series = (activity && Array.isArray(activity.daily_series)) ? activity.daily_series : [];
-        if (series.length === 0) return null;
+      function pad2(n) {
+        return (n < 10 ? "0" : "") + n;
+      }
 
+      var SHORT_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      var SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+      function fmtLocalDayKey(d) {
+        return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+      }
+
+      function fmtLocalDayShort(d) {
+        return SHORT_DAYS[d.getDay()] + " " + d.getDate();
+      }
+
+      function fmtLocalMonthDay(d) {
+        return SHORT_MONTHS[d.getMonth()] + " " + d.getDate();
+      }
+
+      function heatLevelClass(tokens, maxTokens, extraCls) {
+        var cls = extraCls ? ("heat-cell " + extraCls) : "heat-cell";
+        if (!tokens || tokens <= 0) return cls;
+        var ratio = tokens / (maxTokens > 0 ? maxTokens : 1);
+        return cls + (ratio > 0.75 ? " l4" : (ratio > 0.45 ? " l3" : (ratio > 0.18 ? " l2" : " l1")));
+      }
+
+      function buildHeatmapLegend(peakText) {
+        var legend = makeEl("div", "heatmap-legend");
+        legend.appendChild(makeEl("span", "", peakText || ""));
+        var scale = makeEl("span", "legend-scale");
+        scale.appendChild(makeEl("span", "", "Less"));
+        ["", " l1", " l2", " l3", " l4"].forEach(function (lvl) {
+          scale.appendChild(makeEl("span", "heat-cell" + lvl));
+        });
+        scale.appendChild(makeEl("span", "", "More"));
+        legend.appendChild(scale);
+        return legend;
+      }
+
+      function renderHeatmapCard(activity, win) {
+        var dailySeries = (activity && Array.isArray(activity.daily_series)) ? activity.daily_series : [];
+        var bucketSeries = (activity && Array.isArray(activity.bucket_series)) ? activity.bucket_series : [];
+        if (dailySeries.length === 0 && bucketSeries.length === 0) return null;
+
+        var gran = (activity && typeof activity.granularity === "string") ? activity.granularity : "1d";
+        var endDate = (win && win.until) ? new Date(win.until) : new Date();
+        if (isNaN(endDate.getTime())) endDate = new Date();
+        var winSpec = (win && win.spec) ? String(win.spec) : "";
+        var winHours = (win && isFiniteNum(win.hours) && Number(win.hours) > 0) ? Number(win.hours) : 0;
+
+        // 15-minute heatmap for <= 24h windows (4 quarter-hour rows x N local-hour columns)
+        if (gran === "15m" && bucketSeries.length > 0) {
+          var spanHours = winHours > 0 ? Math.ceil(winHours) : 24;
+          spanHours = Math.max(1, Math.min(24, spanHours));
+          var endHourLocal = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate(), endDate.getHours(), 0, 0, 0);
+          var bySlot = {};
+          var maxTok15 = 1;
+          var activeSlots = 0;
+          var peak15 = null;
+
+          for (var i15 = 0; i15 < bucketSeries.length; i15++) {
+            var b15 = bucketSeries[i15];
+            var dt15 = new Date(b15.start);
+            if (isNaN(dt15.getTime())) continue;
+            var qMin = Math.floor(dt15.getMinutes() / 15) * 15;
+            var k15 = fmtLocalDayKey(dt15) + "T" + pad2(dt15.getHours()) + ":" + pad2(qMin);
+            var existing15 = bySlot[k15];
+            if (!existing15) {
+              existing15 = { tokens: 0, calls: 0, sessions: 0, cost_usd: null, dt: dt15, qMin: qMin };
+              bySlot[k15] = existing15;
+            }
+            existing15.tokens += Number(b15.tokens || 0);
+            existing15.calls += Number(b15.calls || 0);
+            existing15.sessions += Number(b15.sessions || 0);
+            if (isFiniteNum(b15.cost_usd)) {
+              existing15.cost_usd = (existing15.cost_usd || 0) + Number(b15.cost_usd);
+            }
+          }
+          Object.keys(bySlot).forEach(function (k) {
+            var v = bySlot[k];
+            if (v.tokens > 0) {
+              activeSlots += 1;
+              if (v.tokens > maxTok15) maxTok15 = v.tokens;
+              if (!peak15 || v.tokens > peak15.tokens) peak15 = v;
+            }
+          });
+
+          var card15 = makeEl("div", "card");
+          var hdr15 = makeEl("div", "card-header");
+          hdr15.appendChild(makeEl("h2", "card-title", "Activity Heatmap (" + (winSpec || (spanHours + "h")) + " · 15m)"));
+          hdr15.appendChild(makeEl("span", "card-note", fmtInt(activeSlots) + " active 15m " + (activeSlots === 1 ? "slot" : "slots")));
+          card15.appendChild(hdr15);
+
+          var wrap15 = makeEl("div", "heatmap-wrap");
+          var mat15 = makeEl("div", "heatmap-matrix");
+          mat15.style.gridTemplateColumns = "auto repeat(" + spanHours + ", 13px)";
+
+          // Column axis header row (local hours)
+          mat15.appendChild(makeEl("div", "heatmap-row-label", ""));
+          var step15 = spanHours <= 8 ? 1 : (spanHours <= 12 ? 2 : 3);
+          for (var c15 = 0; c15 < spanHours; c15++) {
+            var colH = new Date(endHourLocal.getTime() - (spanHours - 1 - c15) * 3600000);
+            var showLbl15 = (c15 === 0 || c15 === spanHours - 1 || (c15 % step15 === 0 && (spanHours - 1 - c15) >= 2));
+            mat15.appendChild(makeEl("div", "heatmap-col-label", showLbl15 ? pad2(colH.getHours()) : ""));
+          }
+
+          // 4 quarter-hour rows
+          var qLabels = [":00", ":15", ":30", ":45"];
+          for (var r15 = 0; r15 < 4; r15++) {
+            var qm = r15 * 15;
+            mat15.appendChild(makeEl("div", "heatmap-row-label", qLabels[r15]));
+            for (var c15b = 0; c15b < spanHours; c15b++) {
+              var colHb = new Date(endHourLocal.getTime() - (spanHours - 1 - c15b) * 3600000);
+              var slotKey = fmtLocalDayKey(colHb) + "T" + pad2(colHb.getHours()) + ":" + pad2(qm);
+              var rec15 = bySlot[slotKey];
+              var endMin = qm + 15;
+              var endHr = colHb.getHours() + (endMin === 60 ? 1 : 0);
+              var rangeStr = fmtLocalMonthDay(colHb) + ", " + pad2(colHb.getHours()) + ":" + pad2(qm) +
+                "–" + pad2(endHr % 24) + ":" + pad2(endMin % 60);
+              var tip15 = rangeStr + " · 0 tokens";
+              var tok15 = rec15 ? rec15.tokens : 0;
+              if (rec15 && tok15 > 0) {
+                tip15 = rangeStr + " · " + fmtCompact(tok15) + " tokens" +
+                  (isFiniteNum(rec15.cost_usd) ? " · " + fmtUsd(rec15.cost_usd, false, "-") : "") +
+                  " · " + fmtInt(rec15.calls) + (rec15.calls === 1 ? " call" : " calls") +
+                  " · " + fmtInt(rec15.sessions) + (rec15.sessions === 1 ? " session" : " sessions");
+              }
+              var cell15 = makeEl("div", heatLevelClass(tok15, maxTok15, "md"));
+              cell15.setAttribute("title", tip15);
+              mat15.appendChild(cell15);
+            }
+          }
+          wrap15.appendChild(mat15);
+          card15.appendChild(wrap15);
+
+          var peakText15 = "";
+          if (peak15) {
+            peakText15 = "Peak: " + fmtLocalMonthDay(peak15.dt) + " " +
+              pad2(peak15.dt.getHours()) + ":" + pad2(peak15.qMin) +
+              " (" + fmtCompact(peak15.tokens) + " tokens)";
+          }
+          card15.appendChild(buildHeatmapLegend(peakText15));
+          return card15;
+        }
+
+        // Hourly heatmap for <= 7d windows (N local-day rows x 24 local-hour columns)
+        if (gran === "1h" && bucketSeries.length > 0) {
+          var spanDays7 = winHours > 0 ? Math.ceil(winHours / 24) : 7;
+          spanDays7 = Math.max(1, Math.min(14, spanDays7));
+          var endDay7 = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate(), 0, 0, 0, 0);
+          var byHour = {};
+          var maxTok1h = 1;
+          var activeHours = 0;
+          var peak1h = null;
+
+          for (var i1h = 0; i1h < bucketSeries.length; i1h++) {
+            var b1h = bucketSeries[i1h];
+            var dt1h = new Date(b1h.start);
+            if (isNaN(dt1h.getTime())) continue;
+            var k1h = fmtLocalDayKey(dt1h) + "T" + pad2(dt1h.getHours());
+            var ex1h = byHour[k1h];
+            if (!ex1h) {
+              ex1h = { tokens: 0, calls: 0, sessions: 0, cost_usd: null, dt: dt1h };
+              byHour[k1h] = ex1h;
+            }
+            ex1h.tokens += Number(b1h.tokens || 0);
+            ex1h.calls += Number(b1h.calls || 0);
+            ex1h.sessions += Number(b1h.sessions || 0);
+            if (isFiniteNum(b1h.cost_usd)) {
+              ex1h.cost_usd = (ex1h.cost_usd || 0) + Number(b1h.cost_usd);
+            }
+          }
+          Object.keys(byHour).forEach(function (k) {
+            var v = byHour[k];
+            if (v.tokens > 0) {
+              activeHours += 1;
+              if (v.tokens > maxTok1h) maxTok1h = v.tokens;
+              if (!peak1h || v.tokens > peak1h.tokens) peak1h = v;
+            }
+          });
+
+          var card7 = makeEl("div", "card");
+          var hdr7 = makeEl("div", "card-header");
+          hdr7.appendChild(makeEl("h2", "card-title", "Activity Heatmap (" + (winSpec || (spanDays7 + "d")) + " · hourly)"));
+          hdr7.appendChild(makeEl("span", "card-note", fmtInt(activeHours) + " active " + (activeHours === 1 ? "hour" : "hours") + " · " + fmtInt(activity.active_days || 0) + " active days"));
+          card7.appendChild(hdr7);
+
+          var wrap7 = makeEl("div", "heatmap-wrap");
+          var mat7 = makeEl("div", "heatmap-matrix");
+          mat7.style.gridTemplateColumns = "auto repeat(24, 13px)";
+
+          // Hour header row
+          mat7.appendChild(makeEl("div", "heatmap-row-label", ""));
+          for (var h7 = 0; h7 < 24; h7++) {
+            var showH7 = (h7 % 3 === 0 || h7 === 23);
+            mat7.appendChild(makeEl("div", "heatmap-col-label", showH7 ? pad2(h7) : ""));
+          }
+
+          // Day rows (oldest -> today)
+          for (var r7 = 0; r7 < spanDays7; r7++) {
+            var rowD7 = new Date(endDay7.getTime() - (spanDays7 - 1 - r7) * 86400000);
+            var dayK7 = fmtLocalDayKey(rowD7);
+            mat7.appendChild(makeEl("div", "heatmap-row-label", fmtLocalDayShort(rowD7)));
+            for (var h7b = 0; h7b < 24; h7b++) {
+              var rec7 = byHour[dayK7 + "T" + pad2(h7b)];
+              var range7 = fmtLocalMonthDay(rowD7) + ", " + pad2(h7b) + ":00–" + pad2((h7b + 1) % 24) + ":00";
+              var tip7 = range7 + " · 0 tokens";
+              var tok7 = rec7 ? rec7.tokens : 0;
+              if (rec7 && tok7 > 0) {
+                tip7 = range7 + " · " + fmtCompact(tok7) + " tokens" +
+                  (isFiniteNum(rec7.cost_usd) ? " · " + fmtUsd(rec7.cost_usd, false, "-") : "") +
+                  " · " + fmtInt(rec7.calls) + (rec7.calls === 1 ? " call" : " calls") +
+                  " · " + fmtInt(rec7.sessions) + (rec7.sessions === 1 ? " session" : " sessions");
+              }
+              var cell7 = makeEl("div", heatLevelClass(tok7, maxTok1h, "md"));
+              cell7.setAttribute("title", tip7);
+              mat7.appendChild(cell7);
+            }
+          }
+          wrap7.appendChild(mat7);
+          card7.appendChild(wrap7);
+
+          var peakText7 = "";
+          if (peak1h) {
+            peakText7 = "Peak: " + fmtLocalMonthDay(peak1h.dt) + " " + pad2(peak1h.dt.getHours()) + ":00 (" + fmtCompact(peak1h.tokens) + " tokens)";
+          }
+          card7.appendChild(buildHeatmapLegend(peakText7));
+          return card7;
+        }
+
+        // 6-hour block heatmap for <= 35d windows (4 local 6h rows x N local-day columns)
+        if (gran === "6h" && bucketSeries.length > 0) {
+          var spanDays30 = winHours > 0 ? Math.ceil(winHours / 24) : 30;
+          spanDays30 = Math.max(7, Math.min(35, spanDays30));
+          var endDay30 = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate(), 0, 0, 0, 0);
+          var byBlock = {};
+          var maxTok6h = 1;
+          var peak6h = null;
+
+          for (var i6h = 0; i6h < bucketSeries.length; i6h++) {
+            var b6h = bucketSeries[i6h];
+            var dt6h = new Date(b6h.start);
+            if (isNaN(dt6h.getTime())) continue;
+            var blk = Math.floor(dt6h.getHours() / 6);
+            var k6h = fmtLocalDayKey(dt6h) + "#" + blk;
+            var ex6h = byBlock[k6h];
+            if (!ex6h) {
+              ex6h = { tokens: 0, calls: 0, cost_usd: null, dt: dt6h, blk: blk };
+              byBlock[k6h] = ex6h;
+            }
+            ex6h.tokens += Number(b6h.tokens || 0);
+            ex6h.calls += Number(b6h.calls || 0);
+            if (isFiniteNum(b6h.cost_usd)) {
+              ex6h.cost_usd = (ex6h.cost_usd || 0) + Number(b6h.cost_usd);
+            }
+          }
+          Object.keys(byBlock).forEach(function (k) {
+            var v = byBlock[k];
+            if (v.tokens > 0) {
+              if (v.tokens > maxTok6h) maxTok6h = v.tokens;
+              if (!peak6h || v.tokens > peak6h.tokens) peak6h = v;
+            }
+          });
+
+          var card30 = makeEl("div", "card");
+          var hdr30 = makeEl("div", "card-header");
+          hdr30.appendChild(makeEl("h2", "card-title", "Activity Heatmap (" + (winSpec || (spanDays30 + "d")) + " · 6h)"));
+          var note30 = [fmtInt(activity.active_days || 0) + " active days"];
+          if (Number(activity.current_streak_days || 0) > 0) {
+            note30.push("streak " + activity.current_streak_days + "d (best " + (activity.longest_streak_days || 0) + "d)");
+          }
+          hdr30.appendChild(makeEl("span", "card-note", note30.join(" · ")));
+          card30.appendChild(hdr30);
+
+          var wrap30 = makeEl("div", "heatmap-wrap");
+          var mat30 = makeEl("div", "heatmap-matrix");
+          mat30.style.gridTemplateColumns = "auto repeat(" + spanDays30 + ", 11px)";
+
+          // Date header row (every 7 days + end)
+          mat30.appendChild(makeEl("div", "heatmap-row-label", ""));
+          for (var c30 = 0; c30 < spanDays30; c30++) {
+            var colD30 = new Date(endDay30.getTime() - (spanDays30 - 1 - c30) * 86400000);
+            var showD30 = (c30 === 0 || (c30 % 7 === 0 && (spanDays30 - 1 - c30) >= 4) || c30 === spanDays30 - 1);
+            var lbl30 = showD30 ? ((colD30.getMonth() + 1) + "/" + colD30.getDate()) : "";
+            mat30.appendChild(makeEl("div", "heatmap-col-label left", lbl30));
+          }
+
+          var blockLabels = ["00h", "06h", "12h", "18h"];
+          var blockRanges = ["00:00–06:00", "06:00–12:00", "12:00–18:00", "18:00–24:00"];
+          for (var r30 = 0; r30 < 4; r30++) {
+            mat30.appendChild(makeEl("div", "heatmap-row-label", blockLabels[r30]));
+            for (var c30b = 0; c30b < spanDays30; c30b++) {
+              var colD30b = new Date(endDay30.getTime() - (spanDays30 - 1 - c30b) * 86400000);
+              var rec30 = byBlock[fmtLocalDayKey(colD30b) + "#" + r30];
+              var range30 = fmtLocalMonthDay(colD30b) + ", " + blockRanges[r30];
+              var tip30 = range30 + " · 0 tokens";
+              var tok30 = rec30 ? rec30.tokens : 0;
+              if (rec30 && tok30 > 0) {
+                tip30 = range30 + " · " + fmtCompact(tok30) + " tokens" +
+                  (isFiniteNum(rec30.cost_usd) ? " · " + fmtUsd(rec30.cost_usd, false, "-") : "") +
+                  " · " + fmtInt(rec30.calls) + (rec30.calls === 1 ? " call" : " calls");
+              }
+              var cell30 = makeEl("div", heatLevelClass(tok30, maxTok6h));
+              cell30.setAttribute("title", tip30);
+              mat30.appendChild(cell30);
+            }
+          }
+          wrap30.appendChild(mat30);
+          card30.appendChild(wrap30);
+
+          var peakText30 = "";
+          if (peak6h) {
+            peakText30 = "Peak: " + fmtLocalMonthDay(peak6h.dt) + " " +
+              pad2(peak6h.blk * 6) + "–" + pad2((peak6h.blk + 1) * 6) + "h (" +
+              fmtCompact(peak6h.tokens) + " tokens)";
+          }
+          card30.appendChild(buildHeatmapLegend(peakText30));
+          return card30;
+        }
+
+        // Default / All Time: daily calendar heatmap (26w wide / 12w narrow)
+        if (dailySeries.length === 0) return null;
         var byDate = {};
         var maxTokens = 1;
-        for (var i = 0; i < series.length; i++) {
-          byDate[series[i].date] = series[i];
-          if (Number(series[i].tokens || 0) > maxTokens) maxTokens = Number(series[i].tokens || 0);
+        for (var i = 0; i < dailySeries.length; i++) {
+          byDate[dailySeries[i].date] = dailySeries[i];
+          if (Number(dailySeries[i].tokens || 0) > maxTokens) maxTokens = Number(dailySeries[i].tokens || 0);
         }
 
         var wide = (window.innerWidth || 0) >= 640;
         var weeks = wide ? 26 : 12;
         var totalDays = weeks * 7;
-        var today = new Date();
-        var endUtc = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
+        var endUtc = new Date(Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), endDate.getUTCDate()));
         var startUtc = new Date(endUtc.getTime() - (totalDays - 1) * 86400000);
 
         var card = makeEl("div", "card");
@@ -1405,36 +1757,25 @@
           var cur = new Date(startUtc.getTime() + d * 86400000);
           var iso = cur.toISOString().slice(0, 10);
           var rec = byDate[iso];
-          var cls = "heat-cell";
+          var tok = rec ? Number(rec.tokens || 0) : 0;
           var tip = iso + " · 0 tokens";
-          if (rec && Number(rec.tokens || 0) > 0) {
-            var ratio = Number(rec.tokens) / maxTokens;
-            cls += ratio > 0.75 ? " l4" : (ratio > 0.45 ? " l3" : (ratio > 0.18 ? " l2" : " l1"));
-            tip = iso + " · " + fmtCompact(rec.tokens) + " tokens" +
+          if (rec && tok > 0) {
+            tip = iso + " · " + fmtCompact(tok) + " tokens" +
               (isFiniteNum(rec.cost_usd) ? " · " + fmtUsd(rec.cost_usd, false, "-") : "") +
               " · " + fmtInt(rec.sessions || 0) + " sessions";
           }
-          var cell = makeEl("div", cls);
+          var cell = makeEl("div", heatLevelClass(tok, maxTokens));
           cell.setAttribute("title", tip);
           grid.appendChild(cell);
         }
         wrap.appendChild(grid);
         card.appendChild(wrap);
 
-        var legend = makeEl("div", "heatmap-legend");
         var peakText = "";
         if (activity.peak_day && activity.peak_day.date) {
           peakText = "Peak: " + activity.peak_day.date + " (" + fmtCompact(activity.peak_day.tokens) + " tokens)";
         }
-        legend.appendChild(makeEl("span", "", peakText));
-        var scale = makeEl("span", "legend-scale");
-        scale.appendChild(makeEl("span", "", "Less"));
-        ["", " l1", " l2", " l3", " l4"].forEach(function (lvl) {
-          scale.appendChild(makeEl("span", "heat-cell" + lvl));
-        });
-        scale.appendChild(makeEl("span", "", "More"));
-        legend.appendChild(scale);
-        card.appendChild(legend);
+        card.appendChild(buildHeatmapLegend(peakText));
         return card;
       }
 
@@ -1558,7 +1899,7 @@
 
         elContent.appendChild(grid);
 
-        var heatCard = renderHeatmapCard(activity);
+        var heatCard = renderHeatmapCard(activity, report.window);
         if (heatCard) elContent.appendChild(heatCard);
 
         // Top Sessions table

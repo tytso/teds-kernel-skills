@@ -26,11 +26,47 @@ if SCRIPT_DIR not in sys.path:
 
 import preferences  # noqa: E402
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 VALID_SORT_BY = frozenset({"tokens", "cost", "output", "calls", "cache_savings", "recent"})
 DEFAULT_LEADERBOARD_LIMIT = 10
 MAX_LEADERBOARD_LIMIT = 100
 MAX_HEATMAP_DAYS = 366
+HEATMAP_15M_MAX_HOURS = 24.0
+HEATMAP_1H_MAX_HOURS = 168.0   # 7 days
+HEATMAP_6H_MAX_HOURS = 840.0   # 35 days
+
+
+def _select_heatmap_granularity(
+    window_info: Mapping[str, Any],
+    since_dt: Optional[datetime] = None,
+    until_dt: Optional[datetime] = None,
+) -> str:
+    """Choose heatmap bucket granularity based on the resolved time window."""
+    mode = str(window_info.get("mode") or "all").strip().lower()
+    if mode == "all":
+        return "1d"
+    span_hours: Optional[float] = None
+    raw_hours = window_info.get("hours")
+    if isinstance(raw_hours, (int, float)) and not isinstance(raw_hours, bool) and raw_hours > 0:
+        span_hours = float(raw_hours)
+    elif since_dt is not None and until_dt is not None:
+        diff = (until_dt - since_dt).total_seconds() / 3600.0
+        if diff > 0:
+            span_hours = diff
+    elif mode == "5h":
+        span_hours = 5.0
+    elif mode == "weekly":
+        span_hours = 168.0
+
+    if span_hours is None:
+        return "1d"
+    if span_hours <= HEATMAP_15M_MAX_HOURS:
+        return "15m"
+    if span_hours <= HEATMAP_1H_MAX_HOURS:
+        return "1h"
+    if span_hours <= HEATMAP_6H_MAX_HOURS:
+        return "6h"
+    return "1d"
 
 
 def _safe_is_dir(path: Path) -> bool:
@@ -115,7 +151,9 @@ def _open_index_db(db_path: Path) -> Optional[sqlite3.Connection]:
                 primary_model TEXT,
                 subagent_ids_json TEXT NOT NULL,
                 models_json TEXT NOT NULL,
-                daily_json TEXT NOT NULL
+                daily_json TEXT NOT NULL,
+                hourly_json TEXT NOT NULL,
+                quarter_hourly_json TEXT NOT NULL
             )
             """
         )
@@ -177,6 +215,8 @@ def _summarize_steps_for_cache(
     last_dt: Optional[datetime] = None
     fallback_mtime_dt: Optional[datetime] = None
     daily: Dict[str, Dict[str, Any]] = {}
+    hourly: Dict[str, Dict[str, Any]] = {}
+    quarter_hourly: Dict[str, Dict[str, Any]] = {}
 
     for step in steps:
         rec = token_usage_mod._extract_usage_record(step)
@@ -200,19 +240,17 @@ def _summarize_steps_for_cache(
             if last_dt is None or step_dt > last_dt:
                 last_dt = step_dt
             day_key = step_dt.strftime("%Y-%m-%d")
-            bucket = daily.setdefault(
-                day_key,
-                {"tokens": 0, "output_tokens": 0, "calls": 0, "cost_usd": 0.0, "has_priced": False},
-            )
-            bucket["tokens"] += rec["total_tokens"]
-            bucket["output_tokens"] += rec["output_tokens"]
-            bucket["calls"] += 1
+            hour_key = step_dt.strftime("%Y-%m-%dT%H")
+            qh_minute = (step_dt.minute // 15) * 15
+            qh_key = f"{hour_key}:{qh_minute:02d}"
+
             rate, _ = token_usage_mod.resolve_model_pricing(
                 rec["model"],
                 at_dt=step_dt if step_dt is not None else default_price_dt,
                 pricing_catalog=pricing_catalog,
                 env=env,
             )
+            step_cost: Optional[float] = None
             if rate is not None:
                 c = token_usage_mod.compute_token_cost(
                     rec["input_tokens"],
@@ -221,17 +259,38 @@ def _summarize_steps_for_cache(
                     rec["output_tokens"],
                     rate,
                 )
-                bucket["cost_usd"] += c["cost_usd"]
-                bucket["has_priced"] = True
+                step_cost = c["cost_usd"]
 
-    daily_clean: Dict[str, Dict[str, Any]] = {}
-    for dkey, dval in daily.items():
-        daily_clean[dkey] = {
-            "tokens": dval["tokens"],
-            "output_tokens": dval["output_tokens"],
-            "calls": dval["calls"],
-            "cost_usd": round(dval["cost_usd"], 6) if dval["has_priced"] else None,
-        }
+            for rollup_map, bkey in (
+                (daily, day_key),
+                (hourly, hour_key),
+                (quarter_hourly, qh_key),
+            ):
+                bucket = rollup_map.setdefault(
+                    bkey,
+                    {"tokens": 0, "output_tokens": 0, "calls": 0, "cost_usd": 0.0, "has_priced": False},
+                )
+                bucket["tokens"] += rec["total_tokens"]
+                bucket["output_tokens"] += rec["output_tokens"]
+                bucket["calls"] += 1
+                if step_cost is not None:
+                    bucket["cost_usd"] += step_cost
+                    bucket["has_priced"] = True
+
+    def _clean_rollup(raw_map: Mapping[str, Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for k, v in raw_map.items():
+            out[k] = {
+                "tokens": v["tokens"],
+                "output_tokens": v["output_tokens"],
+                "calls": v["calls"],
+                "cost_usd": round(v["cost_usd"], 6) if v["has_priced"] else None,
+            }
+        return out
+
+    daily_clean = _clean_rollup(daily)
+    hourly_clean = _clean_rollup(hourly)
+    quarter_hourly_clean = _clean_rollup(quarter_hourly)
 
     models = parsed["models"]
     totals = parsed["totals"]
@@ -255,6 +314,8 @@ def _summarize_steps_for_cache(
         "primary_model": primary_model,
         "subagent_ids": subagent_ids,
         "daily": daily_clean,
+        "hourly": hourly_clean,
+        "quarter_hourly": quarter_hourly_clean,
     }
 
 
@@ -264,15 +325,20 @@ def _load_cached_row(
     file_size: int,
     mtime_ns: int,
     pricing_fp: str,
+    include_hourly: bool = False,
+    include_quarter_hourly: bool = False,
 ) -> Optional[Dict[str, Any]]:
+    hourly_expr = "hourly_json" if include_hourly else "'{}'"
+    qh_expr = "quarter_hourly_json" if include_quarter_hourly else "'{}'"
     try:
         row = con.execute(
-            """
+            f"""
             SELECT conversation_id, first_activity, last_activity,
                    calls, input_tokens, cache_read_tokens, cache_creation_tokens,
                    total_input_tokens, output_tokens, thinking_tokens, total_tokens,
                    priced_calls, unpriced_calls, cost_usd, cache_savings_usd,
-                   primary_model, subagent_ids_json, models_json, daily_json
+                   primary_model, subagent_ids_json, models_json, daily_json,
+                   {hourly_expr}, {qh_expr}
             FROM transcript_cache
             WHERE transcript_path = ?
               AND file_size = ?
@@ -289,6 +355,8 @@ def _load_cached_row(
         subagent_ids = json.loads(row[16])
         models = json.loads(row[17])
         daily = json.loads(row[18])
+        hourly = json.loads(row[19]) if include_hourly else {}
+        quarter_hourly = json.loads(row[20]) if include_quarter_hourly else {}
     except json.JSONDecodeError:
         return None
 
@@ -321,6 +389,8 @@ def _load_cached_row(
         "primary_model": row[15],
         "subagent_ids": subagent_ids,
         "daily": daily,
+        "hourly": hourly,
+        "quarter_hourly": quarter_hourly,
     }
 
 
@@ -344,8 +414,9 @@ def _store_cached_row(
                 calls, input_tokens, cache_read_tokens, cache_creation_tokens,
                 total_input_tokens, output_tokens, thinking_tokens, total_tokens,
                 priced_calls, unpriced_calls, cost_usd, cache_savings_usd,
-                primary_model, subagent_ids_json, models_json, daily_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                primary_model, subagent_ids_json, models_json, daily_json,
+                hourly_json, quarter_hourly_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tx_path_str,
@@ -372,16 +443,55 @@ def _store_cached_row(
                 json.dumps(summary.get("subagent_ids") or [], separators=(",", ":")),
                 json.dumps(summary.get("models") or [], separators=(",", ":")),
                 json.dumps(summary.get("daily") or {}, separators=(",", ":")),
+                json.dumps(summary.get("hourly") or {}, separators=(",", ":")),
+                json.dumps(summary.get("quarter_hourly") or {}, separators=(",", ":")),
             ),
         )
     except sqlite3.Error:
         pass
 
 
+def _format_bucket_iso(bkey: str, granularity: str) -> Optional[str]:
+    """Validate a UTC bucket key ('YYYY-MM-DDTHH' or 'YYYY-MM-DDTHH:MM') and return UTC ISO."""
+    if granularity == "15m":
+        try:
+            dt = datetime.strptime(bkey, "%Y-%m-%dT%H:%M")
+        except ValueError:
+            return None
+        return dt.strftime("%Y-%m-%dT%H:%M:00Z")
+    if granularity in ("1h", "6h"):
+        try:
+            dt = datetime.strptime(bkey, "%Y-%m-%dT%H")
+        except ValueError:
+            return None
+        return dt.strftime("%Y-%m-%dT%H:00:00Z")
+    return None
+
+
 def _compute_activity_metrics(
     daily_totals: Mapping[str, Mapping[str, Any]],
     today_utc: date,
+    granularity: str = "1d",
+    bucket_totals: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    bucket_series: List[Dict[str, Any]] = []
+    if bucket_totals and granularity in ("15m", "1h", "6h"):
+        for bkey in sorted(bucket_totals.keys()):
+            iso_start = _format_bucket_iso(bkey, granularity)
+            if iso_start is None:
+                continue
+            bval = bucket_totals[bkey]
+            bucket_series.append(
+                {
+                    "start": iso_start,
+                    "tokens": int(bval["tokens"]),
+                    "output_tokens": int(bval["output_tokens"]),
+                    "calls": int(bval["calls"]),
+                    "sessions": int(bval["sessions"]),
+                    "cost_usd": round(bval["cost_usd"], 6) if bval.get("has_priced") else None,
+                }
+            )
+
     if not daily_totals:
         return {
             "active_days": 0,
@@ -389,6 +499,8 @@ def _compute_activity_metrics(
             "longest_streak_days": 0,
             "peak_day": None,
             "daily_series": [],
+            "granularity": granularity,
+            "bucket_series": bucket_series,
         }
 
     sorted_days = sorted(daily_totals.keys())
@@ -440,6 +552,8 @@ def _compute_activity_metrics(
         "longest_streak_days": longest_streak,
         "peak_day": peak_entry,
         "daily_series": series[-MAX_HEATMAP_DAYS:],
+        "granularity": granularity,
+        "bucket_series": bucket_series,
     }
 
 
@@ -511,6 +625,9 @@ def analyze_leaderboard(
     )
     is_unbounded = window_info.get("mode") == "all"
     since_iso = None if is_unbounded else token_usage_mod._format_utc_iso(since_dt)
+    granularity = _select_heatmap_granularity(window_info, since_dt=since_dt, until_dt=until_dt)
+    need_qh = granularity == "15m"
+    need_hourly = granularity in ("1h", "6h")
 
     app_dirs = token_usage_mod._target_app_data_dirs(app_data_dir=app_data_dir, env=env)
     discovered: Dict[str, Dict[str, Any]] = {}
@@ -574,7 +691,13 @@ def analyze_leaderboard(
             cached: Optional[Dict[str, Any]] = None
             if con is not None:
                 cached = _load_cached_row(
-                    con, tx_str, meta["size"], meta["mtime_ns"], pricing_fp
+                    con,
+                    tx_str,
+                    meta["size"],
+                    meta["mtime_ns"],
+                    pricing_fp,
+                    include_hourly=need_hourly,
+                    include_quarter_hourly=need_qh,
                 )
 
             if cached is not None:
@@ -686,6 +809,8 @@ def analyze_leaderboard(
     ranked_entries: List[Dict[str, Any]] = []
     all_model_lists: List[List[Dict[str, Any]]] = []
     global_daily: Dict[str, Dict[str, Any]] = {}
+    global_buckets: Dict[str, Dict[str, Any]] = {}
+    bucket_field = "quarter_hourly" if need_qh else ("hourly" if need_hourly else None)
 
     for root_key, child_keys in grouped_children.items():
         meta = discovered[root_key]
@@ -740,6 +865,24 @@ def analyze_leaderboard(
         for dkey in session_days:
             global_daily[dkey]["sessions"] += 1
 
+        if bucket_field is not None:
+            session_buckets: Set[str] = set()
+            for m in member_summaries:
+                for bkey, bval in (m.get(bucket_field) or {}).items():
+                    gb = global_buckets.setdefault(
+                        bkey,
+                        {"tokens": 0, "output_tokens": 0, "calls": 0, "sessions": 0, "cost_usd": 0.0, "has_priced": False},
+                    )
+                    gb["tokens"] += int(bval.get("tokens") or 0)
+                    gb["output_tokens"] += int(bval.get("output_tokens") or 0)
+                    gb["calls"] += int(bval.get("calls") or 0)
+                    if bval.get("cost_usd") is not None:
+                        gb["cost_usd"] += float(bval["cost_usd"])
+                        gb["has_priced"] = True
+                    session_buckets.add(bkey)
+            for bkey in session_buckets:
+                global_buckets[bkey]["sessions"] += 1
+
         primary_model = (
             max(conv_models, key=lambda x: (x.get("total_tokens", 0), x.get("calls", 0)))["model"]
             if conv_models
@@ -776,7 +919,12 @@ def analyze_leaderboard(
         top_entries.append(with_rank)
 
     combined_models, combined_totals = token_usage_mod._aggregate_models(all_model_lists)
-    activity = _compute_activity_metrics(global_daily, until_dt.date())
+    activity = _compute_activity_metrics(
+        global_daily,
+        until_dt.date(),
+        granularity=granularity,
+        bucket_totals=global_buckets if bucket_field is not None else None,
+    )
 
     return {
         "mode": "leaderboard",

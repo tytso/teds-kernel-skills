@@ -335,6 +335,180 @@ class TestHistoryLeaderboardAndCache(unittest.TestCase):
             self.assertEqual(rep2["cache_stats"]["misses"], 0)
             self.assertEqual(rep2["leaderboard"][0]["conversation_id"], cid_light)
 
+    def test_leaderboard_adaptive_heatmap_granularities_and_schema_migration(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "app"
+            db_path = Path(tmp) / "index.sqlite3"
+            env = {"TOKEN_USAGE_INDEX_DB": str(db_path)}
+
+            # Seed a legacy schema v1 SQLite DB to verify clean automatic migration to v2.
+            con = sqlite3.connect(str(db_path))
+            con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            con.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '1')")
+            con.execute("CREATE TABLE transcript_cache (transcript_path TEXT PRIMARY KEY)")
+            con.commit()
+            con.close()
+
+            cid_a = "11111111-1111-1111-1111-111111111111"
+            cid_sub = "22222222-2222-2222-2222-222222222222"
+            cid_b = "33333333-3333-3333-3333-333333333333"
+
+            _write_transcript(
+                app_dir,
+                cid_a,
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-23T10:05:00Z",
+                        "model": "gemini-2.5-flash",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 200,
+                        "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "Helper"}}],
+                    },
+                    {
+                        "step_index": 2,
+                        "type": "GENERIC",
+                        "created_at": "2026-12-23T10:06:00Z",
+                        "content": f"conversation_id: {cid_sub}",
+                    },
+                    {
+                        "step_index": 3,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-23T10:22:00Z",
+                        "model": "gemini-2.5-flash",
+                        "input_tokens": 3000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 500,
+                    },
+                ],
+                title="Session A",
+            )
+            _write_transcript(
+                app_dir,
+                cid_sub,
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-23T10:08:00Z",
+                        "model": "gemini-2.5-flash",
+                        "input_tokens": 400,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 100,
+                    },
+                ],
+                title="Subagent A",
+            )
+            _write_transcript(
+                app_dir,
+                cid_b,
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-23T10:10:00Z",
+                        "model": "gemini-2.5-flash",
+                        "input_tokens": 2000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 300,
+                    },
+                    {
+                        "step_index": 2,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-20T14:30:00Z",
+                        "model": "gemini-2.5-flash",
+                        "input_tokens": 5000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 1000,
+                    },
+                ],
+                title="Session B",
+            )
+
+            now_dt = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+
+            # 24h -> 15m granularity (migrates DB from v1 -> v2 and populates cache)
+            rep_24h = token_usage.analyze_leaderboard(
+                window_spec="24h",
+                app_data_dir=str(app_dir),
+                include_subagents=True,
+                include_quota=False,
+                env=env,
+                now=now_dt,
+            )
+            self.assertEqual(rep_24h["activity"]["granularity"], "15m")
+            b24 = {b["start"]: b for b in rep_24h["activity"]["bucket_series"]}
+            self.assertEqual(sorted(b24.keys()), ["2026-12-23T10:00:00Z", "2026-12-23T10:15:00Z"])
+            # Slot 10:00 has cid_a (1200) + cid_sub (500) + cid_b (2300) = 4000 tokens, 2 top-level sessions
+            self.assertEqual(b24["2026-12-23T10:00:00Z"]["tokens"], 4000)
+            self.assertEqual(b24["2026-12-23T10:00:00Z"]["sessions"], 2)
+            self.assertEqual(b24["2026-12-23T10:00:00Z"]["calls"], 3)
+            # Slot 10:15 has cid_a (3500 tokens, 1 session)
+            self.assertEqual(b24["2026-12-23T10:15:00Z"]["tokens"], 3500)
+            self.assertEqual(b24["2026-12-23T10:15:00Z"]["sessions"], 1)
+
+            # Warm cache repeat of 24h
+            rep_24h_warm = token_usage.analyze_leaderboard(
+                window_spec="24h",
+                app_data_dir=str(app_dir),
+                include_subagents=True,
+                include_quota=False,
+                env=env,
+                now=now_dt,
+            )
+            self.assertEqual(rep_24h_warm["cache_stats"]["hits"], 3)
+            self.assertEqual(rep_24h_warm["cache_stats"]["misses"], 0)
+            self.assertEqual(rep_24h_warm["activity"]["bucket_series"], rep_24h["activity"]["bucket_series"])
+
+            # 7d -> 1h granularity (warm cache)
+            rep_7d = token_usage.analyze_leaderboard(
+                window_spec="7d",
+                app_data_dir=str(app_dir),
+                include_subagents=True,
+                include_quota=False,
+                env=env,
+                now=now_dt,
+            )
+            self.assertEqual(rep_7d["cache_stats"]["hits"], 3)
+            self.assertEqual(rep_7d["activity"]["granularity"], "1h")
+            b7 = {b["start"]: b for b in rep_7d["activity"]["bucket_series"]}
+            self.assertEqual(sorted(b7.keys()), ["2026-12-20T14:00:00Z", "2026-12-23T10:00:00Z"])
+            self.assertEqual(b7["2026-12-20T14:00:00Z"]["tokens"], 6000)
+            self.assertEqual(b7["2026-12-20T14:00:00Z"]["sessions"], 1)
+            self.assertEqual(b7["2026-12-23T10:00:00Z"]["tokens"], 7500)
+            self.assertEqual(b7["2026-12-23T10:00:00Z"]["sessions"], 2)
+
+            # 30d -> 6h granularity backed by hourly UTC bucket_series
+            rep_30d = token_usage.analyze_leaderboard(
+                window_spec="30d",
+                app_data_dir=str(app_dir),
+                include_subagents=True,
+                include_quota=False,
+                env=env,
+                now=now_dt,
+            )
+            self.assertEqual(rep_30d["cache_stats"]["hits"], 3)
+            self.assertEqual(rep_30d["activity"]["granularity"], "6h")
+            self.assertEqual(len(rep_30d["activity"]["bucket_series"]), 2)
+
+            # all -> 1d granularity with empty bucket_series and intact daily_series
+            rep_all = token_usage.analyze_leaderboard(
+                window_spec="all",
+                app_data_dir=str(app_dir),
+                include_subagents=True,
+                include_quota=False,
+                env=env,
+                now=now_dt,
+            )
+            self.assertEqual(rep_all["cache_stats"]["hits"], 3)
+            self.assertEqual(rep_all["activity"]["granularity"], "1d")
+            self.assertEqual(rep_all["activity"]["bucket_series"], [])
+            self.assertEqual(rep_all["activity"]["active_days"], 2)
+
 
 class TestMcpServerToolsAndPreferences(unittest.TestCase):
     def test_sidebar_toggle_updates_tools_list_and_emits_notification(self) -> None:
