@@ -12,7 +12,7 @@ see [Differences from the Antigravity plugin](#differences-from-the-antigravity-
 ## Features
 
 - **Interactive panel (MCP App)**: Serves a self-contained HTML/CSS/JS UI
-  (`ui://token-usage/app.html`, `text/html;profile=mcp-app`) from
+  (`ui://token-usage/app-<version>.html`, `text/html;profile=mcp-app`) from
   `scripts/mcp_server.py`. Includes a **Subagents** toggle, an on-demand
   **Refresh** button, and an **Expand** button when the host supports full
   screen. When the host lets the panel call tools, it also shows:
@@ -205,8 +205,11 @@ Environment controls for the server:
 
 And the UI resource:
 
-- `ui://token-usage/app.html` (`text/html;profile=mcp-app`) — set
+- `ui://token-usage/app-<version>.html` (`text/html;profile=mcp-app`) — set
   `TOKEN_USAGE_APP_HTML` to point at an alternate file during UI development.
+  The URI carries the plugin version because the Claude desktop app caches a
+  panel by URI: bump the version when the panel changes, or restart the app to
+  see edits made during development.
 
 The full report is returned as `structuredContent` only to hosts that advertise
 MCP Apps support, because Claude Code shows the model `structuredContent` in

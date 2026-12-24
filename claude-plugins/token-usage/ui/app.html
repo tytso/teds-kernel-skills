@@ -423,6 +423,13 @@
       color: var(--text-tertiary);
     }
 
+    th.sorted-col { color: var(--accent); }
+    td.sorted-col {
+      font-weight: 600;
+      color: var(--text-primary);
+      background: color-mix(in srgb, var(--accent) 10%, transparent);
+    }
+
     tr.total-row td {
       font-weight: 700;
       border-bottom: none;
@@ -637,6 +644,8 @@
       cursor: pointer;
     }
     .pill:hover { border-color: var(--accent); color: var(--text-primary); }
+    #content.is-loading .card,
+    #content.is-loading .kpi-grid { opacity: 0.5; transition: opacity 120ms ease-in; }
     .pill.active {
       background: var(--accent);
       border-color: var(--accent);
@@ -754,7 +763,7 @@
 
       var PROTOCOL_VERSION = "2026-01-26";
       var APP_NAME = "Token Usage";
-      var APP_VERSION = "1.2.0";
+      var APP_VERSION = "1.2.2";
       var TOOL_NAME = "get_conversation_token_usage";
       var TOOL_LEADERBOARD = "get_token_usage_leaderboard";
       var TOOL_GET_PREFS = "get_token_usage_preferences";
@@ -1000,6 +1009,9 @@
         elTabSession.setAttribute("aria-selected", state.activeView === "session" ? "true" : "false");
         elTabLeaderboard.setAttribute("aria-selected", state.activeView === "leaderboard" ? "true" : "false");
         elFooterNote.textContent = state.activeView === "leaderboard" ? LEADERBOARD_FOOTER : SESSION_FOOTER;
+        var lbPending = state.loading && state.activeView === "leaderboard" && Boolean(state.lastLeaderboardReport);
+        elContent.classList.toggle("is-loading", lbPending);
+        elContent.setAttribute("aria-busy", lbPending ? "true" : "false");
       }
 
       function stopLiveWatch(reason) {
@@ -1719,8 +1731,16 @@
           var table = makeEl("table");
           var thead = makeEl("thead");
           var hr = makeEl("tr");
-          ["#", "Session", "Last Active", "Model", "Calls", "Tokens", "Cache %", "tok/s", "Est. Cost"].forEach(function (h) {
-            hr.appendChild(makeEl("th", "", h));
+          // Column index for each sort key that has a column of its own.
+          var sortedCol = { recent: 2, calls: 4, tokens: 5, speed: 7, cost: 8 }[report.sort_by];
+          var markSorted = function (cell, idx) {
+            if (idx === sortedCol) cell.classList.add("sorted-col");
+            return cell;
+          };
+          ["#", "Session", "Last Active", "Model", "Calls", "Tokens", "Cache %", "tok/s", "Est. Cost"].forEach(function (h, idx) {
+            var th = markSorted(makeEl("th", "", idx === sortedCol ? h + " \u25BC" : h), idx);
+            if (idx === sortedCol) th.setAttribute("aria-sort", "descending");
+            hr.appendChild(th);
           });
           thead.appendChild(hr);
           table.appendChild(thead);
@@ -1751,6 +1771,7 @@
             tr.appendChild(makeEl("td", "", fmtPct(ct.cache_hit_rate || 0)));
             tr.appendChild(makeEl("td", "", isFiniteNum(item.avg_tps) ? Number(item.avg_tps).toFixed(1) : "-"));
             tr.appendChild(makeEl("td", "", fmtUsd(ct.cost_usd, Number(ct.unpriced_calls || 0) > 0, "-")));
+            Array.prototype.forEach.call(tr.children, markSorted);
             if (clickable) {
               tr.tabIndex = 0;
               tr.addEventListener("click", function () { drillIntoSession(item.conversation_id); });
@@ -1883,6 +1904,8 @@
         }
         if (report && typeof report === "object") {
           renderReport(report);
+        } else {
+          showBanner("The token usage server returned no report.");
         }
       }
 
@@ -1891,7 +1914,9 @@
           include_subagents: Boolean(elSubToggle.checked),
           include_quota: includeQuota !== undefined ? Boolean(includeQuota) : true,
           force_refresh_quota: Boolean(forceRefreshQuota),
-          format: "markdown"
+          // JSON in the text content: the Claude desktop host drops structuredContent
+          // and _meta from calls the panel makes, so the report has to travel as text.
+          format: "json"
         };
         if (overrideCid) {
           args.conversation_id = overrideCid;
@@ -1939,15 +1964,20 @@
       function triggerLeaderboardRefresh() {
         if (!canCallTools() || state.loading) return Promise.resolve();
         state.loading = true;
-        updateRefreshControl();
         showBanner("");
+        // The desktop host takes a second or two to relay the call: show the
+        // chosen pill and sort now, with the old rows dimmed until the reply.
+        if (state.activeView === "leaderboard" && state.lastLeaderboardReport) renderActiveView();
+        else updateRefreshControl();
         var args = {
           window: state.lbWindow,
           sort_by: state.lbSort,
           limit: state.lbLimit,
           include_subagents: Boolean(elSubToggle.checked),
           include_quota: false,
-          format: "markdown"
+          // JSON in the text content: the Claude desktop host drops structuredContent
+          // and _meta from calls the panel makes, so the report has to travel as text.
+          format: "json"
         };
         if (typeof state.toolArgs.app_data_dir === "string" && state.toolArgs.app_data_dir) {
           args.app_data_dir = state.toolArgs.app_data_dir;
@@ -1956,7 +1986,11 @@
           handleToolResult(result);
         }).catch(function (err) {
           state.loading = false;
-          updateRefreshControl();
+          var shown = state.lastLeaderboardReport;
+          if (shown && shown.window && typeof shown.window.spec === "string") state.lbWindow = shown.window.spec;
+          if (shown && typeof shown.sort_by === "string") state.lbSort = shown.sort_by;
+          if (state.activeView === "leaderboard" && shown) renderActiveView();
+          else updateRefreshControl();
           showBanner("Leaderboard failed: " + (err && err.message ? err.message : String(err)));
         });
       }

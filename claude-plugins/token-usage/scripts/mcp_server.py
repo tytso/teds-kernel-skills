@@ -19,13 +19,15 @@ import preferences  # noqa: E402
 import token_usage  # noqa: E402
 
 SERVER_NAME = "token-usage"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.2.2"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 TOOL_NAME = "get_conversation_token_usage"
 LEADERBOARD_TOOL_NAME = "get_token_usage_leaderboard"
 GET_PREFS_TOOL_NAME = "get_token_usage_preferences"
 UPDATE_PREFS_TOOL_NAME = "update_token_usage_preferences"
-APP_URI = "ui://token-usage/app.html"
+# The Claude desktop app caches a panel by its URI and does not read it again
+# when the server restarts, so a new version needs a new URI.
+APP_URI = f"ui://token-usage/app-{SERVER_VERSION}.html"
 APP_MIME_TYPE = "text/html;profile=mcp-app"
 UI_EXTENSION = "io.modelcontextprotocol/ui"
 CLIENT_CAPABILITIES_META = "io.modelcontextprotocol/clientCapabilities"

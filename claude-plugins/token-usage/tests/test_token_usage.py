@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -889,6 +890,16 @@ def _mcp_tool_names() -> list:
 
 
 class TestPanelUi(unittest.TestCase):
+    def test_versions_agree_and_panel_uri_carries_version(self) -> None:
+        root = Path(mcp_server.__file__).resolve().parent.parent
+        plugin = json.loads((root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        html = (root / "ui" / "app.html").read_text(encoding="utf-8")
+        match = re.search(r'var APP_VERSION = "([^"]+)";', html)
+        self.assertIsNotNone(match)
+        self.assertEqual(plugin["version"], mcp_server.SERVER_VERSION)
+        self.assertEqual(match.group(1), mcp_server.SERVER_VERSION)
+        self.assertIn(mcp_server.SERVER_VERSION, mcp_server.APP_URI)
+
     def test_leaderboard_tool_links_panel_and_server_serves_new_ui(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False):
             for flag in ("TOKEN_USAGE_DISABLE_LEADERBOARD", "TOKEN_USAGE_CURRENT_SESSION_ONLY"):
