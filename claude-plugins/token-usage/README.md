@@ -43,6 +43,14 @@ see [Differences from the Antigravity plugin](#differences-from-the-antigravity-
   percentage used (from `--max-context-tokens`, live status line input,
   `TOKEN_USAGE_MODEL_CONTEXT_LIMITS`, or the built-in model table), with a fill
   bar and `>= 80%` `/compact` warning in the Markdown dashboard.
+- **Generation speed (tok/s)**: Reports the effective output speed for each
+  model and for the whole session (average, latest, peak), using the timestamps
+  Claude Code writes on every transcript line
+  (`scripts/speed_telemetry.py`). Each response is timed from the request that
+  started it to its last line, so the rate includes time to first token, and
+  final text-only replies are measured too. The status line shows the same
+  average, or falls back to the session's `cost.total_api_duration_ms` when no
+  response could be timed.
 - **5-hour & weekly rolling quota**: Runs Claude Code's own `/usage` command
   non-interactively (cached in-memory for 30s inside the MCP server) and renders
   remaining percentages, progress bars, and reset countdowns, including any
@@ -206,7 +214,8 @@ python3 scripts/token_usage.py --all --hours 5h --format text
 ### 4. Optional Live Status Line
 
 Display live token, estimated cost (`Cost: $0.45`), context window
-(`Ctx: <used>/<max> (<pct>%)`), and model usage in the Claude Code status line
+(`Ctx: <used>/<max> (<pct>%)`), generation speed (`Speed: 95 tok/s`), and model
+usage in the Claude Code status line
 (does **not** run `/usage` on refresh). Plugins cannot install a status line, so
 add it to `~/.claude/settings.json`:
 

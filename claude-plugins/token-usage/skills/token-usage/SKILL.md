@@ -45,8 +45,9 @@ Arguments (may be empty): $ARGUMENTS
      Keep the note about the in-flight response.
    - **The result is JSON and the user did not ask for JSON**: the host is
      already showing the interactive panel. Reply with a 1-line headline only:
-     grand total tokens, estimated cost (or `N/A` if unpriced), models consumed,
-     context window used / maximum, and 5-hour / weekly quota remaining.
+     grand total tokens, estimated cost (or `N/A` if unpriced), generation
+     speed when measured (e.g. `Speed: 94.2 tok/s`), models consumed, context
+     window used / maximum, and 5-hour / weekly quota remaining.
 
    Escape each literal dollar sign in your reply with a backslash so that costs
    are not rendered as math.

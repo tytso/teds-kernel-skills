@@ -56,6 +56,10 @@ _CONTROL_CHARS_ALL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u20
 _MD_ESCAPE_RE = re.compile(r"([\\|`\[\]<>*_~$])")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import speed_telemetry  # noqa: E402
 DEFAULT_PRICING_CATALOG_PATH = SCRIPT_DIR / "pricing_catalog.json"
 DEFAULT_APP_HTML_PATH = SCRIPT_DIR.parent / "ui" / "app.html"
 MODEL_PRICING_MAX_RATE = 10_000.0
@@ -1449,6 +1453,34 @@ _LINE_MARKERS = (
 )
 
 
+_USER_LINE_MARKERS = ('"type":"user"', '"type": "user"')
+# User lines up to this size are decoded to read their timestamp; larger ones
+# (big tool outputs) are scanned instead.
+_DECODE_USER_LINE_MAX = 1024 * 1024
+# Inside a JSON string every quote is escaped, so this only matches real keys.
+_TIMESTAMP_KEY_RE = re.compile(r'"timestamp":\s*"([0-9T:.+Z-]{10,40})"')
+_TOOL_USE_RESULT_KEY_RE = re.compile(r'"toolUseResult":\s*[{\[]')
+
+
+def _user_line_timestamp(line: str) -> Optional[str]:
+    """Return the top-level timestamp of a user (prompt or tool_result) line."""
+    if len(line) <= _DECODE_USER_LINE_MAX:
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(obj, dict) and obj.get("type") == "user":
+            ts = obj.get("timestamp")
+            return ts if isinstance(ts, str) else None
+        return None
+    # Claude Code writes `timestamp` after `message` and before
+    # `toolUseResult`, so the last match ahead of `toolUseResult` is the
+    # top-level one.
+    cut = _TOOL_USE_RESULT_KEY_RE.search(line)
+    matches = _TIMESTAMP_KEY_RE.findall(line if cut is None else line[: cut.start()])
+    return matches[-1] if matches else None
+
+
 def _read_transcript(
     path: Path,
     is_subagent: bool = False,
@@ -1474,6 +1506,9 @@ def _read_transcript(
     call_models: Dict[str, str] = {}
     entrypoints: List[str] = []
     malformed = 0
+    # Timestamp of the latest user or tool_result line: when the next
+    # request was sent, used to time the response that follows.
+    last_user_ts: Optional[str] = None
 
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for raw_line in fh:
@@ -1484,6 +1519,8 @@ def _read_transcript(
                 malformed += 1
                 continue
             if not any(marker in line for marker in _LINE_MARKERS):
+                if any(marker in line for marker in _USER_LINE_MARKERS):
+                    last_user_ts = _user_line_timestamp(line) or last_user_ts
                 continue
             try:
                 obj = json.loads(line)
@@ -1520,19 +1557,31 @@ def _read_transcript(
                 entrypoint = obj.get("entrypoint")
                 if isinstance(entrypoint, str) and entrypoint not in entrypoints:
                     entrypoints.append(entrypoint)
+                line_ts = rec["created_at"]
                 pos = position.get(keys[0])
                 if pos is None:
+                    rec["turn_start"] = last_user_ts
+                    rec["turn_end"] = line_ts
                     position[keys[0]] = len(records)
                     records.append(rec)
-                elif rec["output_tokens"] >= records[pos]["output_tokens"]:
-                    rec["created_at"] = records[pos]["created_at"] or rec["created_at"]
-                    records[pos] = rec
+                else:
+                    prior = records[pos]
+                    turn_end = max(
+                        (t for t in (prior.get("turn_end"), line_ts) if t), default=None
+                    )
+                    if rec["output_tokens"] >= prior["output_tokens"]:
+                        rec["created_at"] = prior["created_at"] or rec["created_at"]
+                        rec["turn_start"] = prior.get("turn_start")
+                        records[pos] = rec
+                    records[pos]["turn_end"] = turn_end
             elif kind == "system" and obj.get("subtype") == "compact_boundary":
                 meta = obj.get("compactMetadata")
                 post = _safe_int(meta.get("postTokens")) if isinstance(meta, Mapping) else None
                 if post is not None:
                     records.append({"compacted_to": max(0, post)})
             elif kind == "attachment" or kind == "user":
+                if kind == "user" and isinstance(obj.get("timestamp"), str):
+                    last_user_ts = obj["timestamp"]
                 uuid, parent = obj.get("uuid"), obj.get("parentUuid")
                 inherited = call_models.get(parent) if isinstance(parent, str) else None
                 if inherited and isinstance(uuid, str):
@@ -1827,6 +1876,7 @@ def _summarize_transcript(
     latest_total = latest_input = 0
     latest_model: Optional[str] = None
     last_activity: Optional[datetime] = None
+    counted: List[Dict[str, Any]] = []
 
     for transcript in transcripts:
         mtime = _mtime(transcript["path"])
@@ -1844,6 +1894,7 @@ def _summarize_transcript(
             if since_utc is not None and when < since_utc:
                 continue
             seen.update(rec["keys"])
+            counted.append(rec)
             if last_activity is None or when > last_activity:
                 last_activity = when
 
@@ -1889,6 +1940,7 @@ def _summarize_transcript(
         "latest_context_input_tokens": latest_input,
         "latest_model": latest_model,
         "last_activity": last_activity,
+        "speed_records": counted,
     }
 
 
@@ -1946,6 +1998,7 @@ def _analyze_session(
     }
     main = _summarize_transcript(main_parts, **kwargs)
     last_activity = main["last_activity"]
+    speed_records: List[Dict[str, Any]] = list(main.pop("speed_records"))
 
     subagents: List[Dict[str, Any]] = []
     unreadable: List[Dict[str, Any]] = []
@@ -1998,12 +2051,14 @@ def _analyze_session(
                 continue
             _reference(sub_tx["agents"])
             sub = _summarize_transcript([sub_tx], **kwargs)
+            sub_speed_records = sub.pop("speed_records")
             if sub["totals"]["calls"] == 0:
                 continue
             if sub["last_activity"] and (
                 last_activity is None or sub["last_activity"] > last_activity
             ):
                 last_activity = sub["last_activity"]
+            speed_records.extend(sub_speed_records)
             subagents.append(
                 {
                     "conversation_id": agent_id,
@@ -2021,6 +2076,9 @@ def _analyze_session(
         [main["models"]] + [s["models"] for s in subagents]
     )
     subagent_totals = _aggregate_models([s["models"] for s in subagents])[1]
+    speed = speed_telemetry.compute_speed(speed_records)
+    _attach_model_speed(combined_models, speed)
+    _attach_model_speed(main["models"], speed)
 
     resolved_max_ctx, max_ctx_source = resolve_model_max_context(
         main["latest_model"],
@@ -2064,8 +2122,18 @@ def _analyze_session(
         "unreadable_subagents": unreadable,
         "combined_models": combined_models,
         "combined_totals": combined_totals,
+        "speed": speed,
         "quota": None,
     }
+
+
+def _attach_model_speed(models: List[Dict[str, Any]], speed: Mapping[str, Any]) -> None:
+    per_model = speed.get("per_model") or {}
+    for m in models:
+        ms = per_model.get(m["model"])
+        if isinstance(ms, Mapping):
+            m["avg_tps"] = ms.get("avg_tps")
+            m["measured_speed_calls"] = ms.get("measured_calls", 0)
 
 
 def _check_max_context_tokens(value: Optional[int]) -> None:
@@ -2427,6 +2495,31 @@ def _progress_bar(percent: float, width: int = 12) -> str:
     return ("█" * filled) + ("░" * (width - filled))
 
 
+def _format_speed_summary(
+    speed: Optional[Mapping[str, Any]],
+    *,
+    markdown: bool = True,
+) -> Optional[str]:
+    """One-line generation speed summary, or None when nothing was measured."""
+    if not isinstance(speed, Mapping) or not speed.get("available"):
+        return None
+    avg_tps = speed.get("weighted_avg_tps")
+    if avg_tps is None:
+        return None
+    details: List[str] = []
+    if speed.get("latest_tps") is not None:
+        details.append(f"latest {float(speed['latest_tps']):.1f}")
+    if speed.get("peak_tps") is not None:
+        details.append(f"peak {float(speed['peak_tps']):.1f}")
+    measured = int(speed.get("measured_calls") or 0)
+    total = int(speed.get("total_calls") or 0)
+    if measured > 0 and total > 0:
+        details.append(f"{measured}/{total} responses timed")
+    detail_str = f" ({'; '.join(details)})" if details else ""
+    val_str = f"{float(avg_tps):.1f} tok/s"
+    return f"**{val_str}** effective avg{detail_str}" if markdown else f"{val_str} effective avg{detail_str}"
+
+
 def _model_table_rows(
     models: List[Dict[str, Any]],
     totals: Dict[str, Any],
@@ -2441,7 +2534,11 @@ def _model_table_rows(
     headers.extend(["Output"])
     if show_thinking:
         headers.append("Thinking*")
-    headers.extend(["Total Tokens", "Cache Hit %", "Est. Cost"])
+    show_speed = any(m.get("avg_tps") is not None for m in models)
+    headers.extend(["Total Tokens", "Cache Hit %"])
+    if show_speed:
+        headers.append("Avg tok/s")
+    headers.append("Est. Cost")
 
     rows: List[List[str]] = []
     for m in models:
@@ -2463,7 +2560,11 @@ def _model_table_rows(
             escape_dollar=escape_dollar,
             unknown="-",
         )
-        row.extend([f"{m['total_tokens']:,}", f"{m['cache_hit_rate']:.1f}%", m_cost])
+        row.extend([f"{m['total_tokens']:,}", f"{m['cache_hit_rate']:.1f}%"])
+        if show_speed:
+            avg_tps = m.get("avg_tps")
+            row.append(f"{float(avg_tps):.1f}" if avg_tps is not None else "-")
+        row.append(m_cost)
         rows.append(row)
 
     total_row = [
@@ -2484,7 +2585,10 @@ def _model_table_rows(
         escape_dollar=escape_dollar,
         unknown="-",
     )
-    total_row.extend([f"{totals['total_tokens']:,}", f"{totals['cache_hit_rate']:.1f}%", t_cost])
+    total_row.extend([f"{totals['total_tokens']:,}", f"{totals['cache_hit_rate']:.1f}%"])
+    if show_speed:
+        total_row.append("-")
+    total_row.append(t_cost)
     rows.append(total_row)
     return headers, rows
 
@@ -2881,9 +2985,12 @@ def format_markdown(report: Mapping[str, Any]) -> str:
             f"- **Models Consumed**: {models_label}",
             f"- **Total Model Calls**: {totals['calls']:,}",
             f"- **Context Window (Main)**: {_format_context_window_summary(report, markdown=True)}",
-            "",
         ]
     )
+    speed_md = _format_speed_summary(report.get("speed"), markdown=True)
+    if speed_md:
+        lines.append(f"- **Generation Speed**: {speed_md}")
+    lines.append("")
 
     _append_markdown_model_table(lines, models, totals)
     _append_markdown_subagents(
@@ -3031,6 +3138,9 @@ def format_artifact(report: Mapping[str, Any]) -> str:
         f"| **Total Model Calls** | {totals['calls']:,} |",
         f"| **Context Window** | {ctx_summary} |",
     ]
+    speed_md = _format_speed_summary(report.get("speed"), markdown=True)
+    if speed_md:
+        lines.append(f"| **Generation Speed** | {speed_md} |")
     if quota and quota.get("fetched_at"):
         lines.append(f"| **Quota Checked** | {_md_code(quota['fetched_at'])} |")
     if resolved_by == "most_recent":
@@ -3215,9 +3325,12 @@ def format_text(report: Mapping[str, Any]) -> str:
             f"Estimated Cost  : {_format_cost_summary(totals, markdown=False)}",
             f"Models Consumed : {', '.join(model_names) if model_names else 'none recorded'}",
             f"Context Window  : {_format_context_window_summary(report, markdown=False)}",
-            "",
         ]
     )
+    speed_txt = _format_speed_summary(report.get("speed"), markdown=False)
+    if speed_txt:
+        lines.append(f"Gen Speed       : {speed_txt}")
+    lines.append("")
 
     _append_text_model_table(lines, models, totals)
     _append_text_subagents(
@@ -3423,6 +3536,7 @@ def format_statusline(
     report: Optional[Mapping[str, Any]],
     fallback_model: Optional[str] = None,
     runtime_context: Optional[Mapping[str, Any]] = None,
+    runtime_payload: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Render a compact single-line summary for the Claude Code status line."""
     rt = runtime_context if isinstance(runtime_context, Mapping) else {}
@@ -3477,13 +3591,23 @@ def format_statusline(
         ctx_str = rt_ctx_str
     ctx_part = f" | Ctx: {ctx_str}" if ctx_str else ""
 
+    speed_obj = report.get("speed") if isinstance(report.get("speed"), Mapping) else {}
+    tps: Optional[float] = None
+    if speed_obj.get("available") and speed_obj.get("weighted_avg_tps") is not None:
+        tps = float(speed_obj["weighted_avg_tps"])
+    elif isinstance(runtime_payload, Mapping):
+        tps = speed_telemetry.speed_from_statusline_payload(
+            runtime_payload, int(totals.get("output_tokens") or 0)
+        )
+    speed_part = f" | Speed: {tps:.0f} tok/s" if tps is not None else ""
+
     model_names = [_strip_control_chars(m["model"]) for m in models]
     if not model_names and fallback_model:
         model_names = [_strip_control_chars(fallback_model)]
     models_part = ", ".join(model_names) if model_names else "unknown"
     return (
         f"Tokens: {total_str} (in {in_str} | cache {cache_str} | out {out_str})"
-        f"{sub_suffix}{cost_part}{ctx_part} | Models: {models_part}"
+        f"{sub_suffix}{cost_part}{ctx_part}{speed_part} | Models: {models_part}"
     )
 
 
@@ -3658,6 +3782,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     conversation_id = args.conversation_id
     fallback_model: Optional[str] = None
     runtime_ctx: Dict[str, Any] = {"max_tokens": None, "used_percent": None, "used_tokens": None}
+    runtime_payload: Optional[Mapping[str, Any]] = None
 
     if args.statusline_stdin:
         raw_stdin = sys.stdin.read().strip()
@@ -3667,6 +3792,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             except json.JSONDecodeError:
                 payload = {}
             if isinstance(payload, Mapping):
+                runtime_payload = payload
                 fallback_model = _extract_model_from_statusline_payload(payload)
                 runtime_ctx = _extract_context_from_statusline_payload(payload)
                 if not transcript_path and isinstance(payload.get("transcript_path"), str):
@@ -3703,6 +3829,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 report,
                 fallback_model=fallback_model,
                 runtime_context=runtime_ctx,
+                runtime_payload=runtime_payload,
             )
         )
         return 0

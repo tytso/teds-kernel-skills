@@ -17,6 +17,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import mcp_server  # noqa: E402
+import speed_telemetry  # noqa: E402
 import token_usage  # noqa: E402
 
 
@@ -481,6 +482,102 @@ class TestTimeWindows(unittest.TestCase):
             self.assertIn("All Time", md)
             self.assertIn("beginning", md)
             self.assertNotIn("None", md)
+
+
+
+def _user_line(ts: str, text: str = "go", tool_result: bool = False) -> dict:
+    content = (
+        [{"type": "tool_result", "tool_use_id": "t", "content": text}]
+        if tool_result
+        else text
+    )
+    return {"type": "user", "timestamp": ts, "message": {"role": "user", "content": content}}
+
+
+class TestSpeedTelemetry(unittest.TestCase):
+    def _report(self, lines: list) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / ".claude"
+            tx = _write_claude_transcript(cfg, "-p", "dddddddd-dddd-dddd-dddd-dddddddddddd", lines)
+            return token_usage.analyze_conversation(transcript_path=str(tx), include_quota=False)
+
+    def test_times_tool_and_final_text_turns(self) -> None:
+        report = self._report(
+            [
+                _user_line("2026-12-24T10:00:00.000Z"),
+                # One response written as two lines; it is timed from the
+                # prompt to its last line (4s for 400 tokens).
+                _assistant_line("msg_a", "2026-12-24T10:00:02.000Z", 400),
+                _assistant_line("msg_a", "2026-12-24T10:00:04.000Z", 400),
+                _user_line("2026-12-24T10:00:05.000Z", "out", tool_result=True),
+                # Final text-only turn: 300 tokens over 3s.
+                _assistant_line("msg_b", "2026-12-24T10:00:08.000Z", 300),
+            ]
+        )
+        speed = report["speed"]
+        self.assertTrue(speed["available"])
+        self.assertEqual(speed["measured_calls"], 2)
+        self.assertEqual(speed["total_calls"], 2)
+        self.assertEqual([s["tps"] for s in speed["recent_steps"]], [100.0, 100.0])
+        self.assertEqual(speed["weighted_avg_tps"], 100.0)
+        self.assertEqual(report["combined_models"][0]["avg_tps"], 100.0)
+        self.assertIn("Generation Speed", token_usage.format_markdown(report))
+        self.assertIn("Avg tok/s", token_usage.format_text(report))
+        self.assertNotIn("speed_records", json.dumps(report, default=str))
+
+    def test_outliers_and_missing_start_are_skipped(self) -> None:
+        report = self._report(
+            [
+                # No preceding user line: no start time.
+                _assistant_line("msg_a", "2026-12-24T10:00:02.000Z", 400),
+                _user_line("2026-12-24T10:00:03.000Z"),
+                # Sub-second response with few tokens: latency noise.
+                _assistant_line("msg_b", "2026-12-24T10:00:03.500Z", 5),
+                _user_line("2026-12-24T10:00:04.000Z"),
+                # Longer than MAX_DURATION_SECONDS.
+                _assistant_line("msg_c", "2026-12-24T10:20:00.000Z", 400),
+            ]
+        )
+        self.assertFalse(report["speed"]["available"])
+        self.assertEqual(report["speed"]["total_calls"], 3)
+        self.assertIsNone(token_usage._format_speed_summary(report["speed"]))
+
+    def test_large_user_line_timestamp_scan(self) -> None:
+        big = "x" * (token_usage._DECODE_USER_LINE_MAX + 10)
+        nested = '{\\"timestamp\\":\\"2000-01-01T00:00:00Z\\"}'
+        line = json.dumps(
+            {
+                "type": "user",
+                "message": {"role": "user", "content": nested + big},
+                "timestamp": "2026-12-24T10:00:00.000Z",
+                "toolUseResult": {"timestamp": "2001-01-01T00:00:00Z"},
+            }
+        )
+        self.assertEqual(token_usage._user_line_timestamp(line), "2026-12-24T10:00:00.000Z")
+        small = json.dumps(_user_line("2026-12-24T11:00:00Z"))
+        self.assertEqual(token_usage._user_line_timestamp(small), "2026-12-24T11:00:00Z")
+        self.assertIsNone(token_usage._user_line_timestamp('{"type":"progress","data":{"type":"user"}}'))
+
+    def test_statusline_speed_sources(self) -> None:
+        self.assertEqual(
+            speed_telemetry.speed_from_statusline_payload({"cost": {"total_api_duration_ms": 2000}}, 100),
+            50.0,
+        )
+        for payload in ({}, {"cost": {"total_api_duration_ms": True}}, {"cost": {"total_api_duration_ms": 0}}):
+            self.assertIsNone(speed_telemetry.speed_from_statusline_payload(payload, 100))
+
+        report = self._report([_assistant_line("msg_a", "2026-12-24T10:00:02.000Z", 400)])
+        line = token_usage.format_statusline(
+            report, runtime_payload={"cost": {"total_api_duration_ms": 8000}}
+        )
+        self.assertIn("Speed: 50 tok/s", line)
+        timed = self._report(
+            [_user_line("2026-12-24T10:00:00Z"), _assistant_line("msg_a", "2026-12-24T10:00:04Z", 400)]
+        )
+        line = token_usage.format_statusline(
+            timed, runtime_payload={"cost": {"total_api_duration_ms": 8000}}
+        )
+        self.assertIn("Speed: 100 tok/s", line)
 
 
 if __name__ == "__main__":
