@@ -28,6 +28,11 @@
       --bar-warn: #d97706;
       --bar-low: #dc2626;
       --accent: #6366f1;
+      --heat-0: #e8ecf2;
+      --heat-1: #c7d2fe;
+      --heat-2: #818cf8;
+      --heat-3: #4f46e5;
+      --heat-4: #312e81;
     }
 
     :root[data-theme="dark"] {
@@ -51,6 +56,11 @@
       --bar-warn: #f59e0b;
       --bar-low: #ef4444;
       --accent: #818cf8;
+      --heat-0: #222631;
+      --heat-1: #312e81;
+      --heat-2: #4338ca;
+      --heat-3: #6366f1;
+      --heat-4: #a5b4fc;
     }
 
     * {
@@ -504,6 +514,201 @@
       border: 1px dashed var(--border-primary);
       border-radius: 8px;
     }
+
+    .seg-tabs {
+      display: inline-flex;
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 550;
+      padding: 3px 9px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .seg-tab:hover { color: var(--text-primary); }
+    .seg-tab.active {
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .btn-icon {
+      padding: 4px 8px;
+      font-size: 13px;
+      line-height: 1.2;
+    }
+    .btn.live-on {
+      border-color: var(--bar-ok);
+      color: var(--text-success);
+      background: var(--bg-success);
+    }
+    .live-dot {
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .settings-panel {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-primary);
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .settings-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .settings-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 10px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 6px;
+    }
+    .settings-info { min-width: 0; }
+    .settings-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .settings-desc {
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--text-tertiary);
+    }
+    .settings-status {
+      font-size: 11.5px;
+      color: var(--text-info);
+      background: var(--bg-info);
+      border-radius: 6px;
+      padding: 6px 9px;
+    }
+    .back-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      background: var(--bg-info);
+      border: 1px solid var(--border-secondary);
+      border-radius: 7px;
+      font-size: 12px;
+      color: var(--text-info);
+    }
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .pill-group {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .pill {
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-secondary);
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 11.5px;
+      font-weight: 550;
+      font-family: inherit;
+      cursor: pointer;
+    }
+    .pill:hover { border-color: var(--accent); color: var(--text-primary); }
+    .pill.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .select-ctrl {
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+
+    .sparkline-svg {
+      display: block;
+      width: 100%;
+      height: 24px;
+      margin-top: 5px;
+    }
+    .heatmap-wrap {
+      overflow-x: auto;
+      padding-bottom: 2px;
+    }
+    .heatmap-grid {
+      display: grid;
+      grid-template-rows: repeat(7, 11px);
+      grid-auto-flow: column;
+      grid-auto-columns: 11px;
+      gap: 3px;
+      width: max-content;
+    }
+    .heat-cell {
+      width: 11px;
+      height: 11px;
+      border-radius: 2px;
+      background: var(--heat-0);
+    }
+    .heat-cell.l1 { background: var(--heat-1); }
+    .heat-cell.l2 { background: var(--heat-2); }
+    .heat-cell.l3 { background: var(--heat-3); }
+    .heat-cell.l4 { background: var(--heat-4); }
+    .heatmap-legend {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 6px;
+      font-size: 11px;
+      color: var(--text-tertiary);
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .legend-scale {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+    tr.clickable-row { cursor: pointer; transition: background 0.12s ease; }
+    tr.clickable-row:hover td { background: var(--bg-tertiary); }
+    .session-title-cell {
+      text-align: left;
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .sub-badge {
+      font-size: 10.5px;
+      color: var(--text-tertiary);
+      margin-left: 4px;
+    }
   </style>
 </head>
 <body>
@@ -511,6 +716,10 @@
     <div class="header">
       <div class="title-group">
         <h1 class="title">Token Usage</h1>
+        <div id="view-tabs" class="seg-tabs" role="tablist" hidden>
+          <button id="tab-session" class="seg-tab active" type="button" role="tab">Session</button>
+          <button id="tab-leaderboard" class="seg-tab" type="button" role="tab">Leaderboard</button>
+        </div>
         <span id="conv-chip" class="conv-chip" hidden></span>
       </div>
       <div class="controls">
@@ -518,14 +727,19 @@
           <input id="subagents-toggle" type="checkbox" checked />
           <span>Subagents</span>
         </label>
+        <button id="live-btn" class="btn" type="button" hidden title="Refresh this session every 5 seconds (no quota checks) for up to 10 minutes">
+          <span class="live-dot"></span><span>Live</span>
+        </button>
         <button id="expand-btn" class="btn" type="button" hidden>Expand</button>
         <button id="refresh-btn" class="btn" type="button" hidden disabled>Refresh</button>
+        <button id="settings-btn" class="btn btn-icon" type="button" hidden title="Plugin preferences" aria-label="Plugin preferences">&#9881;</button>
       </div>
     </div>
 
+    <div id="settings-panel" class="settings-panel" hidden></div>
     <div id="banner" class="error-banner" hidden></div>
     <div id="content">
-      <div class="empty-state">Waiting for conversation usage data...</div>
+      <div class="empty-state">Waiting for token usage data...</div>
     </div>
 
     <div class="status-line">
@@ -540,14 +754,28 @@
 
       var PROTOCOL_VERSION = "2026-01-26";
       var APP_NAME = "Token Usage";
-      var APP_VERSION = "1.1.0";
+      var APP_VERSION = "1.2.0";
       var TOOL_NAME = "get_conversation_token_usage";
+      var TOOL_LEADERBOARD = "get_token_usage_leaderboard";
+      var TOOL_GET_PREFS = "get_token_usage_preferences";
+      var TOOL_UPDATE_PREFS = "update_token_usage_preferences";
+      var LIVE_POLL_MS = 5000;
+      var LIVE_LIMIT_MS = 10 * 60 * 1000;
+      var SESSION_FOOTER = "Completed responses only; the in-flight response is recorded after the turn finishes.";
+      var LEADERBOARD_FOOTER = "Sessions that ran on this computer. \u2020 marks a session whose transcript Claude Code has since deleted.";
 
       var elConvChip = document.getElementById("conv-chip");
       var elSubToggle = document.getElementById("subagents-toggle");
       var elSubLabel = document.getElementById("subagents-label");
       var elExpandBtn = document.getElementById("expand-btn");
       var elRefreshBtn = document.getElementById("refresh-btn");
+      var elViewTabs = document.getElementById("view-tabs");
+      var elTabSession = document.getElementById("tab-session");
+      var elTabLeaderboard = document.getElementById("tab-leaderboard");
+      var elLiveBtn = document.getElementById("live-btn");
+      var elSettingsBtn = document.getElementById("settings-btn");
+      var elSettingsPanel = document.getElementById("settings-panel");
+      var elFooterNote = document.getElementById("footer-note");
       var elBanner = document.getElementById("banner");
       var elContent = document.getElementById("content");
       var elUpdatedAt = document.getElementById("updated-at");
@@ -558,6 +786,18 @@
         hostContext: {},
         toolArgs: {},
         lastReport: null,
+        lastLeaderboardReport: null,
+        activeView: "session",
+        drilldown: false,
+        lbWindow: "all",
+        lbSort: "tokens",
+        lbLimit: 25,
+        liveEnabled: false,
+        liveTimer: 0,
+        liveStartedAt: 0,
+        prefs: null,
+        prefsOpen: false,
+        prefsMessage: "",
         loading: false,
         nextId: 1,
         initRequestId: null,
@@ -741,17 +981,199 @@
         elBanner.textContent = String(msg);
       }
 
+      function canCallTools() {
+        return Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
+      }
+
       function updateRefreshControl() {
-        var canCallTools = Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
-        elRefreshBtn.hidden = !canCallTools;
-        elRefreshBtn.disabled = !canCallTools || state.loading;
+        var can = canCallTools();
+        elRefreshBtn.hidden = !can;
+        elRefreshBtn.disabled = !can || state.loading;
         elRefreshBtn.textContent = state.loading ? "Refreshing..." : "Refresh";
+        elViewTabs.hidden = !can;
+        elSettingsBtn.hidden = !can;
+        elLiveBtn.hidden = !can || state.activeView !== "session";
+        elLiveBtn.classList.toggle("live-on", state.liveEnabled);
+        elLiveBtn.setAttribute("aria-pressed", state.liveEnabled ? "true" : "false");
+        elTabSession.classList.toggle("active", state.activeView === "session");
+        elTabLeaderboard.classList.toggle("active", state.activeView === "leaderboard");
+        elTabSession.setAttribute("aria-selected", state.activeView === "session" ? "true" : "false");
+        elTabLeaderboard.setAttribute("aria-selected", state.activeView === "leaderboard" ? "true" : "false");
+        elFooterNote.textContent = state.activeView === "leaderboard" ? LEADERBOARD_FOOTER : SESSION_FOOTER;
+      }
+
+      function stopLiveWatch(reason) {
+        state.liveEnabled = false;
+        if (state.liveTimer) {
+          clearInterval(state.liveTimer);
+          state.liveTimer = 0;
+        }
+        if (reason) showBanner(reason);
+        updateRefreshControl();
+      }
+
+      function toggleLiveWatch() {
+        if (state.liveEnabled) {
+          stopLiveWatch();
+          return;
+        }
+        state.liveEnabled = true;
+        state.liveStartedAt = Date.now();
+        updateRefreshControl();
+        state.liveTimer = setInterval(function () {
+          if (!state.liveEnabled || state.activeView !== "session") {
+            stopLiveWatch();
+            return;
+          }
+          if (Date.now() - state.liveStartedAt > LIVE_LIMIT_MS) {
+            stopLiveWatch("Live refresh stopped after 10 minutes. Click Live to resume.");
+            return;
+          }
+          if (document.hidden || state.loading) return;
+          triggerRefresh(false, false);
+        }, LIVE_POLL_MS);
+      }
+
+      function renderSettingsPanel() {
+        if (!state.prefsOpen) {
+          elSettingsPanel.hidden = true;
+          notifySizeChanged();
+          return;
+        }
+        elSettingsPanel.hidden = false;
+        clearChildren(elSettingsPanel);
+        var hdr = makeEl("div", "settings-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Plugin Preferences"));
+        var closeBtn = makeEl("button", "btn", "Close");
+        closeBtn.type = "button";
+        closeBtn.addEventListener("click", function () {
+          state.prefsOpen = false;
+          renderSettingsPanel();
+        });
+        hdr.appendChild(closeBtn);
+        elSettingsPanel.appendChild(hdr);
+
+        if (!state.prefs) {
+          elSettingsPanel.appendChild(makeEl("div", "muted-notice", state.prefsMessage || "Loading preferences..."));
+          notifySizeChanged();
+          return;
+        }
+        var row = makeEl("div", "settings-row");
+        var info = makeEl("div", "settings-info");
+        info.appendChild(makeEl("div", "settings-name", "Token usage status line"));
+        var desc = "Shows tokens, cost, context, and speed in Claude Code's status line. " +
+          "Writes " + (state.prefs.statusline_settings_path || "settings.json") +
+          "; turning it off restores any status line it replaced.";
+        if (state.prefs.statusline_command_on_disk && !state.prefs.statusline_enabled_on_disk) {
+          desc += " You already have another status line; it will be saved.";
+        }
+        info.appendChild(makeEl("div", "settings-desc", desc));
+        var cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = Boolean(state.prefs.statusline);
+        cb.disabled = Boolean(state.prefs.writes_disabled) || state.prefs.statusline_writable === false;
+        if (state.prefs.writes_disabled) cb.title = "Disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE";
+        cb.setAttribute("aria-label", "Token usage status line");
+        cb.addEventListener("change", function () {
+          updatePreference({ statusline: Boolean(cb.checked) });
+        });
+        row.appendChild(info);
+        row.appendChild(cb);
+        elSettingsPanel.appendChild(row);
+        if (state.prefsMessage) {
+          elSettingsPanel.appendChild(makeEl("div", "settings-status", state.prefsMessage));
+        }
+        notifySizeChanged();
+      }
+
+      function prefsFromResult(res) {
+        if (!res || res.isError) return null;
+        return res.structuredContent || (res._meta && res._meta["token-usage/preferences"]) || null;
+      }
+
+      function resultText(res, fallback) {
+        if (res && Array.isArray(res.content) && res.content[0] && typeof res.content[0].text === "string") {
+          return res.content[0].text;
+        }
+        return fallback;
+      }
+
+      function loadPreferences() {
+        if (!canCallTools()) return Promise.resolve();
+        return sendRequest("tools/call", { name: TOOL_GET_PREFS, arguments: {} }).then(function (raw) {
+          var res = unwrapToolResult(raw);
+          var p = prefsFromResult(res);
+          if (p) {
+            state.prefs = p;
+          } else {
+            state.prefsMessage = resultText(res, "Could not load preferences.");
+          }
+          renderSettingsPanel();
+        }).catch(function (err) {
+          state.prefsMessage = "Could not load preferences: " + (err && err.message ? err.message : String(err));
+          renderSettingsPanel();
+        });
+      }
+
+      function updatePreference(updates) {
+        if (!canCallTools()) return;
+        state.prefsMessage = "Saving...";
+        renderSettingsPanel();
+        sendRequest("tools/call", { name: TOOL_UPDATE_PREFS, arguments: updates }).then(function (raw) {
+          var res = unwrapToolResult(raw);
+          var p = prefsFromResult(res);
+          if (p) state.prefs = p;
+          var text = resultText(res, res && res.isError ? "Failed to save preference." : "");
+          state.prefsMessage = text.split("\n")[0];
+          renderSettingsPanel();
+        }).catch(function (err) {
+          state.prefsMessage = "Save error: " + (err && err.message ? err.message : String(err));
+          renderSettingsPanel();
+        });
       }
 
       function updateExpandControl() {
         var modes = state.hostContext.availableDisplayModes;
         var canExpand = Array.isArray(modes) && modes.indexOf("fullscreen") !== -1;
         elExpandBtn.hidden = !canExpand || state.hostContext.displayMode === "fullscreen";
+      }
+
+      function buildSpeedSparkline(steps) {
+        if (!Array.isArray(steps) || steps.length < 2) return null;
+        var ns = "http://www.w3.org/2000/svg";
+        var svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("class", "sparkline-svg");
+        svg.setAttribute("viewBox", "0 0 120 24");
+        svg.setAttribute("preserveAspectRatio", "none");
+        svg.setAttribute("role", "img");
+        svg.setAttribute("aria-label", "Speed of the last " + steps.length + " responses");
+        var maxTps = 1;
+        for (var i = 0; i < steps.length; i++) {
+          var v = Number(steps[i].tps || 0);
+          if (Number.isFinite(v) && v > maxTps) maxTps = v;
+        }
+        var n = steps.length;
+        var gap = 2;
+        var barW = Math.max(2, (120 - gap * (n - 1)) / n);
+        for (var j = 0; j < n; j++) {
+          var st = steps[j];
+          var tps = Math.max(0, Number(st.tps || 0) || 0);
+          var h = Math.max(2, Math.round((tps / maxTps) * 22));
+          var rect = document.createElementNS(ns, "rect");
+          rect.setAttribute("x", String(j * (barW + gap)));
+          rect.setAttribute("y", String(24 - h));
+          rect.setAttribute("width", String(barW));
+          rect.setAttribute("height", String(h));
+          rect.setAttribute("rx", "1");
+          rect.setAttribute("fill", j === n - 1 ? "var(--bar-ok)" : "var(--accent)");
+          rect.setAttribute("opacity", j === n - 1 ? "1" : "0.75");
+          var title = document.createElementNS(ns, "title");
+          title.textContent = String(st.model || "") + " · " + fmtInt(st.output_tokens || 0) + " out · " +
+            Number(st.duration_s || 0).toFixed(1) + "s · " + tps.toFixed(1) + " tok/s";
+          rect.appendChild(title);
+          svg.appendChild(rect);
+        }
+        return svg;
       }
 
       function renderKpiGrid(report) {
@@ -833,6 +1255,28 @@
           ctxCard.appendChild(makeEl("div", "kpi-sub", ctxModel || "none"));
         }
         grid.appendChild(ctxCard);
+
+        var speed = report.speed && typeof report.speed === "object" ? report.speed : null;
+        if (speed && speed.available && isFiniteNum(speed.weighted_avg_tps)) {
+          var spdCard = makeEl("div", "kpi");
+          spdCard.appendChild(makeEl("div", "kpi-label", "Gen Speed"));
+          spdCard.appendChild(makeEl("div", "kpi-value", Number(speed.weighted_avg_tps).toFixed(1) + " tok/s"));
+          spdCard.appendChild(
+            makeEl(
+              "div",
+              "kpi-sub",
+              "latest " + Number(speed.latest_tps || 0).toFixed(1) + " · peak " + Number(speed.peak_tps || 0).toFixed(1)
+            )
+          );
+          spdCard.setAttribute(
+            "title",
+            "Effective output speed: " + fmtInt(speed.measured_calls || 0) + " of " + fmtInt(speed.total_calls || 0) +
+            " responses timed, from the request to the response's last transcript line (includes time to first token)."
+          );
+          var spark = buildSpeedSparkline(speed.recent_steps);
+          if (spark) spdCard.appendChild(spark);
+          grid.appendChild(spdCard);
+        }
 
         var cacheCard = makeEl("div", "kpi");
         cacheCard.appendChild(makeEl("div", "kpi-label", "Cache Hit Rate"));
@@ -931,13 +1375,13 @@
         return card;
       }
 
-      function renderModelsCard(report) {
+      function renderModelsCard(report, titleText) {
         var models = report.combined_models || report.models || [];
         var totals = report.combined_totals || report.totals || {};
 
         var card = makeEl("div", "card");
         var hdr = makeEl("div", "card-header");
-        hdr.appendChild(makeEl("h2", "card-title", "Models Consumed"));
+        hdr.appendChild(makeEl("h2", "card-title", titleText || "Models Consumed"));
         card.appendChild(hdr);
 
         if (!Array.isArray(models) || models.length === 0) {
@@ -948,6 +1392,7 @@
         var showCacheWrite = Number(totals.cache_creation_tokens || 0) > 0;
         var showThinking = Number(totals.thinking_tokens || 0) > 0;
         var showCost = hasCostData(report);
+        var showSpeed = models.some(function (m) { return m && isFiniteNum(m.avg_tps); });
 
         var wrap = makeEl("div", "table-wrap");
         var table = makeEl("table");
@@ -958,6 +1403,7 @@
         headers.push("Output");
         if (showThinking) headers.push("Thinking*");
         headers.push("Total", "Cache %");
+        if (showSpeed) headers.push("Avg tok/s");
         if (showCost) headers.push("Est. Cost");
 
         for (var h = 0; h < headers.length; h++) {
@@ -981,6 +1427,7 @@
           if (showThinking) tr.appendChild(makeEl("td", "", fmtInt(m.thinking_tokens || 0)));
           tr.appendChild(makeEl("td", "", fmtInt(m.total_tokens || 0)));
           tr.appendChild(makeEl("td", "", fmtPct(m.cache_hit_rate || 0)));
+          if (showSpeed) tr.appendChild(makeEl("td", "", isFiniteNum(m.avg_tps) ? Number(m.avg_tps).toFixed(1) : "-"));
           if (showCost) {
             var mCostTd = makeEl(
               "td",
@@ -1004,6 +1451,7 @@
         if (showThinking) totalTr.appendChild(makeEl("td", "", fmtInt(totals.thinking_tokens || 0)));
         totalTr.appendChild(makeEl("td", "", fmtInt(totals.total_tokens || 0)));
         totalTr.appendChild(makeEl("td", "", fmtPct(totals.cache_hit_rate || 0)));
+        if (showSpeed) totalTr.appendChild(makeEl("td", "", "-"));
         if (showCost) {
           var tCostTd = makeEl(
             "td",
@@ -1103,13 +1551,243 @@
         return card;
       }
 
-      function renderReport(report) {
-        if (!report || typeof report !== "object") {
+      function renderHeatmapCard(activity) {
+        var series = activity && Array.isArray(activity.daily_series) ? activity.daily_series : [];
+        if (series.length === 0) return null;
+        var byDate = {};
+        var maxTokens = 1;
+        for (var i = 0; i < series.length; i++) {
+          byDate[series[i].date] = series[i];
+          if (Number(series[i].tokens || 0) > maxTokens) maxTokens = Number(series[i].tokens || 0);
+        }
+        var weeks = (window.innerWidth || 0) >= 640 ? 26 : 12;
+        var totalDays = weeks * 7;
+        var today = new Date();
+        var endUtc = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
+        // Start on a Sunday so each column is one week.
+        var startUtc = endUtc - (totalDays - 1) * 86400000;
+        startUtc -= new Date(startUtc).getUTCDay() * 86400000;
+
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Daily Activity (UTC)"));
+        var noteParts = [fmtInt(activity.active_days || 0) + " active days"];
+        if (Number(activity.current_streak_days || 0) > 0 || Number(activity.longest_streak_days || 0) > 0) {
+          noteParts.push("streak " + (activity.current_streak_days || 0) + "d (best " + (activity.longest_streak_days || 0) + "d)");
+        }
+        hdr.appendChild(makeEl("span", "card-note", noteParts.join(" · ")));
+        card.appendChild(hdr);
+
+        var wrap = makeEl("div", "heatmap-wrap");
+        var grid = makeEl("div", "heatmap-grid");
+        grid.setAttribute("role", "img");
+        grid.setAttribute("aria-label", "Tokens per day over the last " + weeks + " weeks");
+        for (var t = startUtc; t <= endUtc; t += 86400000) {
+          var iso = new Date(t).toISOString().slice(0, 10);
+          var rec = byDate[iso];
+          var cls = "heat-cell";
+          var tip = iso + " · 0 tokens";
+          if (rec && Number(rec.tokens || 0) > 0) {
+            var ratio = Number(rec.tokens) / maxTokens;
+            cls += ratio > 0.75 ? " l4" : (ratio > 0.45 ? " l3" : (ratio > 0.18 ? " l2" : " l1"));
+            tip = iso + " · " + fmtCompact(rec.tokens) + " tokens" +
+              (isFiniteNum(rec.cost_usd) ? " · " + fmtUsd(rec.cost_usd, false, "-") : "") +
+              " · " + fmtInt(rec.sessions || 0) + (Number(rec.sessions) === 1 ? " session" : " sessions");
+          }
+          var cell = makeEl("div", cls);
+          cell.setAttribute("title", tip);
+          grid.appendChild(cell);
+        }
+        wrap.appendChild(grid);
+        card.appendChild(wrap);
+
+        var legend = makeEl("div", "heatmap-legend");
+        var peak = activity.peak_day;
+        legend.appendChild(
+          makeEl("span", "", peak && peak.date ? "Peak: " + peak.date + " (" + fmtCompact(peak.tokens) + " tokens)" : "")
+        );
+        var scale = makeEl("span", "legend-scale");
+        scale.appendChild(makeEl("span", "", "Less"));
+        ["", " l1", " l2", " l3", " l4"].forEach(function (lvl) {
+          scale.appendChild(makeEl("span", "heat-cell" + lvl));
+        });
+        scale.appendChild(makeEl("span", "", "More"));
+        legend.appendChild(scale);
+        card.appendChild(legend);
+        return card;
+      }
+
+      function renderLeaderboardFilters() {
+        var bar = makeEl("div", "filter-bar");
+        var pills = makeEl("div", "pill-group");
+        [["24h", "24h"], ["7d", "7d"], ["30d", "30d"], ["all", "All Time"]].forEach(function (w) {
+          var pill = makeEl("button", "pill" + (state.lbWindow === w[0] ? " active" : ""), w[1]);
+          pill.type = "button";
+          pill.setAttribute("aria-pressed", state.lbWindow === w[0] ? "true" : "false");
+          pill.addEventListener("click", function () {
+            state.lbWindow = w[0];
+            triggerLeaderboardRefresh();
+          });
+          pills.appendChild(pill);
+        });
+        bar.appendChild(pills);
+        var sortSel = document.createElement("select");
+        sortSel.className = "select-ctrl";
+        sortSel.setAttribute("aria-label", "Rank sessions by");
+        [
+          ["tokens", "Sort: Tokens"],
+          ["cost", "Sort: Est. Cost"],
+          ["output", "Sort: Output"],
+          ["calls", "Sort: Calls"],
+          ["cache_savings", "Sort: Cache Saved"],
+          ["speed", "Sort: Speed"],
+          ["recent", "Sort: Recent"]
+        ].forEach(function (pair) {
+          var opt = document.createElement("option");
+          opt.value = pair[0];
+          opt.textContent = pair[1];
+          if (state.lbSort === pair[0]) opt.selected = true;
+          sortSel.appendChild(opt);
+        });
+        sortSel.addEventListener("change", function () {
+          state.lbSort = sortSel.value;
+          triggerLeaderboardRefresh();
+        });
+        bar.appendChild(sortSel);
+        return bar;
+      }
+
+      function renderLeaderboardView(report) {
+        elConvChip.hidden = true;
+        var can = canCallTools();
+        if (can) elContent.appendChild(renderLeaderboardFilters());
+        if (!report) {
+          elContent.appendChild(makeEl("div", "empty-state", "Loading leaderboard..."));
           return;
         }
-        state.lastReport = report;
-        showBanner("");
+        var totals = report.combined_totals || {};
+        var activity = report.activity || {};
+        var grid = makeEl("div", "kpi-grid");
+        var c1 = makeEl("div", "kpi");
+        c1.appendChild(makeEl("div", "kpi-label", "Total Tokens"));
+        c1.appendChild(makeEl("div", "kpi-value", fmtCompact(totals.total_tokens || 0)));
+        c1.appendChild(makeEl("div", "kpi-sub", fmtInt(totals.calls || 0) + " calls · " + fmtPct(totals.cache_hit_rate || 0) + " cache"));
+        grid.appendChild(c1);
+        var c2 = makeEl("div", "kpi");
+        c2.appendChild(makeEl("div", "kpi-label", "Est. Cost"));
+        c2.appendChild(
+          makeEl("div", "kpi-value", isFiniteNum(totals.cost_usd) ? fmtUsd(totals.cost_usd, Number(totals.unpriced_calls || 0) > 0, "N/A") : "N/A")
+        );
+        c2.appendChild(
+          makeEl(
+            "div",
+            "kpi-sub",
+            isFiniteNum(totals.cache_savings_usd) && Number(totals.cache_savings_usd) > 0
+              ? "saved " + fmtUsd(totals.cache_savings_usd, false, "-") + " via cache"
+              : "API-equivalent USD"
+          )
+        );
+        grid.appendChild(c2);
+        var c3 = makeEl("div", "kpi");
+        c3.appendChild(makeEl("div", "kpi-label", "Sessions"));
+        c3.appendChild(makeEl("div", "kpi-value", fmtInt(report.total_sessions || 0)));
+        c3.appendChild(makeEl("div", "kpi-sub", (report.window && report.window.label) || "All Time"));
+        grid.appendChild(c3);
+        var c4 = makeEl("div", "kpi");
+        c4.appendChild(makeEl("div", "kpi-label", "Active Days"));
+        c4.appendChild(makeEl("div", "kpi-value", fmtInt(activity.active_days || 0)));
+        c4.appendChild(
+          makeEl("div", "kpi-sub", (activity.current_streak_days || 0) + "d streak · best " + (activity.longest_streak_days || 0) + "d")
+        );
+        grid.appendChild(c4);
+        elContent.appendChild(grid);
 
+        var heat = renderHeatmapCard(activity);
+        if (heat) elContent.appendChild(heat);
+
+        var entries = Array.isArray(report.leaderboard) ? report.leaderboard : [];
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Top Sessions"));
+        var sortNote = "by " + (report.sort_by || "tokens");
+        hdr.appendChild(makeEl("span", "card-note", can ? sortNote + " · click a row to inspect" : sortNote));
+        card.appendChild(hdr);
+        if (entries.length === 0) {
+          card.appendChild(makeEl("div", "muted-notice", "No conversations with model usage found in this window."));
+        } else {
+          var wrap = makeEl("div", "table-wrap");
+          var table = makeEl("table");
+          var thead = makeEl("thead");
+          var hr = makeEl("tr");
+          ["#", "Session", "Last Active", "Model", "Calls", "Tokens", "Cache %", "tok/s", "Est. Cost"].forEach(function (h) {
+            hr.appendChild(makeEl("th", "", h));
+          });
+          thead.appendChild(hr);
+          table.appendChild(thead);
+          var tbody = makeEl("tbody");
+          entries.forEach(function (item) {
+            var clickable = can && Boolean(item.conversation_id) && !item.transcript_missing;
+            var tr = makeEl("tr", clickable ? "clickable-row" : "");
+            tr.appendChild(makeEl("td", "", String(item.rank || "-")));
+            var name = item.conversation_name || "(untitled)";
+            var titleTd = makeEl("td", "session-title-cell");
+            titleTd.appendChild(document.createTextNode(name + (item.transcript_missing ? " \u2020" : "")));
+            if (Number(item.subagent_count || 0) > 0) {
+              titleTd.appendChild(makeEl("span", "sub-badge", "(+" + item.subagent_count + " sub)"));
+            }
+            titleTd.setAttribute(
+              "title",
+              name + " · " + (item.conversation_id || "") + (item.source ? " · " + item.source : "") +
+              (item.transcript_missing ? " · transcript deleted" : "")
+            );
+            tr.appendChild(titleTd);
+            tr.appendChild(makeEl("td", "", String(item.last_activity || "-").slice(0, 10)));
+            var mTd = makeEl("td");
+            mTd.appendChild(makeEl("span", "model-code", item.primary_model || "unknown"));
+            tr.appendChild(mTd);
+            var ct = item.combined_totals || {};
+            tr.appendChild(makeEl("td", "", fmtInt(ct.calls || 0)));
+            tr.appendChild(makeEl("td", "", fmtInt(ct.total_tokens || 0)));
+            tr.appendChild(makeEl("td", "", fmtPct(ct.cache_hit_rate || 0)));
+            tr.appendChild(makeEl("td", "", isFiniteNum(item.avg_tps) ? Number(item.avg_tps).toFixed(1) : "-"));
+            tr.appendChild(makeEl("td", "", fmtUsd(ct.cost_usd, Number(ct.unpriced_calls || 0) > 0, "-")));
+            if (clickable) {
+              tr.tabIndex = 0;
+              tr.addEventListener("click", function () { drillIntoSession(item.conversation_id); });
+              tr.addEventListener("keydown", function (ev) {
+                if (ev.key === "Enter" || ev.key === " ") {
+                  ev.preventDefault();
+                  drillIntoSession(item.conversation_id);
+                }
+              });
+            }
+            tbody.appendChild(tr);
+          });
+          table.appendChild(tbody);
+          wrap.appendChild(table);
+          card.appendChild(wrap);
+        }
+        elContent.appendChild(card);
+        elContent.appendChild(renderModelsCard(report, "Combined Models Consumed"));
+      }
+
+      function renderSessionView(report) {
+        if (!report) {
+          elContent.appendChild(makeEl("div", "empty-state", "No session loaded yet. Click Refresh or open Leaderboard."));
+          return;
+        }
+        if (state.drilldown) {
+          var bar = makeEl("div", "back-bar");
+          bar.appendChild(makeEl("span", "", "Inspecting " + (report.conversation_name || report.conversation_id || "a past session")));
+          var backBtn = makeEl("button", "btn", "\u2190 Back to Leaderboard");
+          backBtn.type = "button";
+          backBtn.addEventListener("click", function () {
+            state.drilldown = false;
+            switchView("leaderboard");
+          });
+          bar.appendChild(backBtn);
+          elContent.appendChild(bar);
+        }
         if (report.conversation_id) {
           elConvChip.hidden = false;
           elConvChip.textContent = report.conversation_id;
@@ -1117,21 +1795,55 @@
         } else {
           elConvChip.hidden = true;
         }
-
         if (typeof report.include_subagents === "boolean") {
           elSubToggle.checked = report.include_subagents;
         }
-
-        clearChildren(elContent);
         elContent.appendChild(renderKpiGrid(report));
         elContent.appendChild(renderModelsCard(report));
         elContent.appendChild(renderQuotaCard(report.quota));
-
         var subCard = renderSubagentsCard(report);
         if (subCard) elContent.appendChild(subCard);
+      }
 
-        elUpdatedAt.textContent = "Updated " + new Date().toLocaleTimeString();
+      function renderActiveView() {
+        updateRefreshControl();
+        clearChildren(elContent);
+        if (state.activeView === "leaderboard") {
+          renderLeaderboardView(state.lastLeaderboardReport);
+        } else {
+          renderSessionView(state.lastReport);
+        }
         notifySizeChanged();
+      }
+
+      function renderReport(report) {
+        if (!report || typeof report !== "object") {
+          return;
+        }
+        showBanner("");
+        if (report.mode === "leaderboard") {
+          state.lastLeaderboardReport = report;
+          if (report.window && typeof report.window.spec === "string") state.lbWindow = report.window.spec;
+          if (typeof report.sort_by === "string") state.lbSort = report.sort_by;
+          state.activeView = "leaderboard";
+          if (state.liveEnabled) stopLiveWatch();
+        } else {
+          state.lastReport = report;
+          state.activeView = "session";
+        }
+        renderActiveView();
+        elUpdatedAt.textContent = "Updated " + new Date().toLocaleTimeString();
+      }
+
+      function switchView(view) {
+        if (view !== "session" && view !== "leaderboard") return;
+        if (view !== "session" && state.liveEnabled) stopLiveWatch();
+        state.activeView = view;
+        if (view === "leaderboard") state.drilldown = false;
+        showBanner("");
+        renderActiveView();
+        if (view === "leaderboard" && !state.lastLeaderboardReport) triggerLeaderboardRefresh();
+        if (view === "session" && !state.lastReport) triggerRefresh(false, true);
       }
 
       function unwrapToolResult(params) {
@@ -1156,6 +1868,7 @@
           if (Array.isArray(res.content) && res.content[0] && typeof res.content[0].text === "string") {
             errText = res.content[0].text;
           }
+          if (state.liveEnabled) stopLiveWatch();
           showBanner(errText);
           return;
         }
@@ -1173,43 +1886,78 @@
         }
       }
 
-      function buildRefreshArgs(forceRefreshQuota) {
+      function buildRefreshArgs(forceRefreshQuota, includeQuota, overrideCid) {
         var args = {
           include_subagents: Boolean(elSubToggle.checked),
-          include_quota: true,
+          include_quota: includeQuota !== undefined ? Boolean(includeQuota) : true,
           force_refresh_quota: Boolean(forceRefreshQuota),
           format: "markdown"
         };
-        if (state.toolArgs.conversation_id) {
+        if (overrideCid) {
+          args.conversation_id = overrideCid;
+        } else if (state.drilldown && state.lastReport && state.lastReport.conversation_id) {
+          args.conversation_id = state.lastReport.conversation_id;
+        } else if (typeof state.toolArgs.conversation_id === "string" && state.toolArgs.conversation_id) {
           args.conversation_id = state.toolArgs.conversation_id;
         } else if (state.lastReport && state.lastReport.conversation_id) {
           args.conversation_id = state.lastReport.conversation_id;
         }
-        if (state.toolArgs.transcript_path) {
+        if (!overrideCid && !state.drilldown && typeof state.toolArgs.transcript_path === "string" && state.toolArgs.transcript_path) {
           args.transcript_path = state.toolArgs.transcript_path;
         }
-        if (state.toolArgs.app_data_dir) {
+        if (typeof state.toolArgs.app_data_dir === "string" && state.toolArgs.app_data_dir) {
           args.app_data_dir = state.toolArgs.app_data_dir;
         }
         return args;
       }
 
-      function triggerRefresh(forceRefreshQuota) {
-        if (!state.hostCapabilities || !state.hostCapabilities.serverTools || state.loading) {
+      function triggerRefresh(forceRefreshQuota, includeQuota, overrideCid) {
+        if (!canCallTools() || state.loading) {
           return Promise.resolve();
         }
         state.loading = true;
         updateRefreshControl();
-        showBanner("");
+        if (!state.liveEnabled) showBanner("");
         return sendRequest("tools/call", {
           name: TOOL_NAME,
-          arguments: buildRefreshArgs(forceRefreshQuota)
+          arguments: buildRefreshArgs(forceRefreshQuota, includeQuota, overrideCid)
         }).then(function (result) {
           handleToolResult(result);
         }).catch(function (err) {
           state.loading = false;
-          updateRefreshControl();
+          stopLiveWatch();
           showBanner("Refresh failed: " + (err && err.message ? err.message : String(err)));
+        });
+      }
+
+      function drillIntoSession(cid) {
+        state.drilldown = true;
+        state.activeView = "session";
+        triggerRefresh(false, false, cid);
+      }
+
+      function triggerLeaderboardRefresh() {
+        if (!canCallTools() || state.loading) return Promise.resolve();
+        state.loading = true;
+        updateRefreshControl();
+        showBanner("");
+        var args = {
+          window: state.lbWindow,
+          sort_by: state.lbSort,
+          limit: state.lbLimit,
+          include_subagents: Boolean(elSubToggle.checked),
+          include_quota: false,
+          format: "markdown"
+        };
+        if (typeof state.toolArgs.app_data_dir === "string" && state.toolArgs.app_data_dir) {
+          args.app_data_dir = state.toolArgs.app_data_dir;
+        }
+        return sendRequest("tools/call", { name: TOOL_LEADERBOARD, arguments: args }).then(function (result) {
+          handleToolResult(result);
+        }).catch(function (err) {
+          state.loading = false;
+          updateRefreshControl();
+          showBanner("Leaderboard failed: " + (err && err.message ? err.message : String(err)));
         });
       }
 
@@ -1276,18 +2024,18 @@
           if (params.arguments && typeof params.arguments === "object") {
             state.toolArgs = Object.assign({}, state.toolArgs, params.arguments);
           }
-          if (!state.lastReport) {
+          if (!state.lastReport && !state.lastLeaderboardReport) {
             state.loading = true;
             updateRefreshControl();
             clearChildren(elContent);
-            elContent.appendChild(makeEl("div", "empty-state", "Loading conversation token usage and quota..."));
+            elContent.appendChild(makeEl("div", "empty-state", "Loading token usage..."));
           }
         } else if (method === "ui/notifications/tool-result") {
           handleToolResult(params);
         } else if (method === "ui/notifications/tool-cancelled") {
           state.loading = false;
           updateRefreshControl();
-          if (!state.lastReport) {
+          if (!state.lastReport && !state.lastLeaderboardReport) {
             clearChildren(elContent);
             elContent.appendChild(makeEl("div", "empty-state", "Tool call was cancelled."));
           }
@@ -1303,10 +2051,12 @@
           document.documentElement.setAttribute("data-theme", "dark");
         }
         elSubLabel.hidden = true;
-        renderReport(window.__TOKEN_USAGE_REPORT__);
-        elUpdatedAt.textContent = window.__TOKEN_USAGE_REPORT__.last_activity
-          ? "Last activity " + window.__TOKEN_USAGE_REPORT__.last_activity
-          : "";
+        var snapshot = window.__TOKEN_USAGE_REPORT__;
+        renderReport(snapshot);
+        var stamp = snapshot.mode === "leaderboard"
+          ? (snapshot.window && snapshot.window.until ? "As of " + snapshot.window.until : "")
+          : (snapshot.last_activity ? "Last activity " + snapshot.last_activity : "");
+        elUpdatedAt.textContent = stamp;
         return;
       }
 
@@ -1314,7 +2064,20 @@
       window.addEventListener("message", handleMessage);
 
       elRefreshBtn.addEventListener("click", function () {
-        triggerRefresh(true);
+        if (state.activeView === "leaderboard") triggerLeaderboardRefresh();
+        else triggerRefresh(true, true);
+      });
+      elTabSession.addEventListener("click", function () {
+        state.drilldown = false;
+        switchView("session");
+      });
+      elTabLeaderboard.addEventListener("click", function () { switchView("leaderboard"); });
+      elLiveBtn.addEventListener("click", toggleLiveWatch);
+      elSettingsBtn.addEventListener("click", function () {
+        state.prefsOpen = !state.prefsOpen;
+        state.prefsMessage = "";
+        renderSettingsPanel();
+        if (state.prefsOpen) loadPreferences();
       });
 
       elExpandBtn.addEventListener("click", function () {
@@ -1326,7 +2089,8 @@
       });
 
       elSubToggle.addEventListener("change", function () {
-        triggerRefresh(false);
+        if (state.activeView === "leaderboard") triggerLeaderboardRefresh();
+        else triggerRefresh(false, true);
       });
 
       if (typeof ResizeObserver === "function" && document.body) {
@@ -1336,8 +2100,11 @@
 
       window.__TOKEN_USAGE_APP__ = {
         getState: function () { return state; },
-        refresh: function () { return triggerRefresh(true); },
-        renderReport: renderReport
+        refresh: function () {
+          return state.activeView === "leaderboard" ? triggerLeaderboardRefresh() : triggerRefresh(true, true);
+        },
+        renderReport: renderReport,
+        switchView: switchView
       };
 
       state.initRequestId = state.nextId;

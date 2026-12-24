@@ -14,8 +14,15 @@ see [Differences from the Antigravity plugin](#differences-from-the-antigravity-
 - **Interactive panel (MCP App)**: Serves a self-contained HTML/CSS/JS UI
   (`ui://token-usage/app.html`, `text/html;profile=mcp-app`) from
   `scripts/mcp_server.py`. Includes a **Subagents** toggle, an on-demand
-  **Refresh** button (no background polling), and an **Expand** button when the
-  host supports full screen.
+  **Refresh** button, and an **Expand** button when the host supports full
+  screen. When the host lets the panel call tools, it also shows:
+  - **Session | Leaderboard** tabs. The leaderboard has window, sort and size
+    filters, Active Days / Streak / Peak Day cards and a daily activity heatmap.
+    Click a row to drill into that conversation.
+  - a **Gen Speed** card with a sparkline of recent responses.
+  - an opt-in **Live** toggle. It refreshes the session every 5 seconds without
+    quota checks, and stops after 10 minutes or on the first error.
+  - a **⚙** popover that turns the plugin's status line on or off.
 - **Dashboard artifact**: `/token-usage artifact` writes the same UI as a
   standalone HTML snapshot and publishes it with Claude Code's `Artifact` tool
   when available (private to you until you share it). `--format artifact`

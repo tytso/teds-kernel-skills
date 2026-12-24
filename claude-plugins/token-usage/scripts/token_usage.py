@@ -4060,7 +4060,7 @@ def _run_leaderboard(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    if args.format not in ("markdown", "artifact", "text", "json"):
+    if args.format not in ("markdown", "artifact", "html", "text", "json"):
         print(
             f"Error: --format {args.format} is not available with --leaderboard.",
             file=sys.stderr,
@@ -4093,6 +4093,7 @@ def _run_leaderboard(args: argparse.Namespace) -> int:
         "artifact": format_leaderboard_artifact,
         "text": format_leaderboard_text,
         "json": format_leaderboard_json,
+        "html": format_html,
     }[args.format](report)
     return _emit(rendered, args.output)
 
@@ -4132,7 +4133,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
 
         if args.format == "html":
-            print("Error: --format html is only available for a single conversation.", file=sys.stderr)
+            print(
+                "Error: --format html is only available for a single conversation or --leaderboard.",
+                file=sys.stderr,
+            )
             return 2
         window_spec = args.hours if args.hours is not None else args.all
         include_quota = args.format != "statusline" and not args.no_quota

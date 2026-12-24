@@ -765,7 +765,7 @@ class TestLeaderboard(unittest.TestCase):
         printed = "".join(call.args[0] for call in out.write.call_args_list)
         self.assertEqual(json.loads(printed)["mode"], "leaderboard")
         with mock.patch.dict(os.environ, self.env, clear=False), mock.patch("sys.stderr"):
-            self.assertEqual(token_usage.main(["--leaderboard", "--format", "html", "--no-quota"]), 2)
+            self.assertEqual(token_usage.main(["--leaderboard", "--format", "statusline", "--no-quota"]), 2)
             self.assertEqual(token_usage.main(["--leaderboard", "--sort", "nope", "--no-quota"]), 2)
 
 
@@ -886,6 +886,38 @@ def _mcp_call(name: str, arguments: dict, req_id: int = 1) -> dict:
 def _mcp_tool_names() -> list:
     res = mcp_server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     return [t["name"] for t in res["result"]["tools"]]
+
+
+class TestPanelUi(unittest.TestCase):
+    def test_leaderboard_tool_links_panel_and_server_serves_new_ui(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for flag in ("TOKEN_USAGE_DISABLE_LEADERBOARD", "TOKEN_USAGE_CURRENT_SESSION_ONLY"):
+                os.environ.pop(flag, None)
+            res = mcp_server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        tools = {t["name"]: t for t in res["result"]["tools"]}
+        for name in (mcp_server.TOOL_NAME, mcp_server.LEADERBOARD_TOOL_NAME):
+            self.assertEqual(tools[name]["_meta"]["ui"]["resourceUri"], mcp_server.APP_URI)
+
+        read = mcp_server.handle_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": mcp_server.APP_URI}}
+        )
+        html = read["result"]["contents"][0]["text"]
+        for needle in (
+            'id="view-tabs"',
+            'id="live-btn"',
+            'id="settings-btn"',
+            mcp_server.LEADERBOARD_TOOL_NAME,
+            mcp_server.GET_PREFS_TOOL_NAME,
+            mcp_server.UPDATE_PREFS_TOOL_NAME,
+            "renderHeatmapCard",
+            "buildSpeedSparkline",
+            "LIVE_LIMIT_MS",
+            # Hardening carried over from the session-only panel.
+            "event.source !== window.parent",
+            "default-src 'none'",
+        ):
+            self.assertIn(needle, html)
+        self.assertNotIn('window.parent.postMessage(payload, "*")', html)
 
 
 class TestMcpLeaderboardAndPreferences(unittest.TestCase):

@@ -141,7 +141,8 @@ LEADERBOARD_TOOL_DEFINITION: Dict[str, Any] = {
         "(all time by default) by tokens, cost, output, calls, cache savings, "
         "generation speed, or recency, with combined totals, per-model usage, active "
         "days / streak / peak day, and a daily activity series. Uses an incremental "
-        "local index, so repeated calls are fast."
+        "local index, so repeated calls are fast. In hosts that render MCP Apps, this "
+        "tool also shows the interactive Token Usage panel on its Leaderboard tab."
     ),
     "inputSchema": {
         "type": "object",
@@ -205,6 +206,9 @@ LEADERBOARD_TOOL_DEFINITION: Dict[str, Any] = {
         "destructiveHint": False,
         "idempotentHint": True,
         "openWorldHint": False,
+    },
+    "_meta": {
+        "ui": {"resourceUri": APP_URI},
     },
 }
 
@@ -697,8 +701,9 @@ def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
                         "name": "Token Usage Panel",
                         "description": (
                             "Interactive panel showing conversation token usage, "
-                            "estimated API-equivalent USD cost and cache savings, "
-                            "models consumed, and 5-hour/weekly rolling quota."
+                            "generation speed, estimated API-equivalent USD cost and "
+                            "cache savings, models consumed, 5-hour/weekly rolling "
+                            "quota, and a cross-session leaderboard."
                         ),
                         "mimeType": APP_MIME_TYPE,
                         "_meta": {"ui": {"prefersBorder": False}},
