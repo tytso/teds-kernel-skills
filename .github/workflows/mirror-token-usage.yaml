@@ -7,6 +7,7 @@ on:
     paths:
       - 'agy-plugins/token-usage/**'
       - 'claude-plugins/token-usage/**'
+      - 'codex-plugins/token-usage/**'
       - '.github/workflows/**'
   workflow_dispatch:
 
@@ -23,6 +24,9 @@ jobs:
           - prefix: claude-plugins/token-usage
             repo: tytso/claude-token-usage
             branch: claude-token-usage-split
+          - prefix: codex-plugins/token-usage
+            repo: tytso/codex-token-usage
+            branch: codex-token-usage-split
     steps:
       - name: Checkout repository with full history
         uses: actions/checkout@v4
