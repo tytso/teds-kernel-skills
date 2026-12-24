@@ -43,6 +43,13 @@ see [Differences from the Antigravity plugin](#differences-from-the-antigravity-
   percentage used (from `--max-context-tokens`, live status line input,
   `TOKEN_USAGE_MODEL_CONTEXT_LIMITS`, or the built-in model table), with a fill
   bar and `>= 80%` `/compact` warning in the Markdown dashboard.
+- **Cross-session leaderboard**: Ranks local sessions over `all` time, `<N>d`
+  (`7d`, `30d`), a number of hours, `5h`, or `weekly` by `tokens`, `cost`,
+  `output`, `calls`, `cache_savings`, `speed`, or `recent`. It includes Active
+  Days / Streak / Peak Day figures and a daily series. An incremental SQLite index
+  (`scripts/history_index.py`) keeps warm scans fast, so only sessions whose
+  files changed are re-read. It also keeps the totals of sessions whose
+  transcripts Claude Code has since deleted, so the all-time view keeps them.
 - **Generation speed (tok/s)**: Reports the effective output speed for each
   model and for the whole session (average, latest, peak), using the timestamps
   Claude Code writes on every transcript line
@@ -206,6 +213,11 @@ python3 scripts/token_usage.py --all all
 python3 scripts/token_usage.py --all 5h
 python3 scripts/token_usage.py --all weekly
 python3 scripts/token_usage.py --all --hours 5h --format text
+
+# Cross-session leaderboard (all time by default, or any --all window)
+python3 scripts/token_usage.py --leaderboard
+python3 scripts/token_usage.py --leaderboard --top 20 --sort cost --all 30d
+python3 scripts/token_usage.py --leaderboard --format text --no-quota
 ```
 
 `--session-id` and `--config-dir` are accepted as aliases for
@@ -275,6 +287,29 @@ The token totals leave out cloud sessions and Chat conversations, but the quota
 percentages include them because quota is per account.
 
 Passing `--app-data-dir` limits the scan to that one directory.
+
+## Leaderboard history index
+
+The leaderboard keeps a local SQLite index of each session's counted responses
+(token counts, cost, model, timestamp and generation time, plus the session
+title and where it ran; no message text). Its location is chosen as follows:
+
+1. `TOKEN_USAGE_INDEX_DB`, if set.
+2. Otherwise `history_index.sqlite3` in the plugin's data directory
+   (`${CLAUDE_PLUGIN_DATA}`).
+3. When `${CLAUDE_PLUGIN_DATA}` is unset, as when running the script directly,
+   the same file under `~/.claude/plugins/data/token-usage-teds-token-usage/`.
+
+The index is never written inside a directory passed with `--app-data-dir`.
+The directory is created with mode `0700` and the database with mode `0600`.
+
+- Each response is counted once, for the oldest session holding it, so a
+  forked session's inherited history is not counted twice. `--all` uses the
+  same rule.
+- A session whose transcript is later deleted (by `cleanupPeriodDays` or by
+  hand) stays in the index and is marked with `†`. To forget all history,
+  delete the database file.
+- `--no-cache` builds the leaderboard in memory from the transcripts on disk.
 
 ## Account-Plan Quota Notes
 

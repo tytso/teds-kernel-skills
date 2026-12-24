@@ -7,8 +7,9 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +17,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import history_index  # noqa: E402
 import mcp_server  # noqa: E402
 import speed_telemetry  # noqa: E402
 import token_usage  # noqa: E402
@@ -578,6 +580,192 @@ class TestSpeedTelemetry(unittest.TestCase):
             timed, runtime_payload={"cost": {"total_api_duration_ms": 8000}}
         )
         self.assertIn("Speed: 100 tok/s", line)
+
+
+
+SID_A = "aaaaaaaa-0000-0000-0000-00000000000a"
+SID_B = "bbbbbbbb-0000-0000-0000-00000000000b"
+SID_C = "cccccccc-0000-0000-0000-00000000000c"
+
+
+class TestLeaderboard(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.cfg = self.tmp / ".claude"
+        self.db = self.tmp / "data" / "index.sqlite3"
+        self.env = {"CLAUDE_CONFIG_DIR": str(self.cfg), "HOME": str(self.tmp), "TOKEN_USAGE_INDEX_DB": str(self.db)}
+        self.now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _board(self, **kwargs) -> dict:
+        args = {"app_data_dir": str(self.cfg), "env": self.env, "now": self.now, "include_quota": False}
+        args.update(kwargs)
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            return history_index.analyze_leaderboard(token_usage, **args)
+
+    def _write(self, sid: str, lines: list) -> Path:
+        path = _write_claude_transcript(self.cfg, "-proj", sid, lines)
+        time.sleep(0.02)  # distinct birth times order the sessions
+        return path
+
+    def test_sorting_windows_and_activity(self) -> None:
+        self._write(SID_A, [_assistant_line("m_a1", "2026-12-24T10:00:00Z", 1000)])
+        self._write(
+            SID_B,
+            [
+                _assistant_line("m_b1", "2026-12-01T10:00:00Z", 10),
+                _assistant_line("m_b2", "2026-12-23T10:00:00Z", 20, model="claude-opus-4-5"),
+            ],
+        )
+        board = self._board()
+        self.assertEqual(board["total_sessions"], 2)
+        self.assertEqual([e["conversation_id"] for e in board["leaderboard"]], [SID_A, SID_B])
+        self.assertEqual(board["leaderboard"][0]["rank"], 1)
+        self.assertEqual(board["combined_totals"]["output_tokens"], 1030)
+        by_calls = self._board(sort_by="calls")
+        self.assertEqual(by_calls["leaderboard"][0]["conversation_id"], SID_B)
+        recent = self._board(sort_by="recent", limit=1)
+        self.assertEqual(recent["returned_sessions"], 1)
+        self.assertEqual(recent["leaderboard"][0]["conversation_id"], SID_A)
+
+        # A session straddling the window start counts only its newer responses.
+        week = self._board(window_spec="7d")
+        b_entry = next(e for e in week["leaderboard"] if e["conversation_id"] == SID_B)
+        self.assertEqual(b_entry["combined_totals"]["calls"], 1)
+        self.assertEqual(b_entry["primary_model"], "claude-opus-4-5")
+
+        act = board["activity"]
+        self.assertEqual(act["active_days"], 3)
+        self.assertEqual(act["current_streak_days"], 2)
+        self.assertEqual(act["longest_streak_days"], 2)
+        self.assertEqual(act["peak_day"]["date"], "2026-12-24")
+        self.assertEqual([d["date"] for d in act["daily_series"]], ["2026-12-01", "2026-12-23", "2026-12-24"])
+
+        md = token_usage.format_leaderboard_markdown(board)
+        self.assertIn("Token Usage Leaderboard (All Time)", md)
+        self.assertIn("3 active days", md)
+        self.assertIn("Top 2 of 2 sessions", token_usage.format_leaderboard_text(board))
+        self.assertIn("## Top Sessions", token_usage.format_leaderboard_artifact(board))
+
+    def test_cache_hits_invalidation_and_pricing(self) -> None:
+        tx = self._write(SID_A, [_assistant_line("m_a1", "2026-12-24T10:00:00Z", 100)])
+        first = self._board()
+        self.assertTrue(first["cache_stats"]["enabled"])
+        self.assertEqual((first["cache_stats"]["hits"], first["cache_stats"]["misses"]), (0, 1))
+        self.assertTrue(self.db.is_file())
+        second = self._board()
+        self.assertEqual((second["cache_stats"]["hits"], second["cache_stats"]["misses"]), (1, 0))
+        with tx.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(_assistant_line("m_a2", "2026-12-24T11:00:00Z", 50)) + "\n")
+        third = self._board()
+        self.assertEqual(third["cache_stats"]["misses"], 1)
+        self.assertEqual(third["combined_totals"]["output_tokens"], 150)
+
+        self.env["TOKEN_USAGE_MODEL_PRICING"] = json.dumps(
+            {"claude-sonnet-4-5": {"input": 1, "cache": 1, "output": 1}}
+        )
+        repriced = self._board()
+        self.assertEqual(repriced["cache_stats"]["misses"], 1)
+
+        fp1 = history_index._pricing_fingerprint({"catalog_version": "v"}, env=self.env)
+        fp2 = history_index._pricing_fingerprint({"catalog_version": "v"}, env=dict(self.env))
+        self.assertEqual(fp1, fp2)
+        self.assertIn("sha256:", fp1)
+        self.assertEqual(history_index._pricing_fingerprint({"catalog_version": "v"}, env={}), "v")
+
+        uncached = self._board(use_cache=False)
+        self.assertFalse(uncached["cache_stats"]["enabled"])
+        self.assertIsNone(uncached["cache_stats"]["db_path"])
+
+    def test_fork_history_counted_once_and_subagents(self) -> None:
+        self._write(SID_A, [_assistant_line("m_shared", "2026-12-24T09:00:00Z", 100)])
+        fork = self._write(
+            SID_B,
+            [
+                _assistant_line("m_shared", "2026-12-24T09:00:00Z", 100),
+                _assistant_line("m_fork", "2026-12-24T10:00:00Z", 5),
+            ],
+        )
+        sub = token_usage._session_dir(fork) / "subagents" / "agent-xyz.jsonl"
+        sub.parent.mkdir(parents=True)
+        sub.write_text(json.dumps(_assistant_line("m_sub", "2026-12-24T10:30:00Z", 7)) + "\n", encoding="utf-8")
+        board = self._board()
+        totals = {e["conversation_id"]: e["combined_totals"]["output_tokens"] for e in board["leaderboard"]}
+        self.assertEqual(totals, {SID_A: 100, SID_B: 12})
+        fork_entry = next(e for e in board["leaderboard"] if e["conversation_id"] == SID_B)
+        self.assertEqual(fork_entry["subagent_count"], 1)
+        main_only = self._board(include_subagents=False)
+        totals = {e["conversation_id"]: e["combined_totals"]["output_tokens"] for e in main_only["leaderboard"]}
+        self.assertEqual(totals[SID_B], 5)
+
+    def test_deleted_transcripts_are_retained(self) -> None:
+        tx = self._write(SID_C, [_assistant_line("m_c1", "2026-12-20T10:00:00Z", 42)])
+        self._board()
+        tx.unlink()
+        board = self._board()
+        self.assertEqual(board["total_sessions"], 1)
+        entry = board["leaderboard"][0]
+        self.assertTrue(entry["transcript_missing"])
+        self.assertEqual(entry["combined_totals"]["output_tokens"], 42)
+        self.assertIn("†", token_usage.format_leaderboard_markdown(board))
+        # Without the on-disk index the deleted session is gone.
+        self.assertEqual(self._board(use_cache=False)["total_sessions"], 0)
+
+    def test_validation_and_db_location(self) -> None:
+        with self.assertRaises(ValueError):
+            self._board(sort_by="bogus")
+        for bad in (0, 101, True, "5"):
+            with self.assertRaises(ValueError):
+                self._board(limit=bad)
+        with self.assertRaises(ValueError):
+            self._board(window_spec="nope")
+
+        self.assertEqual(
+            history_index.get_index_db_path({"CLAUDE_PLUGIN_DATA": "/x/data"}),
+            Path("/x/data") / history_index.DB_FILENAME,
+        )
+        fallback = history_index.get_index_db_path({"HOME": "/home/u", "CLAUDE_CONFIG_DIR": "/evil"})
+        self.assertEqual(fallback.parent, Path("/home/u") / history_index.DEFAULT_PLUGIN_DATA_SUBPATH)
+
+        # A symlinked index path is never opened; an in-memory index is used instead.
+        target = self.tmp / "elsewhere.sqlite3"
+        target.write_text("", encoding="utf-8")
+        link = self.tmp / "link.sqlite3"
+        link.symlink_to(target)
+        self.env["TOKEN_USAGE_INDEX_DB"] = str(link)
+        self._write(SID_A, [_assistant_line("m_a1", "2026-12-24T10:00:00Z", 1)])
+        board = self._board()
+        self.assertFalse(board["cache_stats"]["enabled"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "")
+
+    def test_streak_metrics(self) -> None:
+        daily = {
+            d: {"tokens": t, "output_tokens": 0, "calls": 1, "sessions": 1, "cost_usd": 0.0, "has_priced": False}
+            for d, t in (("2026-12-01", 5), ("2026-12-02", 9), ("2026-12-03", 1), ("2026-12-10", 2))
+        }
+        act = history_index._compute_activity_metrics(daily, date(2026, 12, 11))
+        self.assertEqual((act["longest_streak_days"], act["current_streak_days"]), (3, 1))
+        self.assertEqual(act["peak_day"]["date"], "2026-12-02")
+        self.assertIsNone(act["peak_day"]["cost_usd"])
+        empty = history_index._compute_activity_metrics({}, date(2026, 12, 11))
+        self.assertEqual(empty["active_days"], 0)
+        self.assertIsNone(empty["peak_day"])
+
+    def test_cli_leaderboard(self) -> None:
+        self._write(SID_A, [_assistant_line("m_a1", "2026-12-24T10:00:00Z", 1)])
+        with mock.patch.dict(os.environ, self.env, clear=False), mock.patch("sys.stdout") as out:
+            rc = token_usage.main(
+                ["--leaderboard", "--app-data-dir", str(self.cfg), "--no-quota", "--format", "json", "--top", "5"]
+            )
+        self.assertEqual(rc, 0)
+        printed = "".join(call.args[0] for call in out.write.call_args_list)
+        self.assertEqual(json.loads(printed)["mode"], "leaderboard")
+        with mock.patch.dict(os.environ, self.env, clear=False), mock.patch("sys.stderr"):
+            self.assertEqual(token_usage.main(["--leaderboard", "--format", "html", "--no-quota"]), 2)
+            self.assertEqual(token_usage.main(["--leaderboard", "--sort", "nope", "--no-quota"]), 2)
 
 
 if __name__ == "__main__":

@@ -1894,7 +1894,6 @@ def _summarize_transcript(
             if since_utc is not None and when < since_utc:
                 continue
             seen.update(rec["keys"])
-            counted.append(rec)
             if last_activity is None or when > last_activity:
                 last_activity = when
 
@@ -1924,6 +1923,8 @@ def _summarize_transcript(
                         web_search_requests=rec["web_search_requests"],
                     )
                 )
+            priced["when"] = when
+            counted.append(priced)
             if model not in buckets:
                 buckets[model] = _new_model_bucket(model, rec["created_at"])
             _merge_bucket_values(buckets[model], priced)
@@ -1940,6 +1941,7 @@ def _summarize_transcript(
         "latest_context_input_tokens": latest_input,
         "latest_model": latest_model,
         "last_activity": last_activity,
+        # Priced per-response rows, used for speed and by the history index.
         "speed_records": counted,
     }
 
@@ -1975,8 +1977,14 @@ def _analyze_session(
     runtime_used_percent: Optional[float] = None,
     env: Optional[Mapping[str, str]] = None,
     now: Optional[datetime] = None,
+    keep_records: bool = False,
 ) -> Dict[str, Any]:
-    """Analyze one session transcript, its background calls, and its subagents."""
+    """Analyze one session transcript, its background calls, and its subagents.
+
+    With keep_records, the report also carries `records`: every counted
+    response as a priced row tagged with the subagent it came from (None for
+    the main conversation).
+    """
     main_tx = _read_transcript(tx_path)
     sub_dir = _session_dir(tx_path)
     main_parts = [main_tx]
@@ -1999,6 +2007,8 @@ def _analyze_session(
     main = _summarize_transcript(main_parts, **kwargs)
     last_activity = main["last_activity"]
     speed_records: List[Dict[str, Any]] = list(main.pop("speed_records"))
+    for row in speed_records:
+        row["subagent_id"] = None
 
     subagents: List[Dict[str, Any]] = []
     unreadable: List[Dict[str, Any]] = []
@@ -2058,6 +2068,8 @@ def _analyze_session(
                 last_activity is None or sub["last_activity"] > last_activity
             ):
                 last_activity = sub["last_activity"]
+            for row in sub_speed_records:
+                row["subagent_id"] = agent_id
             speed_records.extend(sub_speed_records)
             subagents.append(
                 {
@@ -2077,6 +2089,7 @@ def _analyze_session(
     )
     subagent_totals = _aggregate_models([s["models"] for s in subagents])[1]
     speed = speed_telemetry.compute_speed(speed_records)
+    extra: Dict[str, Any] = {"records": speed_records} if keep_records else {}
     _attach_model_speed(combined_models, speed)
     _attach_model_speed(main["models"], speed)
 
@@ -2124,6 +2137,7 @@ def _analyze_session(
         "combined_totals": combined_totals,
         "speed": speed,
         "quota": None,
+        **extra,
     }
 
 
@@ -3429,6 +3443,199 @@ def format_all_json(report: Mapping[str, Any]) -> str:
     return json.dumps(report, indent=2)
 
 
+def _truncate_title(text: str, max_len: int) -> str:
+    clean = _strip_control_chars(text).strip()
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip() + "…"
+
+
+def _format_activity_line(activity: Mapping[str, Any], *, markdown: bool = True) -> Optional[str]:
+    active_days = int(activity.get("active_days") or 0)
+    if active_days <= 0:
+        return None
+    cur_streak = int(activity.get("current_streak_days") or 0)
+    long_streak = int(activity.get("longest_streak_days") or 0)
+    parts = [f"{active_days:,} active {'day' if active_days == 1 else 'days'}"]
+    if cur_streak > 0 or long_streak > 0:
+        parts.append(f"streak {cur_streak}d (best {long_streak}d)")
+    peak = activity.get("peak_day")
+    if isinstance(peak, Mapping) and peak.get("date"):
+        p_tok = format_compact_tokens(int(peak.get("tokens") or 0))
+        p_cost = peak.get("cost_usd")
+        p_cost_part = (
+            f" / {format_cost_usd(p_cost, compact=True, escape_dollar=markdown)}"
+            if p_cost is not None
+            else ""
+        )
+        d_str = _md_code(peak["date"], in_table=False) if markdown else _strip_control_chars(peak["date"])
+        parts.append(f"peak {d_str} ({p_tok}{p_cost_part})")
+    return " · ".join(parts)
+
+
+def _leaderboard_cells(item: Mapping[str, Any], *, markdown: bool, title_len: int) -> List[str]:
+    tot = item.get("combined_totals") or {}
+    name = _truncate_title(str(item.get("conversation_name") or "(untitled)"), title_len)
+    cid = str(item.get("conversation_id") or "")
+    sub_cnt = int(item.get("subagent_count") or 0)
+    missing = "†" if item.get("transcript_missing") else ""
+    if markdown:
+        session = f"{_escape_markdown_cell(name)}{missing} ({_md_code(cid[:8] or '-')})"
+        if sub_cnt > 0:
+            session += f" (+{sub_cnt} sub)"
+    else:
+        session = f"{name}{missing}" + (f" (+{sub_cnt}s)" if sub_cnt > 0 else "")
+    last_act = str(item.get("last_activity") or "-")[:10]
+    model = str(item.get("primary_model") or "unknown")
+    tps = item.get("avg_tps")
+    cost = format_cost_usd(
+        tot.get("cost_usd"),
+        partial=int(tot.get("unpriced_calls") or 0) > 0,
+        escape_dollar=markdown,
+        unknown="-",
+    )
+    return [
+        str(item.get("rank", "-")),
+        session,
+        _md_code(last_act) if markdown else _strip_control_chars(last_act),
+        _md_code(model) if markdown else _strip_control_chars(model),
+        f"{int(tot.get('calls') or 0):,}",
+        f"{int(tot.get('total_tokens') or 0):,}",
+        f"{float(tot.get('cache_hit_rate') or 0.0):.1f}%",
+        f"{float(tps):.1f}" if isinstance(tps, (int, float)) else "-",
+        cost,
+    ]
+
+
+_LEADERBOARD_HEADERS = ["#", "Session", "Last Active", "Primary Model", "Calls", "Total Tokens", "Cache %", "tok/s", "Est. Cost"]
+_MISSING_NOTE = "† Transcript since deleted by Claude Code; totals come from the history index."
+
+
+def _append_leaderboard_markdown_table(lines: List[str], entries: List[Mapping[str, Any]]) -> None:
+    if not entries:
+        lines.append("_No conversations with model usage found in this window._")
+        return
+    lines.append("| " + " | ".join(_LEADERBOARD_HEADERS) + " |")
+    lines.append("| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |")
+    for item in entries:
+        lines.append("| " + " | ".join(_leaderboard_cells(item, markdown=True, title_len=42)) + " |")
+    if any(item.get("transcript_missing") for item in entries):
+        lines.extend(["", f"_{_MISSING_NOTE}_"])
+
+
+def _leaderboard_headline(report: Mapping[str, Any]) -> Tuple[str, str, List[Mapping[str, Any]]]:
+    window = report.get("window") or {}
+    entries = report.get("leaderboard") or []
+    ranked = (
+        f"{_strip_control_chars(report.get('sort_by') or 'tokens')} "
+        f"(Top {len(entries)} of {int(report.get('total_sessions') or 0):,} sessions)"
+    )
+    return _strip_control_chars(window.get("label") or "All Time"), ranked, entries
+
+
+def format_leaderboard_markdown(report: Mapping[str, Any]) -> str:
+    """Render a cross-session leaderboard as Markdown."""
+    label, ranked, entries = _leaderboard_headline(report)
+    totals = report.get("combined_totals") or _totals_from_models([])
+    models = report.get("combined_models") or []
+    lines: List[str] = [
+        f"### Token Usage Leaderboard ({_escape_markdown_cell(label)})",
+        "",
+        f"- **Ranked By**: {_escape_markdown_cell(ranked)}",
+        f"- **Grand Total Tokens**: **{totals['total_tokens']:,}**",
+        f"- **Estimated Cost (API-equiv.)**: {_format_cost_summary(totals, markdown=True)}",
+        f"- **Total Model Calls**: {totals['calls']:,} ({totals['cache_hit_rate']:.1f}% cache hit)",
+    ]
+    act_line = _format_activity_line(report.get("activity") or {}, markdown=True)
+    if act_line:
+        lines.append(f"- **Activity**: {act_line}")
+    lines.append("")
+    _append_leaderboard_markdown_table(lines, entries)
+    if models:
+        lines.extend(["", "#### Combined Models Consumed", ""])
+        _append_markdown_model_table(lines, models, totals)
+    _append_markdown_quota(lines, report.get("quota"))
+    return "\n".join(lines)
+
+
+def format_leaderboard_artifact(report: Mapping[str, Any]) -> str:
+    """Render a cross-session leaderboard as a Markdown dashboard."""
+    label, ranked, entries = _leaderboard_headline(report)
+    totals = report.get("combined_totals") or _totals_from_models([])
+    models = report.get("combined_models") or []
+    compact_breakdown = (
+        f"in {format_compact_tokens(totals['input_tokens'])}"
+        f" · cache {format_compact_tokens(totals['cache_read_tokens'])}"
+        f" · out {format_compact_tokens(totals['output_tokens'])}"
+    )
+    lines: List[str] = [
+        f"# Token Usage Leaderboard ({_escape_markdown_cell(label)})",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| **Ranked By** | {_escape_markdown_cell(ranked)} |",
+        f"| **Grand Total Tokens** | **{totals['total_tokens']:,}** ({compact_breakdown}) |",
+        f"| **Estimated Cost** | {_format_cost_summary(totals, markdown=True)} |",
+        f"| **Total Model Calls** | {totals['calls']:,} ({totals['cache_hit_rate']:.1f}% cache hit) |",
+    ]
+    act_line = _format_activity_line(report.get("activity") or {}, markdown=True)
+    if act_line:
+        lines.append(f"| **Activity** | {act_line} |")
+    lines.extend(["", "## Top Sessions", ""])
+    _append_leaderboard_markdown_table(lines, entries)
+    if models:
+        lines.extend(["", "## Combined Models Consumed", ""])
+        _append_markdown_model_table(lines, models, totals)
+    _append_artifact_quota(lines, report.get("quota"))
+    return "\n".join(lines)
+
+
+def format_leaderboard_text(report: Mapping[str, Any]) -> str:
+    """Render a cross-session leaderboard as aligned plain text."""
+    label, ranked, entries = _leaderboard_headline(report)
+    totals = report.get("combined_totals") or _totals_from_models([])
+    models = report.get("combined_models") or []
+    lines: List[str] = [
+        f"Token Usage Leaderboard ({label})",
+        f"Ranked By       : {ranked}",
+        f"Grand Total     : {totals['total_tokens']:,} tokens ({totals['calls']:,} calls)",
+        f"Estimated Cost  : {_format_cost_summary(totals, markdown=False)}",
+    ]
+    act_line = _format_activity_line(report.get("activity") or {}, markdown=False)
+    if act_line:
+        lines.append(f"Activity        : {act_line}")
+    lines.append("")
+    if not entries:
+        lines.append("No conversations with model usage found in this window.")
+    else:
+        headers = list(_LEADERBOARD_HEADERS)
+        headers[3] = "Model"
+        rows = [_leaderboard_cells(item, markdown=False, title_len=34) for item in entries]
+        widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(len(headers))]
+        left = {1, 2, 3}
+
+        def _fmt(cells: List[str]) -> str:
+            return "  ".join(
+                c.ljust(widths[i]) if i in left else c.rjust(widths[i]) for i, c in enumerate(cells)
+            ).rstrip()
+
+        lines.append(_fmt(headers))
+        lines.append("  ".join("-" * w for w in widths))
+        lines.extend(_fmt(r) for r in rows)
+        if any(item.get("transcript_missing") for item in entries):
+            lines.extend(["", _MISSING_NOTE])
+    if models:
+        lines.extend(["", "Combined Models Consumed"])
+        _append_text_model_table(lines, models, totals)
+    _append_text_quota(lines, report.get("quota"))
+    return "\n".join(lines)
+
+
+def format_leaderboard_json(report: Mapping[str, Any]) -> str:
+    """Render a leaderboard report as pretty-printed JSON."""
+    return json.dumps(report, indent=2)
+
+
 def format_html(report: Mapping[str, Any]) -> str:
     """Render a self-contained HTML snapshot by embedding the report in the panel UI."""
     override = os.environ.get("TOKEN_USAGE_APP_HTML")
@@ -3698,6 +3905,31 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--leaderboard",
+        action="store_true",
+        help=(
+            "Rank local sessions in a window (--all/--hours value; default: all time) "
+            "using an incremental SQLite history index."
+        ),
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Number of sessions to show with --leaderboard (1-100, default 10).",
+    )
+    parser.add_argument(
+        "--sort",
+        default="tokens",
+        help="Leaderboard ranking: tokens, cost, output, calls, cache_savings, speed, or recent.",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Build the leaderboard without reading or writing the on-disk history index.",
+    )
+    parser.add_argument(
         "--statusline-stdin",
         action="store_true",
         help="Read Claude Code statusLine JSON payload from stdin and emit a single status line.",
@@ -3720,6 +3952,53 @@ def _emit(rendered: str, output: Optional[str]) -> int:
     return 0
 
 
+def _run_leaderboard(args: argparse.Namespace) -> int:
+    import history_index  # Imported lazily: it uses sqlite3.
+
+    if args.conversation_id or args.transcript_path or args.statusline_stdin:
+        print(
+            "Error: --leaderboard cannot be combined with "
+            "--conversation-id, --transcript-path, or --statusline-stdin.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.format not in ("markdown", "artifact", "text", "json"):
+        print(
+            f"Error: --format {args.format} is not available with --leaderboard.",
+            file=sys.stderr,
+        )
+        return 2
+    window_spec = args.hours if args.hours is not None else args.all
+    if window_spec is None or window_spec == _ALL_DEFAULT_SENTINEL:
+        window_spec = "all"
+    try:
+        report = history_index.analyze_leaderboard(
+            sys.modules[__name__],
+            window_spec=window_spec,
+            sort_by=args.sort,
+            limit=args.top if args.top is not None else history_index.DEFAULT_LEADERBOARD_LIMIT,
+            app_data_dir=args.app_data_dir,
+            include_subagents=not args.no_subagents,
+            include_quota=not args.no_quota,
+            claude_bin=args.claude_bin,
+            pricing_file=args.pricing_file,
+            use_cache=not args.no_cache,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    rendered = {
+        "markdown": format_leaderboard_markdown,
+        "artifact": format_leaderboard_artifact,
+        "text": format_leaderboard_text,
+        "json": format_leaderboard_json,
+    }[args.format](report)
+    return _emit(rendered, args.output)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
@@ -3731,14 +4010,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
 
+    if args.all is not None and args.all != _ALL_DEFAULT_SENTINEL and args.hours is not None:
+        print(
+            "Error: Specify a window with either --all VALUE or --hours VALUE, not both.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.leaderboard:
+        return _run_leaderboard(args)
+
     all_mode = args.all is not None or args.hours is not None
     if all_mode:
-        if args.all is not None and args.all != _ALL_DEFAULT_SENTINEL and args.hours is not None:
-            print(
-                "Error: Specify a window with either --all VALUE or --hours VALUE, not both.",
-                file=sys.stderr,
-            )
-            return 2
         if args.conversation_id or args.transcript_path or args.statusline_stdin:
             print(
                 "Error: --all / --hours cannot be combined with "
