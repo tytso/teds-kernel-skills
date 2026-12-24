@@ -1,0 +1,29 @@
+{
+  "name": "token-usage",
+  "version": "1.0.0",
+  "description": "Displays Codex thread token totals, estimated API-equivalent USD cost (with cache savings), per-model breakdowns (including subagent threads), generation speed (tok/s), a cross-session leaderboard with an activity heatmap, and the 5-hour/weekly plan limits Codex reports, with an MCP status line provider for the Codex TUI, an MCP Apps panel, and an HTML dashboard.",
+  "author": {
+    "name": "Theodore Ts'o",
+    "email": "tytso@mit.edu"
+  },
+  "homepage": "https://github.com/tytso/codex-token-usage",
+  "repository": "https://github.com/tytso/codex-token-usage",
+  "keywords": ["tokens", "usage", "cost", "quota", "statusline", "leaderboard"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Token Usage",
+    "shortDescription": "Tokens, cost, speed and plan limits for Codex threads",
+    "longDescription": "Reports the tokens, estimated API-equivalent cost, models, context use and generation speed of the current Codex thread and its subagents, ranks past threads on a leaderboard, shows the 5-hour and weekly limits Codex reports, and adds a status line provider for the Codex TUI.",
+    "developerName": "Theodore Ts'o",
+    "category": "Developer Tools",
+    "capabilities": ["Read"],
+    "logo": "./assets/logo.svg",
+    "composerIcon": "./assets/logo.svg",
+    "defaultPrompt": [
+      "Show the total tokens, cost, and models used by this thread",
+      "Show my all-time token usage leaderboard",
+      "Enable the token-usage status line"
+    ]
+  }
+}

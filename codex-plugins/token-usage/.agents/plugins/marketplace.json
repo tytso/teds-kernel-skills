@@ -1,0 +1,20 @@
+{
+  "name": "teds-token-usage",
+  "interface": {
+    "displayName": "Ted's Token Usage"
+  },
+  "plugins": [
+    {
+      "name": "token-usage",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

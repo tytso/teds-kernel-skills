@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "token-usage-mcp": {
+      "command": "python3",
+      "args": ["-u", "./scripts/mcp_server.py"],
+      "cwd": ".",
+      "env": {
+        "TOKEN_USAGE_PLUGIN_ROOT": "${PLUGIN_ROOT}",
+        "TOKEN_USAGE_PLUGIN_DATA": "${PLUGIN_DATA}"
+      },
+      "env_vars": ["CODEX_HOME", "HOME"]
+    }
+  }
+}

@@ -1,0 +1,2439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'" />
+  <title>Token Usage</title>
+  <style>
+    :root {
+      --bg-primary: var(--color-background-primary, #ffffff);
+      --bg-secondary: var(--color-background-secondary, #f5f6f8);
+      --bg-tertiary: var(--color-background-tertiary, #eceef2);
+      --bg-info: var(--color-background-info, #eef2ff);
+      --bg-success: var(--color-background-success, #ecfdf5);
+      --bg-warning: var(--color-background-warning, #fffbeb);
+      --bg-danger: var(--color-background-danger, #fef2f2);
+      --text-primary: var(--color-text-primary, #171923);
+      --text-secondary: var(--color-text-secondary, #4a5568);
+      --text-tertiary: var(--color-text-tertiary, #718096);
+      --text-info: var(--color-text-info, #4338ca);
+      --text-success: var(--color-text-success, #047857);
+      --text-warning: var(--color-text-warning, #b45309);
+      --text-danger: var(--color-text-danger, #b91c1c);
+      --border-primary: var(--color-border-primary, #d8dde6);
+      --border-secondary: var(--color-border-secondary, #e8ecf2);
+      --font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+      --bar-ok: #0d9488;
+      --bar-warn: #d97706;
+      --bar-low: #dc2626;
+      --accent: #6366f1;
+      --heat-0: #e8ecf2;
+      --heat-1: #c7d2fe;
+      --heat-2: #818cf8;
+      --heat-3: #4f46e5;
+      --heat-4: #312e81;
+    }
+
+    :root[data-theme="dark"] {
+      --bg-primary: var(--color-background-primary, #111318);
+      --bg-secondary: var(--color-background-secondary, #181b22);
+      --bg-tertiary: var(--color-background-tertiary, #222631);
+      --bg-info: var(--color-background-info, #1e2240);
+      --bg-success: var(--color-background-success, #0d2b22);
+      --bg-warning: var(--color-background-warning, #33250c);
+      --bg-danger: var(--color-background-danger, #361414);
+      --text-primary: var(--color-text-primary, #f1f5f9);
+      --text-secondary: var(--color-text-secondary, #cbd5e1);
+      --text-tertiary: var(--color-text-tertiary, #94a3b8);
+      --text-info: var(--color-text-info, #a5b4fc);
+      --text-success: var(--color-text-success, #5eead4);
+      --text-warning: var(--color-text-warning, #fcd34d);
+      --text-danger: var(--color-text-danger, #fca5a5);
+      --border-primary: var(--color-border-primary, #2e3442);
+      --border-secondary: var(--color-border-secondary, #232836);
+      --bar-ok: #14b8a6;
+      --bar-warn: #f59e0b;
+      --bar-low: #ef4444;
+      --accent: #818cf8;
+      --heat-0: #222631;
+      --heat-1: #312e81;
+      --heat-2: #4338ca;
+      --heat-3: #6366f1;
+      --heat-4: #a5b4fc;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: var(--font-family);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .app {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      max-width: 960px;
+      margin: 0 auto;
+    }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-secondary);
+    }
+
+    .title-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .conv-chip {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      color: var(--text-tertiary);
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 999px;
+      padding: 2px 8px;
+      max-width: 150px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .toggle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .toggle-label input {
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--bg-tertiary);
+      border-color: var(--accent);
+    }
+
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    #content {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    @media (min-width: 500px) {
+      .kpi-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+
+    @media (min-width: 740px) {
+      .kpi-grid {
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+      }
+    }
+
+    .kpi {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 8px;
+      padding: 10px 12px;
+      min-width: 0;
+    }
+
+    .kpi-label {
+      font-size: 11px;
+      font-weight: 550;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--text-tertiary);
+      margin-bottom: 3px;
+    }
+
+    .kpi-value {
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.2;
+    }
+
+    .kpi-sub {
+      margin-top: 3px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .kpi-bar-track {
+      margin-top: 5px;
+      width: 100%;
+      height: 4px;
+      border-radius: 999px;
+      background: var(--bg-tertiary);
+      overflow: hidden;
+    }
+
+    .kpi-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+
+    .kpi-bar-fill.ok { background: var(--bar-ok); }
+    .kpi-bar-fill.warn { background: var(--bar-warn); }
+    .kpi-bar-fill.low { background: var(--bar-low); }
+
+    .card {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 8px;
+      padding: 12px;
+    }
+
+    .card-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .card-header-left {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 12px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--text-secondary);
+    }
+
+    .card-note {
+      font-size: 11px;
+      color: var(--text-tertiary);
+    }
+
+    .quota-groups {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .quota-group-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+      margin-bottom: 6px;
+    }
+
+    .quota-buckets {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+
+    @media (min-width: 520px) {
+      .quota-buckets {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .bucket {
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+
+    .bucket-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 5px;
+    }
+
+    .bucket-label {
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--text-primary);
+    }
+
+    .bucket-pct {
+      font-size: 12px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .bucket-pct.ok { color: var(--text-success); }
+    .bucket-pct.warn { color: var(--text-warning); }
+    .bucket-pct.low { color: var(--text-danger); }
+
+    .bar-track {
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--bg-tertiary);
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+
+    .bar-fill.ok { background: var(--bar-ok); }
+    .bar-fill.warn { background: var(--bar-warn); }
+    .bar-fill.low { background: var(--bar-low); }
+
+    .bucket-meta {
+      margin-top: 4px;
+      font-size: 11px;
+      color: var(--text-tertiary);
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .summary-pre {
+      margin: 0;
+      padding: 8px 10px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      white-space: pre-wrap;
+      color: var(--text-secondary);
+    }
+
+    .muted-notice {
+      font-size: 12px;
+      color: var(--text-tertiary);
+      background: var(--bg-primary);
+      border: 1px dashed var(--border-primary);
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+
+    .error-banner {
+      background: var(--bg-danger);
+      color: var(--text-danger);
+      border: 1px solid var(--border-primary);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      white-space: pre-wrap;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th, td {
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border-secondary);
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    th:first-child, td:first-child {
+      text-align: left;
+    }
+
+    th {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-tertiary);
+    }
+
+    th.sorted-col { color: var(--accent); }
+    td.sorted-col {
+      font-weight: 600;
+      color: var(--text-primary);
+      background: color-mix(in srgb, var(--accent) 10%, transparent);
+    }
+
+    tr.total-row td {
+      font-weight: 700;
+      border-bottom: none;
+      border-top: 1px solid var(--border-primary);
+      color: var(--text-primary);
+    }
+
+    .model-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--text-info);
+    }
+
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+
+    .chip {
+      font-size: 11.5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      color: var(--text-secondary);
+    }
+
+    .sub-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .sub-item {
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 6px;
+      padding: 7px 9px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .sub-left {
+      min-width: 0;
+    }
+
+    .sub-id {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      color: var(--text-primary);
+    }
+
+    .sub-models {
+      font-size: 11px;
+      color: var(--text-tertiary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sub-right {
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      color: var(--text-primary);
+    }
+
+    .status-line {
+      font-size: 11px;
+      color: var(--text-tertiary);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding-top: 2px;
+    }
+
+    .empty-state {
+      padding: 24px 14px;
+      text-align: center;
+      color: var(--text-tertiary);
+      font-size: 12.5px;
+      background: var(--bg-secondary);
+      border: 1px dashed var(--border-primary);
+      border-radius: 8px;
+    }
+
+    .seg-tabs {
+      display: inline-flex;
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 550;
+      padding: 3px 9px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .seg-tab:hover { color: var(--text-primary); }
+    .seg-tab.active {
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .btn-icon {
+      padding: 4px 8px;
+      font-size: 13px;
+      line-height: 1.2;
+    }
+    .btn.live-on {
+      border-color: var(--bar-ok);
+      color: var(--text-success);
+      background: var(--bg-success);
+    }
+    .live-dot {
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .settings-panel {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-primary);
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .settings-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .settings-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 10px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 6px;
+    }
+    .settings-info { min-width: 0; }
+    .settings-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .settings-desc {
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--text-tertiary);
+    }
+    .settings-status {
+      font-size: 11.5px;
+      color: var(--text-info);
+      background: var(--bg-info);
+      border-radius: 6px;
+      padding: 6px 9px;
+    }
+    .back-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      background: var(--bg-info);
+      border: 1px solid var(--border-secondary);
+      border-radius: 7px;
+      font-size: 12px;
+      color: var(--text-info);
+    }
+    .back-bar-label {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .back-bar .btn { flex-shrink: 0; }
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .pill-group {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .pill {
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-secondary);
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 11.5px;
+      font-weight: 550;
+      font-family: inherit;
+      cursor: pointer;
+    }
+    .pill:hover { border-color: var(--accent); color: var(--text-primary); }
+    #content.is-loading .card,
+    #content.is-loading .kpi-grid { opacity: 0.5; transition: opacity 120ms ease-in; }
+    .pill.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .select-ctrl {
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+
+    .sparkline-svg {
+      display: block;
+      width: 100%;
+      height: 24px;
+      margin-top: 5px;
+    }
+    .heatmap-wrap {
+      overflow-x: auto;
+      padding-bottom: 2px;
+    }
+    .heatmap-grid {
+      display: grid;
+      grid-template-rows: repeat(7, 11px);
+      grid-auto-flow: column;
+      grid-auto-columns: 11px;
+      gap: 3px;
+      width: max-content;
+    }
+    .heatmap-matrix {
+      display: grid;
+      gap: 3px;
+      align-items: center;
+      width: max-content;
+    }
+    .heatmap-col-label {
+      font-size: 9px;
+      line-height: 1.1;
+      color: var(--text-tertiary);
+      text-align: center;
+      white-space: nowrap;
+      overflow: visible;
+      user-select: none;
+    }
+    .heatmap-col-label.left { text-align: left; }
+    .heatmap-row-label {
+      font-size: 10px;
+      line-height: 1;
+      color: var(--text-tertiary);
+      text-align: right;
+      padding-right: 5px;
+      white-space: nowrap;
+      user-select: none;
+    }
+    .heat-cell {
+      width: 11px;
+      height: 11px;
+      border-radius: 2px;
+      background: var(--heat-0);
+    }
+    .heat-cell.md {
+      width: 13px;
+      height: 13px;
+    }
+    .heat-cell.l1 { background: var(--heat-1); }
+    .heat-cell.l2 { background: var(--heat-2); }
+    .heat-cell.l3 { background: var(--heat-3); }
+    .heat-cell.l4 { background: var(--heat-4); }
+    .heatmap-legend {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 6px;
+      font-size: 11px;
+      color: var(--text-tertiary);
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .legend-scale {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+    tr.clickable-row { cursor: pointer; transition: background 0.12s ease; }
+    tr.clickable-row:hover td { background: var(--bg-tertiary); }
+    .session-title-cell {
+      text-align: left;
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .sub-badge {
+      font-size: 10.5px;
+      color: var(--text-tertiary);
+      margin-left: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div id="app" class="app">
+    <div class="header">
+      <div class="title-group">
+        <h1 class="title">Token Usage</h1>
+        <div id="view-tabs" class="seg-tabs" role="tablist" hidden>
+          <button id="tab-session" class="seg-tab active" type="button" role="tab">Session</button>
+          <button id="tab-leaderboard" class="seg-tab" type="button" role="tab">Leaderboard</button>
+        </div>
+        <span id="conv-chip" class="conv-chip" hidden></span>
+      </div>
+      <div class="controls">
+        <label id="subagents-label" class="toggle-label" title="Include spawned subagent conversations">
+          <input id="subagents-toggle" type="checkbox" checked />
+          <span>Subagents</span>
+        </label>
+        <button id="live-btn" class="btn" type="button" hidden title="Refresh this session every 5 seconds (no quota checks) for up to 10 minutes">
+          <span class="live-dot"></span><span>Live</span>
+        </button>
+        <button id="expand-btn" class="btn" type="button" hidden>Expand</button>
+        <button id="refresh-btn" class="btn" type="button" hidden disabled>Refresh</button>
+        <button id="settings-btn" class="btn btn-icon" type="button" hidden title="Plugin preferences" aria-label="Plugin preferences">&#9881;</button>
+      </div>
+    </div>
+
+    <div id="settings-panel" class="settings-panel" hidden></div>
+    <div id="banner" class="error-banner" hidden></div>
+    <div id="content">
+      <div class="empty-state">Waiting for token usage data...</div>
+    </div>
+
+    <div class="status-line">
+      <span id="footer-note">Completed steps only; the in-flight response is recorded after the turn finishes.</span>
+      <span id="updated-at"></span>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var PROTOCOL_VERSION = "2026-01-26";
+      var APP_NAME = "Token Usage";
+      var APP_VERSION = "1.0.0";
+      var TOOL_NAME = "get_conversation_token_usage";
+      var TOOL_LEADERBOARD = "get_token_usage_leaderboard";
+      var TOOL_GET_PREFS = "get_token_usage_preferences";
+      var TOOL_UPDATE_PREFS = "update_token_usage_preferences";
+      var LIVE_POLL_MS = 5000;
+      var LIVE_LIMIT_MS = 10 * 60 * 1000;
+      var SESSION_FOOTER = "Completed responses only; the in-flight response is recorded after the turn finishes.";
+      var LEADERBOARD_FOOTER = "Codex threads that ran on this computer. \u2020 marks a thread whose rollout has since been deleted.";
+
+      var elConvChip = document.getElementById("conv-chip");
+      var elSubToggle = document.getElementById("subagents-toggle");
+      var elSubLabel = document.getElementById("subagents-label");
+      var elExpandBtn = document.getElementById("expand-btn");
+      var elRefreshBtn = document.getElementById("refresh-btn");
+      var elViewTabs = document.getElementById("view-tabs");
+      var elTabSession = document.getElementById("tab-session");
+      var elTabLeaderboard = document.getElementById("tab-leaderboard");
+      var elLiveBtn = document.getElementById("live-btn");
+      var elSettingsBtn = document.getElementById("settings-btn");
+      var elSettingsPanel = document.getElementById("settings-panel");
+      var elFooterNote = document.getElementById("footer-note");
+      var elBanner = document.getElementById("banner");
+      var elContent = document.getElementById("content");
+      var elUpdatedAt = document.getElementById("updated-at");
+
+      var state = {
+        initialized: false,
+        hostCapabilities: {},
+        hostContext: {},
+        toolArgs: {},
+        lastReport: null,
+        lastLeaderboardReport: null,
+        activeView: "session",
+        drilldown: false,
+        drilldownSessionId: "",
+        drilldownSessionName: "",
+        lbWindow: "all",
+        lbSort: "tokens",
+        lbLimit: 25,
+        liveEnabled: false,
+        liveTimer: 0,
+        liveStartedAt: 0,
+        prefs: null,
+        prefsOpen: false,
+        prefsMessage: "",
+        loading: false,
+        nextId: 1,
+        initRequestId: null,
+        hostOrigin: null,
+        pending: new Map(),
+        lastSize: { width: 0, height: 0 },
+        resizeRaf: 0
+      };
+
+      var CSS_VAR_NAME_RE = /^--[a-zA-Z0-9_-]+$/;
+      var CSS_VAR_VALUE_UNSAFE_RE = /url\s*\(|@import|[;{}<>]|expression\s*\(/i;
+
+      function postToHost(payload) {
+        if (window.parent && window.parent !== window && typeof window.parent.postMessage === "function") {
+          var targetOrigin = state.hostOrigin || "*";
+          window.parent.postMessage(payload, targetOrigin);
+        }
+      }
+
+      function applyHostContext(ctx) {
+        if (!ctx || typeof ctx !== "object") return;
+        state.hostContext = Object.assign({}, state.hostContext, ctx);
+        var insets = ctx.safeAreaInsets;
+        if (insets && typeof insets === "object") {
+          document.body.style.padding = ["top", "right", "bottom", "left"].map(function (side) {
+            return Math.max(0, Number(insets[side]) || 0) + "px";
+          }).join(" ");
+        }
+        updateExpandControl();
+        if (ctx.theme === "dark" || ctx.theme === "light") {
+          document.documentElement.setAttribute("data-theme", ctx.theme);
+        }
+        var vars = ctx.styles && ctx.styles.variables;
+        if (vars && typeof vars === "object") {
+          var keys = Object.keys(vars);
+          for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (
+              CSS_VAR_NAME_RE.test(k) &&
+              typeof vars[k] === "string" &&
+              vars[k].length <= 256 &&
+              !CSS_VAR_VALUE_UNSAFE_RE.test(vars[k]) &&
+              document.documentElement.style &&
+              document.documentElement.style.setProperty
+            ) {
+              document.documentElement.style.setProperty(k, vars[k]);
+            }
+          }
+        }
+      }
+
+      function sendRequest(method, params) {
+        var id = state.nextId++;
+        return new Promise(function (resolve, reject) {
+          state.pending.set(id, { resolve: resolve, reject: reject });
+          postToHost({
+            jsonrpc: "2.0",
+            id: id,
+            method: method,
+            params: params || {}
+          });
+        });
+      }
+
+      function sendNotification(method, params) {
+        postToHost({
+          jsonrpc: "2.0",
+          method: method,
+          params: params || {}
+        });
+      }
+
+      function makeEl(tag, className, text) {
+        var el = document.createElement(tag);
+        if (className) el.className = className;
+        if (text !== undefined && text !== null) el.textContent = String(text);
+        return el;
+      }
+
+      function fmtInt(value) {
+        var n = Number(value);
+        if (!Number.isFinite(n)) return "0";
+        return Math.round(n).toLocaleString("en-US");
+      }
+
+      function fmtCompact(value) {
+        var n = Number(value);
+        if (!Number.isFinite(n)) return "0";
+        var abs = Math.abs(n);
+        if (abs >= 1000000) return (n / 1000000).toFixed(1) + "M";
+        if (abs >= 1000) return (n / 1000).toFixed(1) + "k";
+        return String(Math.round(n));
+      }
+
+      function fmtPct(value) {
+        var n = Number(value);
+        if (!Number.isFinite(n)) return "0.0%";
+        return n.toFixed(1) + "%";
+      }
+
+      function fmtUsd(value, partial, unknownLabel) {
+        var fallback = unknownLabel !== undefined ? unknownLabel : "-";
+        if (value === null || value === undefined || typeof value === "boolean") return fallback;
+        var n = Number(value);
+        if (!Number.isFinite(n)) return fallback;
+        var val = Math.max(0, n);
+        var suffix = partial ? "+" : "";
+        if (val === 0) return "$0.00" + suffix;
+        if (val < 0.0001) return "<$0.0001" + suffix;
+        if (val < 0.00995) return "$" + val.toFixed(4) + suffix;
+        if (val < 0.9995) return "$" + val.toFixed(3) + suffix;
+        return "$" + val.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + suffix;
+      }
+
+      function isFiniteNum(value) {
+        return value !== null && value !== undefined && typeof value !== "boolean" && Number.isFinite(Number(value));
+      }
+
+      function hasCostData(report) {
+        if (!report || typeof report !== "object") return false;
+        var totals = report.combined_totals || report.totals || {};
+        if (totals.cost_usd !== undefined) return true;
+        var models = report.combined_models || report.models || [];
+        for (var i = 0; i < models.length; i++) {
+          if (models[i] && models[i].cost_usd !== undefined) return true;
+        }
+        return false;
+      }
+
+      function buildCostTooltip(obj, includeRates) {
+        if (!obj || typeof obj !== "object") return "";
+        var parts = [];
+        if (isFiniteNum(obj.input_cost_usd)) parts.push("Input: " + fmtUsd(obj.input_cost_usd, false, "-"));
+        if (isFiniteNum(obj.cache_read_cost_usd)) parts.push("Cache Read: " + fmtUsd(obj.cache_read_cost_usd, false, "-"));
+        if (isFiniteNum(obj.cache_write_cost_usd) && Number(obj.cache_write_cost_usd) > 0) {
+          parts.push("Cache Write: " + fmtUsd(obj.cache_write_cost_usd, false, "-"));
+        }
+        if (isFiniteNum(obj.output_cost_usd)) parts.push("Output: " + fmtUsd(obj.output_cost_usd, false, "-"));
+        if (isFiniteNum(obj.cache_savings_usd) && Number(obj.cache_savings_usd) > 0) {
+          parts.push("Cache Savings: " + fmtUsd(obj.cache_savings_usd, false, "-"));
+        }
+        if (includeRates && obj.pricing && typeof obj.pricing === "object") {
+          var p = obj.pricing;
+          if (isFiniteNum(p.input_per_1m) && isFiniteNum(p.output_per_1m)) {
+            var rateLine = "Rates/1M: in " + fmtUsd(p.input_per_1m, false, "-") +
+              ", cache read " + fmtUsd(p.cache_read_per_1m, false, "-") +
+              ", cache write " + fmtUsd(p.cache_write_per_1m, false, "-") +
+              " (5m) / " + fmtUsd(p.cache_write_1h_per_1m, false, "-") + " (1h)" +
+              ", out " + fmtUsd(p.output_per_1m, false, "-");
+            parts.push(rateLine);
+          }
+        }
+        return parts.join(" · ");
+      }
+
+      function quotaTone(pct) {
+        if (pct >= 50) return "ok";
+        if (pct >= 20) return "warn";
+        return "low";
+      }
+
+      function ctxTone(pct) {
+        if (pct >= 80) return "low";
+        if (pct >= 60) return "warn";
+        return "ok";
+      }
+
+      function clearChildren(node) {
+        while (node.firstChild) {
+          node.removeChild(node.firstChild);
+        }
+      }
+
+      function showBanner(msg) {
+        if (!msg) {
+          elBanner.hidden = true;
+          elBanner.textContent = "";
+          return;
+        }
+        elBanner.hidden = false;
+        elBanner.textContent = String(msg);
+      }
+
+      function canCallTools() {
+        return Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
+      }
+
+      function updateRefreshControl() {
+        var can = canCallTools();
+        elRefreshBtn.hidden = !can;
+        elRefreshBtn.disabled = !can || state.loading;
+        elRefreshBtn.textContent = state.loading ? "Refreshing..." : "Refresh";
+        elViewTabs.hidden = !can;
+        elSettingsBtn.hidden = !can;
+        elLiveBtn.hidden = !can || state.activeView !== "session";
+        elLiveBtn.classList.toggle("live-on", state.liveEnabled);
+        elLiveBtn.setAttribute("aria-pressed", state.liveEnabled ? "true" : "false");
+        elTabSession.classList.toggle("active", state.activeView === "session");
+        elTabLeaderboard.classList.toggle("active", state.activeView === "leaderboard");
+        elTabSession.setAttribute("aria-selected", state.activeView === "session" ? "true" : "false");
+        elTabLeaderboard.setAttribute("aria-selected", state.activeView === "leaderboard" ? "true" : "false");
+        elFooterNote.textContent = state.activeView === "leaderboard" ? LEADERBOARD_FOOTER : SESSION_FOOTER;
+        var lbPending = state.loading && state.activeView === "leaderboard" && Boolean(state.lastLeaderboardReport);
+        elContent.classList.toggle("is-loading", lbPending);
+        elContent.setAttribute("aria-busy", lbPending ? "true" : "false");
+      }
+
+      function stopLiveWatch(reason) {
+        state.liveEnabled = false;
+        if (state.liveTimer) {
+          clearInterval(state.liveTimer);
+          state.liveTimer = 0;
+        }
+        if (reason) showBanner(reason);
+        updateRefreshControl();
+      }
+
+      function toggleLiveWatch() {
+        if (state.liveEnabled) {
+          stopLiveWatch();
+          return;
+        }
+        state.liveEnabled = true;
+        state.liveStartedAt = Date.now();
+        updateRefreshControl();
+        state.liveTimer = setInterval(function () {
+          if (!state.liveEnabled || state.activeView !== "session") {
+            stopLiveWatch();
+            return;
+          }
+          if (Date.now() - state.liveStartedAt > LIVE_LIMIT_MS) {
+            stopLiveWatch("Live refresh stopped after 10 minutes. Click Live to resume.");
+            return;
+          }
+          if (document.hidden || state.loading) return;
+          triggerRefresh(false, false);
+        }, LIVE_POLL_MS);
+      }
+
+      function renderSettingsPanel() {
+        if (!state.prefsOpen) {
+          elSettingsPanel.hidden = true;
+          notifySizeChanged();
+          return;
+        }
+        elSettingsPanel.hidden = false;
+        clearChildren(elSettingsPanel);
+        var hdr = makeEl("div", "settings-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Plugin Preferences"));
+        var closeBtn = makeEl("button", "btn", "Close");
+        closeBtn.type = "button";
+        closeBtn.addEventListener("click", function () {
+          state.prefsOpen = false;
+          renderSettingsPanel();
+        });
+        hdr.appendChild(closeBtn);
+        elSettingsPanel.appendChild(hdr);
+
+        if (!state.prefs) {
+          elSettingsPanel.appendChild(makeEl("div", "muted-notice", state.prefsMessage || "Loading preferences..."));
+          notifySizeChanged();
+          return;
+        }
+        var row = makeEl("div", "settings-row");
+        var info = makeEl("div", "settings-info");
+        info.appendChild(makeEl("div", "settings-name", "Token usage status line"));
+        var desc = "Shows tokens, cost, context, speed, and limits in the Codex TUI footer. " +
+          "Selects this plugin in " + (state.prefs.statusline_settings_path || "config.toml") +
+          " (tui.status_line_provider); turning it off restores any provider it replaced.";
+        if (state.prefs.statusline_command_on_disk && !state.prefs.statusline_enabled_on_disk) {
+          desc += " Another provider is selected; it will be saved.";
+        }
+        info.appendChild(makeEl("div", "settings-desc", desc));
+        var cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = Boolean(state.prefs.statusline);
+        cb.disabled = Boolean(state.prefs.writes_disabled) || state.prefs.statusline_writable === false;
+        if (state.prefs.writes_disabled) cb.title = "Disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE";
+        cb.setAttribute("aria-label", "Token usage status line");
+        cb.addEventListener("change", function () {
+          updatePreference({ statusline: Boolean(cb.checked) });
+        });
+        row.appendChild(info);
+        row.appendChild(cb);
+        elSettingsPanel.appendChild(row);
+        if (state.prefsMessage) {
+          elSettingsPanel.appendChild(makeEl("div", "settings-status", state.prefsMessage));
+        }
+        notifySizeChanged();
+      }
+
+      function prefsFromResult(res) {
+        if (!res || res.isError) return null;
+        return res.structuredContent || (res._meta && res._meta["token-usage/preferences"]) || null;
+      }
+
+      function resultText(res, fallback) {
+        if (res && Array.isArray(res.content) && res.content[0] && typeof res.content[0].text === "string") {
+          return res.content[0].text;
+        }
+        return fallback;
+      }
+
+      function loadPreferences() {
+        if (!canCallTools()) return Promise.resolve();
+        return sendRequest("tools/call", { name: TOOL_GET_PREFS, arguments: {} }).then(function (raw) {
+          var res = unwrapToolResult(raw);
+          var p = prefsFromResult(res);
+          if (p) {
+            state.prefs = p;
+          } else {
+            state.prefsMessage = resultText(res, "Could not load preferences.");
+          }
+          renderSettingsPanel();
+        }).catch(function (err) {
+          state.prefsMessage = "Could not load preferences: " + (err && err.message ? err.message : String(err));
+          renderSettingsPanel();
+        });
+      }
+
+      function updatePreference(updates) {
+        if (!canCallTools()) return;
+        state.prefsMessage = "Saving...";
+        renderSettingsPanel();
+        sendRequest("tools/call", { name: TOOL_UPDATE_PREFS, arguments: updates }).then(function (raw) {
+          var res = unwrapToolResult(raw);
+          var p = prefsFromResult(res);
+          if (p) state.prefs = p;
+          var text = resultText(res, res && res.isError ? "Failed to save preference." : "");
+          state.prefsMessage = text.split("\n")[0];
+          renderSettingsPanel();
+        }).catch(function (err) {
+          state.prefsMessage = "Save error: " + (err && err.message ? err.message : String(err));
+          renderSettingsPanel();
+        });
+      }
+
+      function updateExpandControl() {
+        var modes = state.hostContext.availableDisplayModes;
+        var canExpand = Array.isArray(modes) && modes.indexOf("fullscreen") !== -1;
+        elExpandBtn.hidden = !canExpand || state.hostContext.displayMode === "fullscreen";
+      }
+
+      function buildSpeedSparkline(steps) {
+        if (!Array.isArray(steps) || steps.length < 2) return null;
+        var ns = "http://www.w3.org/2000/svg";
+        var svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("class", "sparkline-svg");
+        svg.setAttribute("viewBox", "0 0 120 24");
+        svg.setAttribute("preserveAspectRatio", "none");
+        svg.setAttribute("role", "img");
+        svg.setAttribute("aria-label", "Speed of the last " + steps.length + " responses");
+        var maxTps = 1;
+        for (var i = 0; i < steps.length; i++) {
+          var v = Number(steps[i].tps || 0);
+          if (Number.isFinite(v) && v > maxTps) maxTps = v;
+        }
+        var n = steps.length;
+        var gap = 2;
+        var barW = Math.max(2, (120 - gap * (n - 1)) / n);
+        for (var j = 0; j < n; j++) {
+          var st = steps[j];
+          var tps = Math.max(0, Number(st.tps || 0) || 0);
+          var h = Math.max(2, Math.round((tps / maxTps) * 22));
+          var rect = document.createElementNS(ns, "rect");
+          rect.setAttribute("x", String(j * (barW + gap)));
+          rect.setAttribute("y", String(24 - h));
+          rect.setAttribute("width", String(barW));
+          rect.setAttribute("height", String(h));
+          rect.setAttribute("rx", "1");
+          rect.setAttribute("fill", j === n - 1 ? "var(--bar-ok)" : "var(--accent)");
+          rect.setAttribute("opacity", j === n - 1 ? "1" : "0.75");
+          var title = document.createElementNS(ns, "title");
+          title.textContent = String(st.model || "") + " · " + fmtInt(st.output_tokens || 0) + " out · " +
+            Number(st.duration_s || 0).toFixed(1) + "s · " + tps.toFixed(1) + " tok/s";
+          rect.appendChild(title);
+          svg.appendChild(rect);
+        }
+        return svg;
+      }
+
+      function renderKpiGrid(report) {
+        var totals = report.combined_totals || report.totals || {};
+        var grid = makeEl("div", "kpi-grid");
+
+        var totalCard = makeEl("div", "kpi");
+        totalCard.appendChild(makeEl("div", "kpi-label", "Total Tokens"));
+        totalCard.appendChild(makeEl("div", "kpi-value", fmtInt(totals.total_tokens || 0)));
+        totalCard.appendChild(
+          makeEl(
+            "div",
+            "kpi-sub",
+            "in " + fmtCompact(totals.input_tokens || 0) +
+            " · cache " + fmtCompact(totals.cache_read_tokens || 0) +
+            " · out " + fmtCompact(totals.output_tokens || 0)
+          )
+        );
+        grid.appendChild(totalCard);
+
+        if (hasCostData(report)) {
+          var costCard = makeEl("div", "kpi");
+          costCard.appendChild(makeEl("div", "kpi-label", "Est. Cost"));
+          var costVal = totals.cost_usd;
+          var unpricedCalls = Number(totals.unpriced_calls || 0);
+          var isPartial = unpricedCalls > 0;
+          var costDisplay = isFiniteNum(costVal) ? fmtUsd(costVal, isPartial, "N/A") : "N/A";
+          costCard.appendChild(makeEl("div", "kpi-value", costDisplay));
+          var costSub = "API-equivalent USD";
+          if (!isFiniteNum(costVal)) {
+            costSub = "unpriced model";
+          } else if (isPartial && isFiniteNum(totals.cache_savings_usd) && Number(totals.cache_savings_usd) > 0) {
+            costSub = "saved " + fmtUsd(totals.cache_savings_usd, false, "-") + " · " + fmtInt(unpricedCalls) + " unpriced";
+          } else if (isPartial) {
+            costSub = fmtInt(unpricedCalls) + " unpriced " + (unpricedCalls === 1 ? "call" : "calls");
+          } else if (isFiniteNum(totals.cache_savings_usd) && Number(totals.cache_savings_usd) > 0) {
+            costSub = "saved " + fmtUsd(totals.cache_savings_usd, false, "-") + " via cache";
+          }
+          costCard.appendChild(makeEl("div", "kpi-sub", costSub));
+          var costTitle = buildCostTooltip(totals, false);
+          if (costTitle) costCard.setAttribute("title", costTitle);
+          grid.appendChild(costCard);
+        }
+
+        var ctxCard = makeEl("div", "kpi");
+        var ctxObj = report.context_window && typeof report.context_window === "object"
+          ? report.context_window
+          : {};
+        var usedCtx = Number(report.latest_context_tokens || ctxObj.used_tokens || 0);
+        var maxCtx = Number(report.max_context_tokens || ctxObj.max_tokens || 0);
+        var rawCtxPct = (
+          report.context_window_used_percent !== undefined && report.context_window_used_percent !== null
+            ? report.context_window_used_percent
+            : ctxObj.used_percent
+        );
+        var ctxModel = report.latest_model || ctxObj.model || "";
+        ctxCard.appendChild(makeEl("div", "kpi-label", "Context Window"));
+        ctxCard.appendChild(makeEl("div", "kpi-value", fmtInt(usedCtx)));
+        if (Number.isFinite(maxCtx) && maxCtx > 0) {
+          var ctxPct = (
+            rawCtxPct !== undefined && rawCtxPct !== null && Number.isFinite(Number(rawCtxPct))
+              ? Number(rawCtxPct)
+              : (usedCtx / maxCtx) * 100
+          );
+          var clampedCtxPct = Math.max(0, Math.min(100, ctxPct));
+          var ctxTrack = makeEl("div", "kpi-bar-track");
+          var ctxFill = makeEl("div", "kpi-bar-fill " + ctxTone(ctxPct));
+          ctxFill.style.width = clampedCtxPct.toFixed(1) + "%";
+          ctxTrack.appendChild(ctxFill);
+          ctxCard.appendChild(ctxTrack);
+          var ctxSub = fmtPct(ctxPct) + " of " + fmtInt(maxCtx) + (ctxModel ? " · " + ctxModel : "");
+          ctxCard.appendChild(makeEl("div", "kpi-sub", ctxSub));
+          ctxCard.setAttribute(
+            "title",
+            fmtInt(usedCtx) + " / " + fmtInt(maxCtx) + " tokens (" + fmtPct(ctxPct) + " used)" +
+            (ctxModel ? " · " + ctxModel : "")
+          );
+        } else {
+          ctxCard.appendChild(makeEl("div", "kpi-sub", ctxModel || "none"));
+        }
+        grid.appendChild(ctxCard);
+
+        var speed = report.speed && typeof report.speed === "object" ? report.speed : null;
+        if (speed && speed.available && isFiniteNum(speed.weighted_avg_tps)) {
+          var spdCard = makeEl("div", "kpi");
+          spdCard.appendChild(makeEl("div", "kpi-label", "Gen Speed"));
+          spdCard.appendChild(makeEl("div", "kpi-value", Number(speed.weighted_avg_tps).toFixed(1) + " tok/s"));
+          spdCard.appendChild(
+            makeEl(
+              "div",
+              "kpi-sub",
+              "latest " + Number(speed.latest_tps || 0).toFixed(1) + " · peak " + Number(speed.peak_tps || 0).toFixed(1)
+            )
+          );
+          spdCard.setAttribute(
+            "title",
+            "Effective output speed: " + fmtInt(speed.measured_calls || 0) + " of " + fmtInt(speed.total_calls || 0) +
+            " responses timed, from the request to the response's last transcript line (includes time to first token)."
+          );
+          var spark = buildSpeedSparkline(speed.recent_steps);
+          if (spark) spdCard.appendChild(spark);
+          grid.appendChild(spdCard);
+        }
+
+        var cacheCard = makeEl("div", "kpi");
+        cacheCard.appendChild(makeEl("div", "kpi-label", "Cache Hit Rate"));
+        cacheCard.appendChild(makeEl("div", "kpi-value", fmtPct(totals.cache_hit_rate || 0)));
+        cacheCard.appendChild(makeEl("div", "kpi-sub", fmtCompact(totals.cache_read_tokens || 0) + " cached tokens"));
+        grid.appendChild(cacheCard);
+
+        var callsCard = makeEl("div", "kpi");
+        callsCard.appendChild(makeEl("div", "kpi-label", "Model Calls"));
+        callsCard.appendChild(makeEl("div", "kpi-value", fmtInt(totals.calls || 0)));
+        var mc = Number(totals.model_count || 0);
+        callsCard.appendChild(makeEl("div", "kpi-sub", mc + (mc === 1 ? " model" : " models")));
+        grid.appendChild(callsCard);
+
+        return grid;
+      }
+
+      function renderQuotaCard(quota) {
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Plan Limits Remaining"));
+        if (quota && quota.fetched_at) {
+          hdr.appendChild(makeEl("span", "card-note", "Reported " + quota.fetched_at));
+        }
+        card.appendChild(hdr);
+
+        if (!quota) {
+          card.appendChild(makeEl("div", "muted-notice", "Quota reporting disabled for this request."));
+          return card;
+        }
+
+        if (!quota.available) {
+          card.appendChild(
+            makeEl("div", "muted-notice", "Quota unavailable: " + (quota.error || "unknown error"))
+          );
+          return card;
+        }
+
+        var groups = Array.isArray(quota.groups) ? quota.groups : [];
+        if (groups.length === 0) {
+          if (quota.summary_text) {
+            card.appendChild(makeEl("pre", "summary-pre", quota.summary_text));
+          } else {
+            card.appendChild(makeEl("div", "muted-notice", "No rolling quota buckets returned for this account."));
+          }
+          return card;
+        }
+
+        if (quota.description) {
+          card.appendChild(makeEl("div", "card-note", quota.description));
+        }
+        var groupList = makeEl("div", "quota-groups");
+        for (var i = 0; i < groups.length; i++) {
+          var group = groups[i];
+          var groupEl = makeEl("div", "quota-group");
+          var gTitle = makeEl("div", "quota-group-name", group.name || "Quota");
+          if (group.description) {
+            gTitle.setAttribute("title", group.description);
+          }
+          groupEl.appendChild(gTitle);
+
+          var buckets = Array.isArray(group.buckets) ? group.buckets : [];
+          var bucketsWrap = makeEl("div", "quota-buckets");
+          for (var j = 0; j < buckets.length; j++) {
+            var b = buckets[j];
+            var pct = Math.max(0, Math.min(100, Number(b.remaining_percent || 0)));
+            var tone = quotaTone(pct);
+
+            var bEl = makeEl("div", "bucket");
+            var top = makeEl("div", "bucket-top");
+            var labelText = b.window_label ? b.window_label + " Window" : (b.name || "Quota");
+            top.appendChild(makeEl("span", "bucket-label", labelText));
+            top.appendChild(makeEl("span", "bucket-pct " + tone, fmtPct(pct)));
+            bEl.appendChild(top);
+
+            var track = makeEl("div", "bar-track");
+            var fill = makeEl("div", "bar-fill " + tone);
+            fill.style.width = pct.toFixed(1) + "%";
+            track.appendChild(fill);
+            bEl.appendChild(track);
+
+            var meta = makeEl("div", "bucket-meta");
+            var resetLabel = b.resets_in ? "Resets in " + b.resets_in : "Reset time unavailable";
+            var resetSpan = makeEl("span", "", resetLabel);
+            if (b.reset_time) {
+              resetSpan.setAttribute("title", "UTC: " + b.reset_time);
+            }
+            meta.appendChild(resetSpan);
+            meta.appendChild(makeEl("span", "", fmtPct(b.used_percent !== undefined ? b.used_percent : 100 - pct) + " used"));
+            bEl.appendChild(meta);
+
+            bucketsWrap.appendChild(bEl);
+          }
+          groupEl.appendChild(bucketsWrap);
+          groupList.appendChild(groupEl);
+        }
+
+        card.appendChild(groupList);
+        return card;
+      }
+
+      function renderModelsCard(report, titleText) {
+        var models = report.combined_models || report.models || [];
+        var totals = report.combined_totals || report.totals || {};
+
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", titleText || "Models Consumed"));
+        card.appendChild(hdr);
+
+        if (!Array.isArray(models) || models.length === 0) {
+          card.appendChild(makeEl("div", "muted-notice", "No model usage steps recorded yet."));
+          return card;
+        }
+
+        var showCacheWrite = Number(totals.cache_creation_tokens || 0) > 0;
+        var showThinking = Number(totals.thinking_tokens || 0) > 0;
+        var showCost = hasCostData(report);
+        var showSpeed = models.some(function (m) { return m && isFiniteNum(m.avg_tps); });
+
+        var wrap = makeEl("div", "table-wrap");
+        var table = makeEl("table");
+        var thead = makeEl("thead");
+        var headRow = makeEl("tr");
+        var headers = ["Model", "Calls", "Input", "Cache Read"];
+        if (showCacheWrite) headers.push("Cache Write");
+        headers.push("Output");
+        if (showThinking) headers.push("Reasoning*");
+        headers.push("Total", "Cache %");
+        if (showSpeed) headers.push("Avg tok/s");
+        if (showCost) headers.push("Est. Cost");
+
+        for (var h = 0; h < headers.length; h++) {
+          headRow.appendChild(makeEl("th", "", headers[h]));
+        }
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+
+        var tbody = makeEl("tbody");
+        for (var i = 0; i < models.length; i++) {
+          var m = models[i];
+          var tr = makeEl("tr");
+          var modelTd = makeEl("td");
+          modelTd.appendChild(makeEl("span", "model-code", m.model || "unknown"));
+          tr.appendChild(modelTd);
+          tr.appendChild(makeEl("td", "", fmtInt(m.calls || 0)));
+          tr.appendChild(makeEl("td", "", fmtInt(m.input_tokens || 0)));
+          tr.appendChild(makeEl("td", "", fmtInt(m.cache_read_tokens || 0)));
+          if (showCacheWrite) tr.appendChild(makeEl("td", "", fmtInt(m.cache_creation_tokens || 0)));
+          tr.appendChild(makeEl("td", "", fmtInt(m.output_tokens || 0)));
+          if (showThinking) tr.appendChild(makeEl("td", "", fmtInt(m.thinking_tokens || 0)));
+          tr.appendChild(makeEl("td", "", fmtInt(m.total_tokens || 0)));
+          tr.appendChild(makeEl("td", "", fmtPct(m.cache_hit_rate || 0)));
+          if (showSpeed) tr.appendChild(makeEl("td", "", isFiniteNum(m.avg_tps) ? Number(m.avg_tps).toFixed(1) : "-"));
+          if (showCost) {
+            var mCostTd = makeEl(
+              "td",
+              "",
+              fmtUsd(m.cost_usd, Number(m.unpriced_calls || 0) > 0, "-")
+            );
+            var mCostTip = buildCostTooltip(m, true);
+            if (mCostTip) mCostTd.setAttribute("title", mCostTip);
+            tr.appendChild(mCostTd);
+          }
+          tbody.appendChild(tr);
+        }
+
+        var totalTr = makeEl("tr", "total-row");
+        totalTr.appendChild(makeEl("td", "", "Total"));
+        totalTr.appendChild(makeEl("td", "", fmtInt(totals.calls || 0)));
+        totalTr.appendChild(makeEl("td", "", fmtInt(totals.input_tokens || 0)));
+        totalTr.appendChild(makeEl("td", "", fmtInt(totals.cache_read_tokens || 0)));
+        if (showCacheWrite) totalTr.appendChild(makeEl("td", "", fmtInt(totals.cache_creation_tokens || 0)));
+        totalTr.appendChild(makeEl("td", "", fmtInt(totals.output_tokens || 0)));
+        if (showThinking) totalTr.appendChild(makeEl("td", "", fmtInt(totals.thinking_tokens || 0)));
+        totalTr.appendChild(makeEl("td", "", fmtInt(totals.total_tokens || 0)));
+        totalTr.appendChild(makeEl("td", "", fmtPct(totals.cache_hit_rate || 0)));
+        if (showSpeed) totalTr.appendChild(makeEl("td", "", "-"));
+        if (showCost) {
+          var tCostTd = makeEl(
+            "td",
+            "",
+            fmtUsd(totals.cost_usd, Number(totals.unpriced_calls || 0) > 0, "-")
+          );
+          var tCostTip = buildCostTooltip(totals, false);
+          if (tCostTip) tCostTd.setAttribute("title", tCostTip);
+          totalTr.appendChild(tCostTd);
+        }
+        tbody.appendChild(totalTr);
+
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        card.appendChild(wrap);
+
+        if (showThinking) {
+          card.appendChild(
+            makeEl("div", "card-note", "* Reasoning tokens are already counted in Output and are not added to Total again.")
+          );
+        }
+        if (showCost && Number(totals.unpriced_calls || 0) > 0) {
+          var uc = Number(totals.unpriced_calls || 0);
+          var um = Array.isArray(totals.unpriced_models) && totals.unpriced_models.length > 0
+            ? totals.unpriced_models.join(", ")
+            : "unknown";
+          card.appendChild(
+            makeEl(
+              "div",
+              "card-note",
+              "Cost excludes " + fmtInt(uc) + " unpriced " + (uc === 1 ? "call" : "calls") +
+              " (" + um + "); unknown models are not assigned placeholder prices."
+            )
+          );
+        }
+        return card;
+      }
+
+      function renderSubagentsCard(report) {
+        var subagents = Array.isArray(report.subagents) ? report.subagents : [];
+        var unreadable = Array.isArray(report.unreadable_subagents) ? report.unreadable_subagents : [];
+        if (subagents.length === 0 && unreadable.length === 0) return null;
+
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Subagents"));
+        card.appendChild(hdr);
+
+        var mainTotals = report.totals || {};
+        var subTotals = report.subagent_totals || {};
+        var mainCostSuffix = isFiniteNum(mainTotals.cost_usd)
+          ? " · " + fmtUsd(mainTotals.cost_usd, Number(mainTotals.unpriced_calls || 0) > 0, "-")
+          : "";
+        var subCostSuffix = isFiniteNum(subTotals.cost_usd)
+          ? " · " + fmtUsd(subTotals.cost_usd, Number(subTotals.unpriced_calls || 0) > 0, "-")
+          : "";
+        var chips = makeEl("div", "chip-row");
+        chips.appendChild(
+          makeEl("span", "chip", "Main: " + fmtInt(mainTotals.total_tokens || 0) + " tokens" + mainCostSuffix)
+        );
+        chips.appendChild(
+          makeEl("span", "chip", "Subagents (" + subagents.length + "): " + fmtInt(subTotals.total_tokens || 0) + " tokens" + subCostSuffix)
+        );
+        card.appendChild(chips);
+
+        var list = makeEl("div", "sub-list");
+        for (var i = 0; i < subagents.length; i++) {
+          var s = subagents[i];
+          var item = makeEl("div", "sub-item");
+          var left = makeEl("div", "sub-left");
+          var idLabel = (s.conversation_id || "unknown") + (s.role ? " · " + s.role : "");
+          left.appendChild(makeEl("div", "sub-id", idLabel));
+          var modelNames = (s.models || []).map(function (m) { return m.model; }).join(", ") || "none";
+          left.appendChild(makeEl("div", "sub-models", modelNames));
+          item.appendChild(left);
+          var sTot = s.totals || {};
+          var rightText = fmtInt(sTot.total_tokens || 0);
+          if (isFiniteNum(sTot.cost_usd)) {
+            rightText += " · " + fmtUsd(sTot.cost_usd, Number(sTot.unpriced_calls || 0) > 0, "-");
+          }
+          item.appendChild(makeEl("div", "sub-right", rightText));
+          list.appendChild(item);
+        }
+
+        for (var j = 0; j < unreadable.length; j++) {
+          var u = unreadable[j];
+          var uItem = makeEl("div", "sub-item");
+          var uLeft = makeEl("div", "sub-left");
+          uLeft.appendChild(makeEl("div", "sub-id", (u.conversation_id || "unknown") + (u.role ? " · " + u.role : "")));
+          uLeft.appendChild(makeEl("div", "sub-models", "Inaccessible: " + (u.error || "unreadable")));
+          uItem.appendChild(uLeft);
+          uItem.appendChild(makeEl("div", "sub-right", "-"));
+          list.appendChild(uItem);
+        }
+
+        card.appendChild(list);
+        return card;
+      }
+
+      function pad2(n) {
+        return (n < 10 ? "0" : "") + n;
+      }
+
+      var SHORT_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      var SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+      function fmtLocalDayKey(d) {
+        return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+      }
+
+      function fmtLocalDayShort(d) {
+        return SHORT_DAYS[d.getDay()] + " " + d.getDate();
+      }
+
+      function fmtLocalMonthDay(d) {
+        return SHORT_MONTHS[d.getMonth()] + " " + d.getDate();
+      }
+
+      function heatLevelClass(tokens, maxTokens, extraCls) {
+        var cls = extraCls ? "heat-cell " + extraCls : "heat-cell";
+        if (!tokens || tokens <= 0) return cls;
+        var ratio = tokens / (maxTokens > 0 ? maxTokens : 1);
+        return cls + (ratio > 0.75 ? " l4" : (ratio > 0.45 ? " l3" : (ratio > 0.18 ? " l2" : " l1")));
+      }
+
+      function buildHeatmapLegend(peakText) {
+        var legend = makeEl("div", "heatmap-legend");
+        legend.appendChild(makeEl("span", "", peakText || ""));
+        var scale = makeEl("span", "legend-scale");
+        scale.appendChild(makeEl("span", "", "Less"));
+        ["", " l1", " l2", " l3", " l4"].forEach(function (lvl) {
+          scale.appendChild(makeEl("span", "heat-cell" + lvl));
+        });
+        scale.appendChild(makeEl("span", "", "More"));
+        legend.appendChild(scale);
+        return legend;
+      }
+
+      // Sum UTC bucket_series entries into local-time slots chosen by keyFn.
+      function groupBuckets(series, keyFn) {
+        var out = { slots: {}, max: 1, active: 0, peak: null };
+        for (var i = 0; i < series.length; i++) {
+          var b = series[i];
+          var dt = new Date(b.start);
+          if (isNaN(dt.getTime())) continue;
+          var k = keyFn(dt);
+          var slot = out.slots[k];
+          if (!slot) {
+            slot = { tokens: 0, calls: 0, sessions: 0, cost_usd: null, dt: dt };
+            out.slots[k] = slot;
+          }
+          slot.tokens += Number(b.tokens || 0);
+          slot.calls += Number(b.calls || 0);
+          // Exact when one UTC bucket fills one slot (15m, 1h). The 6h view sums
+          // hourly buckets, which would over-count sessions, so it omits them.
+          slot.sessions += Number(b.sessions || 0);
+          if (isFiniteNum(b.cost_usd)) slot.cost_usd = (slot.cost_usd || 0) + Number(b.cost_usd);
+        }
+        Object.keys(out.slots).forEach(function (k) {
+          var v = out.slots[k];
+          if (v.tokens > 0) {
+            out.active += 1;
+            if (v.tokens > out.max) out.max = v.tokens;
+            if (!out.peak || v.tokens > out.peak.tokens) out.peak = v;
+          }
+        });
+        return out;
+      }
+
+      function heatTip(range, rec, withSessions) {
+        if (!rec || !(rec.tokens > 0)) return range + " · 0 tokens";
+        return range + " · " + fmtCompact(rec.tokens) + " tokens" +
+          (isFiniteNum(rec.cost_usd) ? " · " + fmtUsd(rec.cost_usd, false, "-") : "") +
+          " · " + fmtInt(rec.calls) + (rec.calls === 1 ? " call" : " calls") +
+          (withSessions ? " · " + fmtInt(rec.sessions) + (rec.sessions === 1 ? " session" : " sessions") : "");
+      }
+
+      function heatCard(title, note, matrix, ariaLabel, peakText) {
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", title));
+        hdr.appendChild(makeEl("span", "card-note", note));
+        card.appendChild(hdr);
+        var wrap = makeEl("div", "heatmap-wrap");
+        matrix.setAttribute("role", "img");
+        matrix.setAttribute("aria-label", ariaLabel);
+        wrap.appendChild(matrix);
+        card.appendChild(wrap);
+        card.appendChild(buildHeatmapLegend(peakText));
+        return card;
+      }
+
+      function renderHeatmapCard(activity, win) {
+        var dailySeries = activity && Array.isArray(activity.daily_series) ? activity.daily_series : [];
+        var bucketSeries = activity && Array.isArray(activity.bucket_series) ? activity.bucket_series : [];
+        if (dailySeries.length === 0 && bucketSeries.length === 0) return null;
+
+        var gran = activity && typeof activity.granularity === "string" ? activity.granularity : "1d";
+        var endDate = win && win.until ? new Date(win.until) : new Date();
+        if (isNaN(endDate.getTime())) endDate = new Date();
+        var winSpec = win && win.spec ? String(win.spec) : "";
+        var winHours = win && isFiniteNum(win.hours) && Number(win.hours) > 0 ? Number(win.hours) : 0;
+        if (!winHours && win && win.since) {
+          var sinceMs = new Date(win.since).getTime();
+          if (!isNaN(sinceMs) && endDate.getTime() > sinceMs) winHours = (endDate.getTime() - sinceMs) / 3600000;
+        }
+
+        // <= 24h: 4 quarter-hour rows x N local-hour columns.
+        if (gran === "15m" && bucketSeries.length > 0) {
+          var spanHours = Math.max(1, Math.min(24, winHours > 0 ? Math.ceil(winHours) : 24));
+          var endHour = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate(), endDate.getHours());
+          var g15 = groupBuckets(bucketSeries, function (dt) {
+            return fmtLocalDayKey(dt) + "T" + pad2(dt.getHours()) + ":" + pad2(Math.floor(dt.getMinutes() / 15) * 15);
+          });
+          var m15 = makeEl("div", "heatmap-matrix");
+          m15.style.gridTemplateColumns = "auto repeat(" + spanHours + ", 13px)";
+          m15.appendChild(makeEl("div", "heatmap-row-label", ""));
+          var step15 = spanHours <= 8 ? 1 : (spanHours <= 12 ? 2 : 3);
+          var cols15 = [];
+          for (var c = 0; c < spanHours; c++) {
+            var colH = new Date(endHour.getTime() - (spanHours - 1 - c) * 3600000);
+            cols15.push(colH);
+            var showLbl = c === 0 || c === spanHours - 1 || (c % step15 === 0 && spanHours - 1 - c >= 2);
+            m15.appendChild(makeEl("div", "heatmap-col-label", showLbl ? pad2(colH.getHours()) : ""));
+          }
+          [":00", ":15", ":30", ":45"].forEach(function (qLabel, r) {
+            var qm = r * 15;
+            m15.appendChild(makeEl("div", "heatmap-row-label", qLabel));
+            cols15.forEach(function (colHb) {
+              var rec = g15.slots[fmtLocalDayKey(colHb) + "T" + pad2(colHb.getHours()) + ":" + pad2(qm)];
+              var endMin = qm + 15;
+              var range = fmtLocalMonthDay(colHb) + ", " + pad2(colHb.getHours()) + ":" + pad2(qm) + "–" +
+                pad2((colHb.getHours() + (endMin === 60 ? 1 : 0)) % 24) + ":" + pad2(endMin % 60);
+              var cell = makeEl("div", heatLevelClass(rec ? rec.tokens : 0, g15.max, "md"));
+              cell.setAttribute("title", heatTip(range, rec, true));
+              m15.appendChild(cell);
+            });
+          });
+          var pk15 = g15.peak;
+          return heatCard(
+            "Activity (" + (winSpec || spanHours + "h") + " · 15 min)",
+            fmtInt(g15.active) + " active 15-min " + (g15.active === 1 ? "slot" : "slots"),
+            m15,
+            "Tokens per 15 minutes over the last " + spanHours + " hours",
+            pk15 ? "Peak: " + fmtLocalMonthDay(pk15.dt) + " " + pad2(pk15.dt.getHours()) + ":" +
+              pad2(Math.floor(pk15.dt.getMinutes() / 15) * 15) + " (" + fmtCompact(pk15.tokens) + " tokens)" : ""
+          );
+        }
+
+        // <= 7d: N local-day rows x 24 local-hour columns.
+        if (gran === "1h" && bucketSeries.length > 0) {
+          var spanDays = Math.max(1, Math.min(14, winHours > 0 ? Math.ceil(winHours / 24) : 7));
+          var endDay = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
+          var g1h = groupBuckets(bucketSeries, function (dt) {
+            return fmtLocalDayKey(dt) + "T" + pad2(dt.getHours());
+          });
+          var m1h = makeEl("div", "heatmap-matrix");
+          m1h.style.gridTemplateColumns = "auto repeat(24, 13px)";
+          m1h.appendChild(makeEl("div", "heatmap-row-label", ""));
+          for (var h = 0; h < 24; h++) {
+            m1h.appendChild(makeEl("div", "heatmap-col-label", h % 3 === 0 || h === 23 ? pad2(h) : ""));
+          }
+          for (var r7 = 0; r7 < spanDays; r7++) {
+            // Step by calendar day, not 24h, so DST changes keep rows aligned.
+            var rowD = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() - (spanDays - 1 - r7));
+            var dayK = fmtLocalDayKey(rowD);
+            m1h.appendChild(makeEl("div", "heatmap-row-label", fmtLocalDayShort(rowD)));
+            for (var hb = 0; hb < 24; hb++) {
+              var rec7 = g1h.slots[dayK + "T" + pad2(hb)];
+              var range7 = fmtLocalMonthDay(rowD) + ", " + pad2(hb) + ":00–" + pad2((hb + 1) % 24) + ":00";
+              var cell7 = makeEl("div", heatLevelClass(rec7 ? rec7.tokens : 0, g1h.max, "md"));
+              cell7.setAttribute("title", heatTip(range7, rec7, true));
+              m1h.appendChild(cell7);
+            }
+          }
+          var pk1h = g1h.peak;
+          return heatCard(
+            "Activity (" + (winSpec || spanDays + "d") + " · hourly)",
+            fmtInt(g1h.active) + " active " + (g1h.active === 1 ? "hour" : "hours") + " · " +
+              fmtInt(activity.active_days || 0) + " active days",
+            m1h,
+            "Tokens per hour over the last " + spanDays + " days",
+            pk1h ? "Peak: " + fmtLocalMonthDay(pk1h.dt) + " " + pad2(pk1h.dt.getHours()) + ":00 (" +
+              fmtCompact(pk1h.tokens) + " tokens)" : ""
+          );
+        }
+
+        // <= 35d: 4 local 6-hour rows x N local-day columns.
+        if (gran === "6h" && bucketSeries.length > 0) {
+          var spanDays30 = Math.max(7, Math.min(35, winHours > 0 ? Math.ceil(winHours / 24) : 30));
+          var endDay30 = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
+          var g6h = groupBuckets(bucketSeries, function (dt) {
+            return fmtLocalDayKey(dt) + "#" + Math.floor(dt.getHours() / 6);
+          });
+          var m6h = makeEl("div", "heatmap-matrix");
+          m6h.style.gridTemplateColumns = "auto repeat(" + spanDays30 + ", 11px)";
+          m6h.appendChild(makeEl("div", "heatmap-row-label", ""));
+          var cols30 = [];
+          for (var c30 = 0; c30 < spanDays30; c30++) {
+            var colD = new Date(endDay30.getFullYear(), endDay30.getMonth(), endDay30.getDate() - (spanDays30 - 1 - c30));
+            cols30.push(colD);
+            var showD = c30 === 0 || (c30 % 7 === 0 && spanDays30 - 1 - c30 >= 4) || c30 === spanDays30 - 1;
+            m6h.appendChild(makeEl("div", "heatmap-col-label left", showD ? (colD.getMonth() + 1) + "/" + colD.getDate() : ""));
+          }
+          var blockRanges = ["00:00–06:00", "06:00–12:00", "12:00–18:00", "18:00–24:00"];
+          ["00h", "06h", "12h", "18h"].forEach(function (blkLabel, blk) {
+            m6h.appendChild(makeEl("div", "heatmap-row-label", blkLabel));
+            cols30.forEach(function (colDb) {
+              var rec30 = g6h.slots[fmtLocalDayKey(colDb) + "#" + blk];
+              var cell30 = makeEl("div", heatLevelClass(rec30 ? rec30.tokens : 0, g6h.max));
+              cell30.setAttribute("title", heatTip(fmtLocalMonthDay(colDb) + ", " + blockRanges[blk], rec30, false));
+              m6h.appendChild(cell30);
+            });
+          });
+          var note30 = [fmtInt(activity.active_days || 0) + " active days"];
+          if (Number(activity.current_streak_days || 0) > 0 || Number(activity.longest_streak_days || 0) > 0) {
+            note30.push("streak " + (activity.current_streak_days || 0) + "d (best " + (activity.longest_streak_days || 0) + "d)");
+          }
+          var pk6h = g6h.peak;
+          var pkBlk = pk6h ? Math.floor(pk6h.dt.getHours() / 6) : 0;
+          return heatCard(
+            "Activity (" + (winSpec || spanDays30 + "d") + " · 6 hours)",
+            note30.join(" · "),
+            m6h,
+            "Tokens per 6-hour block over the last " + spanDays30 + " days",
+            pk6h ? "Peak: " + fmtLocalMonthDay(pk6h.dt) + " " + pad2(pkBlk * 6) + "–" + pad2((pkBlk + 1) * 6) +
+              "h (" + fmtCompact(pk6h.tokens) + " tokens)" : ""
+          );
+        }
+
+        // All Time (and longer windows): daily calendar, one column per week (UTC).
+        if (dailySeries.length === 0) return null;
+        var byDate = {};
+        var maxTokens = 1;
+        for (var i = 0; i < dailySeries.length; i++) {
+          byDate[dailySeries[i].date] = dailySeries[i];
+          if (Number(dailySeries[i].tokens || 0) > maxTokens) maxTokens = Number(dailySeries[i].tokens || 0);
+        }
+        var weeks = (window.innerWidth || 0) >= 640 ? 26 : 12;
+        var totalDays = weeks * 7;
+        var endUtc = Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), endDate.getUTCDate());
+        // Start on a Sunday so each column is one week.
+        var startUtc = endUtc - (totalDays - 1) * 86400000;
+        startUtc -= new Date(startUtc).getUTCDay() * 86400000;
+
+        var grid = makeEl("div", "heatmap-grid");
+        for (var t = startUtc; t <= endUtc; t += 86400000) {
+          var iso = new Date(t).toISOString().slice(0, 10);
+          var rec = byDate[iso];
+          var tok = rec ? Number(rec.tokens || 0) : 0;
+          var tip = iso + " · 0 tokens";
+          if (rec && tok > 0) {
+            tip = iso + " · " + fmtCompact(tok) + " tokens" +
+              (isFiniteNum(rec.cost_usd) ? " · " + fmtUsd(rec.cost_usd, false, "-") : "") +
+              " · " + fmtInt(rec.sessions || 0) + (Number(rec.sessions) === 1 ? " session" : " sessions");
+          }
+          var cell = makeEl("div", heatLevelClass(tok, maxTokens));
+          cell.setAttribute("title", tip);
+          grid.appendChild(cell);
+        }
+        var noteParts = [fmtInt(activity.active_days || 0) + " active days"];
+        if (Number(activity.current_streak_days || 0) > 0 || Number(activity.longest_streak_days || 0) > 0) {
+          noteParts.push("streak " + (activity.current_streak_days || 0) + "d (best " + (activity.longest_streak_days || 0) + "d)");
+        }
+        var peak = activity.peak_day;
+        return heatCard(
+          "Daily Activity (UTC)",
+          noteParts.join(" · "),
+          grid,
+          "Tokens per day over the last " + weeks + " weeks",
+          peak && peak.date ? "Peak: " + peak.date + " (" + fmtCompact(peak.tokens) + " tokens)" : ""
+        );
+      }
+
+      function renderLeaderboardFilters() {
+        var bar = makeEl("div", "filter-bar");
+        var pills = makeEl("div", "pill-group");
+        [["24h", "24h"], ["7d", "7d"], ["30d", "30d"], ["all", "All Time"]].forEach(function (w) {
+          var pill = makeEl("button", "pill" + (state.lbWindow === w[0] ? " active" : ""), w[1]);
+          pill.type = "button";
+          pill.setAttribute("aria-pressed", state.lbWindow === w[0] ? "true" : "false");
+          pill.addEventListener("click", function () {
+            state.lbWindow = w[0];
+            triggerLeaderboardRefresh();
+          });
+          pills.appendChild(pill);
+        });
+        bar.appendChild(pills);
+        return bar;
+      }
+
+      function renderLeaderboardView(report) {
+        elConvChip.hidden = true;
+        var can = canCallTools();
+        if (can) elContent.appendChild(renderLeaderboardFilters());
+        if (!report) {
+          elContent.appendChild(makeEl("div", "empty-state", "Loading leaderboard..."));
+          return;
+        }
+        var totals = report.combined_totals || {};
+        var activity = report.activity || {};
+        var grid = makeEl("div", "kpi-grid");
+        var c1 = makeEl("div", "kpi");
+        c1.appendChild(makeEl("div", "kpi-label", "Total Tokens"));
+        c1.appendChild(makeEl("div", "kpi-value", fmtCompact(totals.total_tokens || 0)));
+        c1.appendChild(makeEl("div", "kpi-sub", fmtInt(totals.calls || 0) + " calls · " + fmtPct(totals.cache_hit_rate || 0) + " cache"));
+        grid.appendChild(c1);
+        var c2 = makeEl("div", "kpi");
+        c2.appendChild(makeEl("div", "kpi-label", "Est. Cost"));
+        c2.appendChild(
+          makeEl("div", "kpi-value", isFiniteNum(totals.cost_usd) ? fmtUsd(totals.cost_usd, Number(totals.unpriced_calls || 0) > 0, "N/A") : "N/A")
+        );
+        c2.appendChild(
+          makeEl(
+            "div",
+            "kpi-sub",
+            isFiniteNum(totals.cache_savings_usd) && Number(totals.cache_savings_usd) > 0
+              ? "saved " + fmtUsd(totals.cache_savings_usd, false, "-") + " via cache"
+              : "API-equivalent USD"
+          )
+        );
+        grid.appendChild(c2);
+        var c3 = makeEl("div", "kpi");
+        c3.appendChild(makeEl("div", "kpi-label", "Sessions"));
+        c3.appendChild(makeEl("div", "kpi-value", fmtInt(report.total_sessions || 0)));
+        c3.appendChild(makeEl("div", "kpi-sub", (report.window && report.window.label) || "All Time"));
+        grid.appendChild(c3);
+        var c4 = makeEl("div", "kpi");
+        c4.appendChild(makeEl("div", "kpi-label", "Active Days"));
+        c4.appendChild(makeEl("div", "kpi-value", fmtInt(activity.active_days || 0)));
+        c4.appendChild(
+          makeEl("div", "kpi-sub", (activity.current_streak_days || 0) + "d streak · best " + (activity.longest_streak_days || 0) + "d")
+        );
+        grid.appendChild(c4);
+        elContent.appendChild(grid);
+
+        var heat = renderHeatmapCard(activity, report.window);
+        if (heat) elContent.appendChild(heat);
+
+        var entries = Array.isArray(report.leaderboard) ? report.leaderboard : [];
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        var hdrLeft = makeEl("div", "card-header-left");
+        hdrLeft.appendChild(makeEl("h2", "card-title", "Top Sessions"));
+        if (can) {
+          var sortSel = document.createElement("select");
+          sortSel.className = "select-ctrl";
+          sortSel.setAttribute("aria-label", "Sort top sessions");
+          [
+            ["tokens", "Sort: Tokens"],
+            ["cost", "Sort: Est. Cost"],
+            ["output", "Sort: Output"],
+            ["calls", "Sort: Calls"],
+            ["cache_savings", "Sort: Cache Saved"],
+            ["speed", "Sort: Speed"],
+            ["recent", "Sort: Recent"]
+          ].forEach(function (pair) {
+            var opt = document.createElement("option");
+            opt.value = pair[0];
+            opt.textContent = pair[1];
+            if (state.lbSort === pair[0]) opt.selected = true;
+            sortSel.appendChild(opt);
+          });
+          sortSel.addEventListener("change", function () {
+            state.lbSort = sortSel.value;
+            triggerLeaderboardRefresh();
+          });
+          hdrLeft.appendChild(sortSel);
+        }
+        hdr.appendChild(hdrLeft);
+        hdr.appendChild(makeEl("span", "card-note", can ? "Click a row to inspect" : "by " + (report.sort_by || "tokens")));
+        card.appendChild(hdr);
+        if (entries.length === 0) {
+          card.appendChild(makeEl("div", "muted-notice", "No conversations with model usage found in this window."));
+        } else {
+          var wrap = makeEl("div", "table-wrap");
+          var table = makeEl("table");
+          var thead = makeEl("thead");
+          var hr = makeEl("tr");
+          // Column index for each sort key that has a column of its own.
+          var sortedCol = { recent: 2, calls: 4, tokens: 5, speed: 7, cost: 8 }[report.sort_by];
+          var markSorted = function (cell, idx) {
+            if (idx === sortedCol) cell.classList.add("sorted-col");
+            return cell;
+          };
+          ["#", "Session", "Last Active", "Model", "Calls", "Tokens", "Cache %", "tok/s", "Est. Cost"].forEach(function (h, idx) {
+            var th = markSorted(makeEl("th", "", idx === sortedCol ? h + " \u25BC" : h), idx);
+            if (idx === sortedCol) th.setAttribute("aria-sort", "descending");
+            hr.appendChild(th);
+          });
+          thead.appendChild(hr);
+          table.appendChild(thead);
+          var tbody = makeEl("tbody");
+          entries.forEach(function (item) {
+            var clickable = can && Boolean(item.conversation_id) && !item.transcript_missing;
+            var tr = makeEl("tr", clickable ? "clickable-row" : "");
+            tr.appendChild(makeEl("td", "", String(item.rank || "-")));
+            var name = item.conversation_name || "(untitled)";
+            var titleTd = makeEl("td", "session-title-cell");
+            titleTd.appendChild(document.createTextNode(name + (item.transcript_missing ? " \u2020" : "")));
+            if (Number(item.subagent_count || 0) > 0) {
+              titleTd.appendChild(makeEl("span", "sub-badge", "(+" + item.subagent_count + " sub)"));
+            }
+            titleTd.setAttribute(
+              "title",
+              name + " · " + (item.conversation_id || "") + (item.source ? " · " + item.source : "") +
+              (item.transcript_missing ? " · transcript deleted" : "")
+            );
+            tr.appendChild(titleTd);
+            tr.appendChild(makeEl("td", "", String(item.last_activity || "-").slice(0, 10)));
+            var mTd = makeEl("td");
+            mTd.appendChild(makeEl("span", "model-code", item.primary_model || "unknown"));
+            tr.appendChild(mTd);
+            var ct = item.combined_totals || {};
+            tr.appendChild(makeEl("td", "", fmtInt(ct.calls || 0)));
+            tr.appendChild(makeEl("td", "", fmtInt(ct.total_tokens || 0)));
+            tr.appendChild(makeEl("td", "", fmtPct(ct.cache_hit_rate || 0)));
+            tr.appendChild(makeEl("td", "", isFiniteNum(item.avg_tps) ? Number(item.avg_tps).toFixed(1) : "-"));
+            tr.appendChild(makeEl("td", "", fmtUsd(ct.cost_usd, Number(ct.unpriced_calls || 0) > 0, "-")));
+            Array.prototype.forEach.call(tr.children, markSorted);
+            if (clickable) {
+              tr.tabIndex = 0;
+              tr.addEventListener("click", function () { drillIntoSession(item.conversation_id, item.conversation_name); });
+              tr.addEventListener("keydown", function (ev) {
+                if (ev.key === "Enter" || ev.key === " ") {
+                  ev.preventDefault();
+                  drillIntoSession(item.conversation_id, item.conversation_name);
+                }
+              });
+            }
+            tbody.appendChild(tr);
+          });
+          table.appendChild(tbody);
+          wrap.appendChild(table);
+          card.appendChild(wrap);
+        }
+        elContent.appendChild(card);
+        elContent.appendChild(renderModelsCard(report, "Combined Models Consumed"));
+      }
+
+      function renderSessionView(report) {
+        if (!report) {
+          elContent.appendChild(makeEl("div", "empty-state", "No session loaded yet. Click Refresh or open Leaderboard."));
+          return;
+        }
+        if (state.drilldown) {
+          var bar = makeEl("div", "back-bar");
+          var cid = report.conversation_id || state.drilldownSessionId || "";
+          var cname = report.conversation_name || (cid && cid === state.drilldownSessionId ? state.drilldownSessionName : "") || "";
+          var label = cname && cid
+            ? 'Inspecting session "' + cname + '" (' + cid + ")"
+            : cname
+              ? 'Inspecting session "' + cname + '"'
+              : "Inspecting session " + (cid || "(unknown)");
+          bar.appendChild(makeEl("span", "back-bar-label", label));
+          var backBtn = makeEl("button", "btn", "\u2190 Back to Leaderboard");
+          backBtn.type = "button";
+          backBtn.addEventListener("click", function () {
+            clearDrilldown();
+            switchView("leaderboard");
+          });
+          bar.appendChild(backBtn);
+          elContent.appendChild(bar);
+        }
+        if (report.conversation_id) {
+          elConvChip.hidden = false;
+          elConvChip.textContent = report.conversation_id;
+          elConvChip.setAttribute("title", report.conversation_id);
+        } else {
+          elConvChip.hidden = true;
+        }
+        if (typeof report.include_subagents === "boolean") {
+          elSubToggle.checked = report.include_subagents;
+        }
+        elContent.appendChild(renderKpiGrid(report));
+        elContent.appendChild(renderModelsCard(report));
+        elContent.appendChild(renderQuotaCard(report.quota));
+        var subCard = renderSubagentsCard(report);
+        if (subCard) elContent.appendChild(subCard);
+      }
+
+      function renderActiveView() {
+        updateRefreshControl();
+        clearChildren(elContent);
+        if (state.activeView === "leaderboard") {
+          renderLeaderboardView(state.lastLeaderboardReport);
+        } else {
+          renderSessionView(state.lastReport);
+        }
+        notifySizeChanged();
+      }
+
+      function renderReport(report) {
+        if (!report || typeof report !== "object") {
+          return;
+        }
+        showBanner("");
+        if (report.mode === "leaderboard") {
+          state.lastLeaderboardReport = report;
+          if (report.window && typeof report.window.spec === "string") state.lbWindow = report.window.spec;
+          if (typeof report.sort_by === "string") state.lbSort = report.sort_by;
+          state.activeView = "leaderboard";
+          if (state.liveEnabled) stopLiveWatch();
+        } else {
+          state.lastReport = report;
+          state.activeView = "session";
+        }
+        renderActiveView();
+        elUpdatedAt.textContent = "Updated " + new Date().toLocaleTimeString();
+      }
+
+      function switchView(view) {
+        if (view !== "session" && view !== "leaderboard") return;
+        if (view !== "session" && state.liveEnabled) stopLiveWatch();
+        state.activeView = view;
+        if (view === "leaderboard") clearDrilldown();
+        showBanner("");
+        renderActiveView();
+        if (view === "leaderboard" && !state.lastLeaderboardReport) triggerLeaderboardRefresh();
+        if (view === "session" && !state.lastReport) triggerRefresh(false, true);
+      }
+
+      function unwrapToolResult(params) {
+        if (!params || typeof params !== "object") return null;
+        if (params.structuredContent || params.isError || Array.isArray(params.content)) {
+          return params;
+        }
+        if (params.result && typeof params.result === "object") {
+          return params.result;
+        }
+        return params;
+      }
+
+      function handleToolResult(params) {
+        state.loading = false;
+        updateRefreshControl();
+
+        var res = unwrapToolResult(params);
+        if (!res) return;
+        if (res.isError) {
+          var errText = "Failed to load token usage.";
+          if (Array.isArray(res.content) && res.content[0] && typeof res.content[0].text === "string") {
+            errText = res.content[0].text;
+          }
+          if (state.liveEnabled) stopLiveWatch();
+          showBanner(errText);
+          return;
+        }
+
+        var report = res.structuredContent || (res._meta && res._meta["token-usage/report"]);
+        if (!report && Array.isArray(res.content) && res.content[0] && typeof res.content[0].text === "string") {
+          try {
+            report = JSON.parse(res.content[0].text);
+          } catch (e) {
+            report = null;
+          }
+        }
+        if (report && typeof report === "object") {
+          renderReport(report);
+        } else {
+          showBanner("The token usage server returned no report.");
+        }
+      }
+
+      function buildRefreshArgs(forceRefreshQuota, includeQuota, overrideCid) {
+        var args = {
+          include_subagents: Boolean(elSubToggle.checked),
+          include_quota: includeQuota !== undefined ? Boolean(includeQuota) : true,
+          force_refresh_quota: Boolean(forceRefreshQuota),
+          // JSON in the text content: some hosts drop structuredContent
+          // and _meta from calls the panel makes, so the report has to travel as text.
+          format: "json"
+        };
+        if (overrideCid) {
+          args.conversation_id = overrideCid;
+        } else if (state.drilldown && state.lastReport && state.lastReport.conversation_id) {
+          args.conversation_id = state.lastReport.conversation_id;
+        } else if (typeof state.toolArgs.conversation_id === "string" && state.toolArgs.conversation_id) {
+          args.conversation_id = state.toolArgs.conversation_id;
+        } else if (state.lastReport && state.lastReport.conversation_id) {
+          args.conversation_id = state.lastReport.conversation_id;
+        }
+        if (!overrideCid && !state.drilldown && typeof state.toolArgs.transcript_path === "string" && state.toolArgs.transcript_path) {
+          args.transcript_path = state.toolArgs.transcript_path;
+        }
+        if (typeof state.toolArgs.app_data_dir === "string" && state.toolArgs.app_data_dir) {
+          args.app_data_dir = state.toolArgs.app_data_dir;
+        }
+        return args;
+      }
+
+      function triggerRefresh(forceRefreshQuota, includeQuota, overrideCid) {
+        if (!canCallTools() || state.loading) {
+          return Promise.resolve();
+        }
+        state.loading = true;
+        updateRefreshControl();
+        if (!state.liveEnabled) showBanner("");
+        return sendRequest("tools/call", {
+          name: TOOL_NAME,
+          arguments: buildRefreshArgs(forceRefreshQuota, includeQuota, overrideCid)
+        }).then(function (result) {
+          handleToolResult(result);
+        }).catch(function (err) {
+          state.loading = false;
+          stopLiveWatch();
+          showBanner("Refresh failed: " + (err && err.message ? err.message : String(err)));
+        });
+      }
+
+      function clearDrilldown() {
+        state.drilldown = false;
+        state.drilldownSessionId = "";
+        state.drilldownSessionName = "";
+      }
+
+      function drillIntoSession(cid, name) {
+        state.drilldown = true;
+        state.drilldownSessionId = cid || "";
+        state.drilldownSessionName = name || "";
+        state.activeView = "session";
+        triggerRefresh(false, false, cid);
+      }
+
+      function triggerLeaderboardRefresh() {
+        if (!canCallTools() || state.loading) return Promise.resolve();
+        state.loading = true;
+        showBanner("");
+        // The desktop host takes a second or two to relay the call: show the
+        // chosen pill and sort now, with the old rows dimmed until the reply.
+        if (state.activeView === "leaderboard" && state.lastLeaderboardReport) renderActiveView();
+        else updateRefreshControl();
+        var args = {
+          window: state.lbWindow,
+          sort_by: state.lbSort,
+          limit: state.lbLimit,
+          include_subagents: Boolean(elSubToggle.checked),
+          include_quota: false,
+          // JSON in the text content: some hosts drop structuredContent
+          // and _meta from calls the panel makes, so the report has to travel as text.
+          format: "json"
+        };
+        if (typeof state.toolArgs.app_data_dir === "string" && state.toolArgs.app_data_dir) {
+          args.app_data_dir = state.toolArgs.app_data_dir;
+        }
+        return sendRequest("tools/call", { name: TOOL_LEADERBOARD, arguments: args }).then(function (result) {
+          handleToolResult(result);
+        }).catch(function (err) {
+          state.loading = false;
+          var shown = state.lastLeaderboardReport;
+          if (shown && shown.window && typeof shown.window.spec === "string") state.lbWindow = shown.window.spec;
+          if (shown && typeof shown.sort_by === "string") state.lbSort = shown.sort_by;
+          if (state.activeView === "leaderboard" && shown) renderActiveView();
+          else updateRefreshControl();
+          showBanner("Leaderboard failed: " + (err && err.message ? err.message : String(err)));
+        });
+      }
+
+      function emitSizeNow() {
+        state.resizeRaf = 0;
+        var rect = document.body && document.body.getBoundingClientRect ? document.body.getBoundingClientRect() : null;
+        var width = rect ? Math.ceil(rect.width) : 0;
+        var height = rect ? Math.ceil(rect.height) : 0;
+        if (width <= 0 && height <= 0) return;
+        if (width === state.lastSize.width && height === state.lastSize.height) return;
+        state.lastSize = { width: width, height: height };
+        sendNotification("ui/notifications/size-changed", { width: width, height: height });
+      }
+
+      function notifySizeChanged() {
+        if (typeof window.requestAnimationFrame === "function") {
+          if (state.resizeRaf) return;
+          state.resizeRaf = window.requestAnimationFrame(emitSizeNow);
+        } else {
+          emitSizeNow();
+        }
+      }
+
+      function handleMessage(event) {
+        if (!event || !window.parent || window.parent === window || event.source !== window.parent) return;
+        if (state.hostOrigin && event.origin !== state.hostOrigin) return;
+        var msg = event.data;
+        if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+        // Response to a request initiated by this app
+        if (msg.id !== undefined && !msg.method) {
+          var pending = state.pending.get(msg.id);
+          if (!pending) return;
+          if (msg.id === state.initRequestId && !state.hostOrigin && event.origin && event.origin !== "null") {
+            state.hostOrigin = event.origin;
+          }
+          state.pending.delete(msg.id);
+          if (msg.error) {
+            pending.reject(new Error(msg.error.message || "RPC error"));
+          } else {
+            pending.resolve(msg.result);
+          }
+          return;
+        }
+
+        // Request from host to app
+        if (msg.id !== undefined && typeof msg.method === "string") {
+          if (msg.method === "ping" || msg.method === "ui/resource-teardown") {
+            postToHost({ jsonrpc: "2.0", id: msg.id, result: {} });
+          } else {
+            postToHost({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: { code: -32601, message: "Method not found: " + msg.method }
+            });
+          }
+          return;
+        }
+
+        // Notification from host to app
+        var method = msg.method;
+        var params = msg.params || {};
+        if (method === "ui/notifications/tool-input") {
+          if (params.arguments && typeof params.arguments === "object") {
+            state.toolArgs = Object.assign({}, state.toolArgs, params.arguments);
+          }
+          if (!state.lastReport && !state.lastLeaderboardReport) {
+            state.loading = true;
+            updateRefreshControl();
+            clearChildren(elContent);
+            elContent.appendChild(makeEl("div", "empty-state", "Loading token usage..."));
+          }
+        } else if (method === "ui/notifications/tool-result") {
+          handleToolResult(params);
+        } else if (method === "ui/notifications/tool-cancelled") {
+          state.loading = false;
+          updateRefreshControl();
+          if (!state.lastReport && !state.lastLeaderboardReport) {
+            clearChildren(elContent);
+            elContent.appendChild(makeEl("div", "empty-state", "Tool call was cancelled."));
+          }
+        } else if (method === "ui/notifications/host-context-changed") {
+          applyHostContext(params);
+        }
+      }
+
+      // Standalone snapshot (token_usage.py --format html): no host to talk to.
+      if (window.__TOKEN_USAGE_REPORT__) {
+        if (!document.documentElement.getAttribute("data-theme") &&
+            window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+        elSubLabel.hidden = true;
+        var snapshot = window.__TOKEN_USAGE_REPORT__;
+        renderReport(snapshot);
+        var stamp = snapshot.mode === "leaderboard"
+          ? (snapshot.window && snapshot.window.until ? "As of " + snapshot.window.until : "")
+          : (snapshot.last_activity ? "Last activity " + snapshot.last_activity : "");
+        elUpdatedAt.textContent = stamp;
+        return;
+      }
+
+      // Register listener before sending ui/initialize so no notification is missed.
+      window.addEventListener("message", handleMessage);
+
+      elRefreshBtn.addEventListener("click", function () {
+        if (state.activeView === "leaderboard") triggerLeaderboardRefresh();
+        else triggerRefresh(true, true);
+      });
+      elTabSession.addEventListener("click", function () {
+        clearDrilldown();
+        switchView("session");
+      });
+      elTabLeaderboard.addEventListener("click", function () { switchView("leaderboard"); });
+      elLiveBtn.addEventListener("click", toggleLiveWatch);
+      elSettingsBtn.addEventListener("click", function () {
+        state.prefsOpen = !state.prefsOpen;
+        state.prefsMessage = "";
+        renderSettingsPanel();
+        if (state.prefsOpen) loadPreferences();
+      });
+
+      elExpandBtn.addEventListener("click", function () {
+        sendRequest("ui/request-display-mode", { mode: "fullscreen" }).then(function (result) {
+          if (result && result.mode) applyHostContext({ displayMode: result.mode });
+        }).catch(function (err) {
+          showBanner("Expand failed: " + (err && err.message ? err.message : String(err)));
+        });
+      });
+
+      elSubToggle.addEventListener("change", function () {
+        if (state.activeView === "leaderboard") triggerLeaderboardRefresh();
+        else triggerRefresh(false, true);
+      });
+
+      if (typeof ResizeObserver === "function" && document.body) {
+        var ro = new ResizeObserver(notifySizeChanged);
+        ro.observe(document.body);
+      }
+
+      window.__TOKEN_USAGE_APP__ = {
+        getState: function () { return state; },
+        refresh: function () {
+          return state.activeView === "leaderboard" ? triggerLeaderboardRefresh() : triggerRefresh(true, true);
+        },
+        renderReport: renderReport,
+        switchView: switchView
+      };
+
+      state.initRequestId = state.nextId;
+      sendRequest("ui/initialize", {
+        protocolVersion: PROTOCOL_VERSION,
+        appInfo: { name: APP_NAME, version: APP_VERSION },
+        appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] }
+      }).then(function (result) {
+        state.initialized = true;
+        if (result && typeof result === "object") {
+          state.hostCapabilities = result.hostCapabilities || {};
+          applyHostContext(result.hostContext || {});
+        }
+        updateRefreshControl();
+        sendNotification("ui/notifications/initialized", {});
+        notifySizeChanged();
+      }).catch(function (err) {
+        showBanner("Initialization error: " + (err && err.message ? err.message : String(err)));
+      });
+    })();
+  </script>
+</body>
+</html>
