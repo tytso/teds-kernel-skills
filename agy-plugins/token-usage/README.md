@@ -9,12 +9,39 @@ in the Antigravity App, and as a pinned **Artifacts-tab side-panel dashboard**
 
 ## Features
 
-- **Interactive side panel (MCP App)**: Serves a self-contained HTML/CSS/JS UI
-  (`ui://token-usage/app.html`, `text/html;profile=mcp-app`) from
-  `scripts/mcp_server.py` with an `aux_pane` entrypoint. Auto-opens when invoked
-  in the Antigravity App, is also openable from the side pane **`+` menu**, and
-  includes a **Subagents** toggle and on-demand **Refresh** button (no
-  background polling).
+- **Interactive side panel & full-page leaderboard (MCP App)**: Serves a
+  self-contained HTML/CSS/JS UI (`ui://token-usage/app.html`,
+  `text/html;profile=mcp-app`) from `scripts/mcp_server.py` with an `aux_pane`
+  entrypoint (**Session | Leaderboard** tab switcher) and a toggleable `global`
+  left-sidebar entrypoint for the full-page Historical Leaderboard. Includes a
+  **Subagents** toggle, an opt-in **Live** watch toggle (no background polling
+  by default), on-demand **Refresh**, and a **⚙** Preferences popover.
+- **Historical cross-session leaderboards**: Ranks all past conversations
+  across `all` (all-time), `<N>d` (`7d`, `30d`, `90d`), `24h`, `5h`, or
+  `weekly` windows by `tokens`, `cost`, `output`, `calls`, `cache_savings`, or
+  `recent`, using an incremental local SQLite index (`scripts/history_index.py`)
+  for sub-50ms warm scans. Includes Active Days / Streak / Peak Day KPIs, a
+  vanilla CSS Grid daily activity heatmap, and click-to-inspect session
+  drill-down.
+- **Generation speed telemetry (tok/s)**: Tracks per-step, per-model, and
+  session-level effective generation speed (`scripts/speed_telemetry.py`) with
+  a 3-tier progressive pipeline:
+  1. **Passive Tier 1 (default, zero overhead)**: Estimates effective tok/s
+     from transcript step timestamps on tool-calling turns (works retroactively
+     across all existing sessions).
+  2. **Opt-in Tier 2 (`hooks.json`, disabled by default)**: Enables
+     millisecond-accurate `PreInvocation` + `Stop` timing (exact `step_index`
+     join, final text-turn coverage, and live in-flight elapsed timer) via the
+     **⚙** Preferences popover or `--set-pref precision_speed_hooks=true`.
+  3. **Tier 3**: Opportunistically reads host `statusLine` streaming speed
+     fields when present and offers an opt-in **Live** watch toggle in the side
+     panel.
+- **Easy preferences & mobile PWA sidebar toggle**: Persistent preferences
+  (`$PLUGIN_DATA/preferences.json`) let you hide the left-sidebar `global`
+  leaderboard icon (`show_sidebar_entrypoint=false` or
+  `TOKEN_USAGE_HIDE_SIDEBAR=1`) to preserve sidebar space on mobile PWA screens
+  while keeping the Leaderboard tab in `aux_pane`, and toggle precision speed
+  hooks (`precision_speed_hooks=true`) with automatic `hooks.json` sync.
 - **Artifacts-tab side-panel fallback**: Supports `format: "artifact"` (rich
   GitHub Flavored Markdown with summary table, Unicode quota progress bars, and
   low-quota `[!WARNING]` alerts) written to
@@ -85,7 +112,16 @@ The plugin registers a read-only stdio MCP server exposing:
     Text output format (`"artifact"` renders the dashboard with Unicode quota
     progress bars and alerts for the Artifacts side pane).
 
-And the UI resource:
+- `get_token_usage_leaderboard`
+  - `window` *(string, default `"all"`)*: `"all"`, `"<N>d"` (`"7d"`, `"30d"`), `"5h"`, `"weekly"`, or positive hours.
+  - `sort_by` *(`"tokens"` | `"cost"` | `"output"` | `"calls"` | `"cache_savings"` | `"recent"`, default `"tokens"`)*: Ranking metric.
+  - `limit` *(integer `1..100`, default `10`)*: Top-N sessions to return.
+  - `include_subagents` *(boolean, default `true`)*: Roll subagents into their parent session.
+  - `include_quota` *(boolean, default `false`)*: Include rolling quota summary.
+  - `use_cache` *(boolean, default `true`)*: Use incremental SQLite index cache.
+  - `format` *(`"markdown"` | `"artifact"` | `"json"` | `"text"`, default `"markdown"`)*: Text output format.
+
+And app-only preference tools (`get_token_usage_preferences`, `update_token_usage_preferences`) plus the UI resource:
 
 - `ui://token-usage/app.html` (`text/html;profile=mcp-app`) — set
   `TOKEN_USAGE_APP_HTML` to point at an alternate file during UI development.
@@ -116,9 +152,20 @@ python3 scripts/token_usage.py --all
 
 # Custom hour window, or current 5-hour / weekly rolling quota bucket
 python3 scripts/token_usage.py --all 48
+python3 scripts/token_usage.py --all 30d
 python3 scripts/token_usage.py --all 5h
 python3 scripts/token_usage.py --all weekly
 python3 scripts/token_usage.py --all --hours 5h --format text
+
+# Historical cross-session leaderboard (all-time or windowed)
+python3 scripts/token_usage.py --leaderboard
+python3 scripts/token_usage.py --leaderboard --top 20 --sort cost --all 30d
+python3 scripts/token_usage.py --leaderboard --format artifact --no-quota
+
+# Inspect or toggle plugin preferences (persisted in $PLUGIN_DATA/preferences.json)
+python3 scripts/token_usage.py --show-prefs
+python3 scripts/token_usage.py --set-pref show_sidebar_entrypoint=false
+python3 scripts/token_usage.py --set-pref precision_speed_hooks=true
 ```
 
 ### 4. Optional `agy` CLI Live Status Line

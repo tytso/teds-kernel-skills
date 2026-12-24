@@ -23,6 +23,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import history_index  # noqa: E402
+import preferences  # noqa: E402
+import speed_telemetry  # noqa: E402
+
 UUID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
     re.IGNORECASE,
@@ -46,6 +54,12 @@ DEFAULT_APP_DATA_SUBDIRS = (
     "antigravity",
     "antigravity-ide",
 )
+
+MAX_TRANSCRIPT_BYTES = 256 * 1024 * 1024  # 256 MiB defensive cap for regular files
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+_CONTROL_CHARS_ALL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+_MD_ESCAPE_RE = re.compile(r"([\\|`\[\]<>*_~$])")
 
 DEFAULT_ALL_HOURS = 24.0
 _ALL_DEFAULT_SENTINEL = "__DEFAULT__"
@@ -756,32 +770,63 @@ def _parse_reset_time(raw_ts: Any, now: datetime) -> Tuple[Optional[str], Option
 
 
 def parse_time_window_spec(raw: Optional[str]) -> Dict[str, Any]:
-    """Parse a CLI time window spec (positive hours, '5h', or 'weekly')."""
+    """Parse a CLI time window spec (positive hours, '<N>d', '5h', 'weekly', or 'all')."""
     if raw is None or raw == _ALL_DEFAULT_SENTINEL:
         return {"mode": "hours", "spec": "24", "hours": DEFAULT_ALL_HOURS}
     if not isinstance(raw, str):
         raise ValueError(
-            f"Invalid time window {raw!r}: expected a positive number of hours, '5h', or 'weekly'."
+            f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
         )
     text = raw.strip()
     if not text:
         raise ValueError(
-            f"Invalid time window {raw!r}: expected a positive number of hours, '5h', or 'weekly'."
+            f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
         )
     lowered = text.lower()
+    if lowered in ("all", "all-time", "alltime", "ever"):
+        return {"mode": "all", "spec": "all", "hours": None}
     if lowered in BUCKET_WINDOW_ALIASES:
         canonical = BUCKET_WINDOW_ALIASES[lowered]
         hours = BUCKET_DURATIONS[canonical].total_seconds() / 3600.0
         return {"mode": canonical, "spec": canonical, "hours": hours}
+    if lowered.endswith("d") and len(lowered) > 1:
+        try:
+            days_val = float(lowered[:-1])
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
+            ) from exc
+        if not math.isfinite(days_val) or days_val <= 0:
+            raise ValueError(
+                f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
+            )
+        return {
+            "mode": "hours",
+            "spec": f"{days_val:g}d",
+            "hours": days_val * 24.0,
+            "days": days_val,
+        }
+    if lowered.endswith("h") and len(lowered) > 1:
+        try:
+            hours_val = float(lowered[:-1])
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
+            ) from exc
+        if not math.isfinite(hours_val) or hours_val <= 0:
+            raise ValueError(
+                f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
+            )
+        return {"mode": "hours", "spec": f"{hours_val:g}h", "hours": hours_val}
     try:
         val = float(text)
     except ValueError as exc:
         raise ValueError(
-            f"Invalid time window {raw!r}: expected a positive number of hours, '5h', or 'weekly'."
+            f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
         ) from exc
     if not math.isfinite(val) or val <= 0:
         raise ValueError(
-            f"Invalid time window {raw!r}: expected a positive number of hours, '5h', or 'weekly'."
+            f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
         )
     return {"mode": "hours", "spec": f"{val:g}", "hours": val}
 
@@ -797,11 +842,34 @@ def resolve_time_window(
     parsed = parse_time_window_spec(spec)
     mode = parsed["mode"]
 
+    if mode == "all":
+        since_dt = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        return (
+            {
+                "spec": "all",
+                "mode": "all",
+                "label": "All Time",
+                "hours": None,
+                "since": None,
+                "until": _format_utc_iso(until_dt),
+                "reset_time": None,
+                "bucket_groups": [],
+                "fallback_reason": None,
+            },
+            since_dt,
+            until_dt,
+        )
+
     if mode == "hours":
         hours = float(parsed["hours"])
         since_dt = until_dt - timedelta(hours=hours)
-        unit = "hour" if hours == 1.0 else "hours"
-        label = f"Last {hours:g} {unit}"
+        if parsed.get("days") is not None:
+            days = float(parsed["days"])
+            d_unit = "day" if days == 1.0 else "days"
+            label = f"Last {days:g} {d_unit}"
+        else:
+            unit = "hour" if hours == 1.0 else "hours"
+            label = f"Last {hours:g} {unit}"
         return (
             {
                 "spec": parsed["spec"],
@@ -1164,6 +1232,149 @@ def _validate_conversation_id(conversation_id: str) -> str:
     return cid
 
 
+def _resolve_home_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolve the user home directory portably across POSIX and Windows."""
+    environ = env if env is not None else os.environ
+    home = environ.get("HOME")
+    if isinstance(home, str) and home.strip():
+        return Path(home.strip())
+    userprofile = environ.get("USERPROFILE")
+    if isinstance(userprofile, str) and userprofile.strip():
+        return Path(userprofile.strip())
+    homedrive = environ.get("HOMEDRIVE")
+    homepath = environ.get("HOMEPATH")
+    if isinstance(homedrive, str) and isinstance(homepath, str) and homedrive.strip() and homepath.strip():
+        return Path(homedrive.strip() + homepath.strip())
+    return Path.home()
+
+
+def _os_app_data_bases(env: Optional[Mapping[str, str]] = None) -> List[Path]:
+    """Return OS-native config/data base directories for dynamic discovery."""
+    environ = env if env is not None else os.environ
+    home = _resolve_home_dir(environ)
+    bases: List[Path] = []
+    if sys.platform == "darwin":
+        bases.append(home / "Library" / "Application Support")
+    elif os.name == "nt":
+        appdata = environ.get("APPDATA")
+        localappdata = environ.get("LOCALAPPDATA")
+        bases.append(Path(appdata.strip()) if isinstance(appdata, str) and appdata.strip() else home / "AppData" / "Roaming")
+        bases.append(Path(localappdata.strip()) if isinstance(localappdata, str) and localappdata.strip() else home / "AppData" / "Local")
+    else:
+        xdg_cfg = environ.get("XDG_CONFIG_HOME")
+        xdg_data = environ.get("XDG_DATA_HOME")
+        bases.append(Path(xdg_cfg.strip()) if isinstance(xdg_cfg, str) and xdg_cfg.strip() else home / ".config")
+        bases.append(Path(xdg_data.strip()) if isinstance(xdg_data, str) and xdg_data.strip() else home / ".local" / "share")
+    return bases
+
+
+def _resolve_within(candidate: Path, root: Path) -> Optional[Path]:
+    """Resolve candidate and return it only if contained within resolved root."""
+    try:
+        resolved_root = root.resolve()
+        resolved_cand = candidate.resolve()
+    except OSError:
+        return None
+    if not resolved_cand.is_relative_to(resolved_root):
+        return None
+    return resolved_cand
+
+
+def _max_transcript_bytes(env: Optional[Mapping[str, str]] = None) -> int:
+    environ = env if env is not None else os.environ
+    raw = environ.get("TOKEN_USAGE_MAX_TRANSCRIPT_BYTES")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            val = int(raw.strip())
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return MAX_TRANSCRIPT_BYTES
+
+
+def allowed_app_data_roots(env: Optional[Mapping[str, str]] = None) -> List[Path]:
+    """Return resolved Antigravity app data roots permitted for MCP tool access."""
+    environ = env if env is not None else os.environ
+    raw_roots: List[Path] = []
+    for entry in _candidate_app_data_dirs(app_data_dir=None, env=environ):
+        raw_roots.append(entry)
+    home = _resolve_home_dir(environ)
+    gemini_dir = home / ".gemini"
+    try:
+        if gemini_dir.is_dir():
+            for child in gemini_dir.iterdir():
+                if child.is_dir() and child.name.lower().startswith("antigravity"):
+                    raw_roots.append(child)
+    except OSError:
+        pass
+    for base in _os_app_data_bases(environ):
+        try:
+            if base.is_dir():
+                for child in base.iterdir():
+                    if child.is_dir() and child.name.lower().startswith("antigravity"):
+                        raw_roots.append(child)
+        except OSError:
+            pass
+    env_tx = environ.get("ANTIGRAVITY_TRANSCRIPT_PATH")
+    if isinstance(env_tx, str) and env_tx.strip() and "\x00" not in env_tx:
+        try:
+            tx_resolved = Path(env_tx.strip()).expanduser().resolve()
+            _, brain_dir = _derive_conversation_id_and_brain(tx_resolved)
+            if brain_dir is not None and brain_dir.name == "brain":
+                raw_roots.append(brain_dir.parent)
+        except OSError:
+            pass
+    extra = environ.get("TOKEN_USAGE_ALLOWED_APP_DATA_DIRS")
+    if isinstance(extra, str) and extra.strip():
+        for part in extra.split(os.pathsep):
+            cleaned = part.strip()
+            if cleaned and "\x00" not in cleaned:
+                raw_roots.append(Path(cleaned).expanduser())
+
+    seen: Set[str] = set()
+    resolved_roots: List[Path] = []
+    for root in raw_roots:
+        try:
+            res = root.expanduser().resolve()
+        except OSError:
+            continue
+        key = os.path.normcase(str(res))
+        if key not in seen:
+            seen.add(key)
+            resolved_roots.append(res)
+    return resolved_roots
+
+
+def is_allowed_app_data_dir(
+    path: Path,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Return True if path resolves to a recognized/allowed Antigravity app data root."""
+    environ = env if env is not None else os.environ
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return False
+    norm = os.path.normcase(str(resolved))
+    for root in allowed_app_data_roots(env=environ):
+        if norm == os.path.normcase(str(root)):
+            return True
+    # Also accept direct children named antigravity* under ~/.gemini or OS app data bases
+    parent_bases: List[Path] = [_resolve_home_dir(environ) / ".gemini"] + _os_app_data_bases(environ)
+    for base in parent_bases:
+        try:
+            base_resolved = base.expanduser().resolve()
+        except OSError:
+            continue
+        if (
+            os.path.normcase(str(resolved.parent)) == os.path.normcase(str(base_resolved))
+            and resolved.name.lower().startswith("antigravity")
+        ):
+            return True
+    return False
+
+
 def _candidate_app_data_dirs(
     app_data_dir: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
@@ -1175,7 +1386,7 @@ def _candidate_app_data_dirs(
     env_dir = environ.get("ANTIGRAVITY_APP_DATA_DIR")
     if env_dir:
         raw.append(env_dir)
-    home = Path(environ.get("HOME") or str(Path.home()))
+    home = _resolve_home_dir(environ)
     gemini_dir = home / ".gemini"
     for subdir in DEFAULT_APP_DATA_SUBDIRS:
         raw.append(str(gemini_dir / subdir))
@@ -1260,7 +1471,10 @@ def _read_annotation_title(
         cid = _validate_conversation_id(conversation_id)
     except ValueError:
         return None
-    ann_path = app_data_dir / "annotations" / f"{cid}.pbtxt"
+    ann_dir = app_data_dir / "annotations"
+    ann_path = _resolve_within(ann_dir / f"{cid}.pbtxt", ann_dir)
+    if ann_path is None:
+        return None
     try:
         if not ann_path.is_file():
             return None
@@ -1278,11 +1492,13 @@ def _load_db_conversation_metadata(
     app_data_dir: Path,
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Read conversation titles and parent links from conversation_summaries.db."""
-    db_path = app_data_dir / "conversation_summaries.db"
+    db_path = _resolve_within(app_data_dir / "conversation_summaries.db", app_data_dir)
+    if db_path is None:
+        return {}, {}
     try:
         if not db_path.is_file():
             return {}, {}
-        base_uri = db_path.resolve().as_uri()
+        base_uri = db_path.as_uri()
     except OSError:
         return {}, {}
 
@@ -1394,8 +1610,9 @@ def resolve_transcript_path(
         for root in app_dirs:
             brain_dir = root / "brain"
             candidate = brain_dir / cid / TRANSCRIPT_SUBPATH
-            if candidate.is_file():
-                return candidate.resolve(), cid, brain_dir.resolve(), "conversation_id"
+            resolved_tx = _resolve_within(candidate, brain_dir)
+            if resolved_tx is not None and resolved_tx.is_file():
+                return resolved_tx, cid, brain_dir.resolve(), "conversation_id"
         searched = ", ".join(str(r / "brain" / cid / TRANSCRIPT_SUBPATH) for r in app_dirs)
         raise FileNotFoundError(
             f"No transcript found for conversation '{cid}'. Searched: {searched}"
@@ -1416,8 +1633,9 @@ def resolve_transcript_path(
         for root in app_dirs:
             brain_dir = root / "brain"
             candidate = brain_dir / cid / TRANSCRIPT_SUBPATH
-            if candidate.is_file():
-                return candidate.resolve(), cid, brain_dir.resolve(), "env_conversation_id"
+            resolved_tx = _resolve_within(candidate, brain_dir)
+            if resolved_tx is not None and resolved_tx.is_file():
+                return resolved_tx, cid, brain_dir.resolve(), "env_conversation_id"
 
     # 5. Fallback: most recently modified transcript across known app data roots
     newest: Optional[Tuple[float, Path, str, Path]] = None
@@ -1426,6 +1644,7 @@ def resolve_transcript_path(
         if not brain_dir.is_dir():
             continue
         try:
+            brain_resolved = brain_dir.resolve()
             entries = list(brain_dir.iterdir())
         except OSError:
             continue
@@ -1434,10 +1653,11 @@ def resolve_transcript_path(
                 continue
             candidate = entry / TRANSCRIPT_SUBPATH
             try:
-                if candidate.is_file():
-                    mtime = candidate.stat().st_mtime
+                resolved_tx = _resolve_within(candidate, brain_resolved)
+                if resolved_tx is not None and resolved_tx.is_file():
+                    mtime = resolved_tx.stat().st_mtime
                     if newest is None or mtime > newest[0]:
-                        newest = (mtime, candidate.resolve(), entry.name, brain_dir.resolve())
+                        newest = (mtime, resolved_tx, entry.name, brain_resolved)
             except OSError:
                 continue
 
@@ -1451,12 +1671,22 @@ def resolve_transcript_path(
     )
 
 
-def _read_jsonl_steps(path: Path) -> Tuple[List[Dict[str, Any]], int]:
+def _read_jsonl_steps(
+    path: Path,
+    max_bytes: Optional[int] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
     """Read JSONL records, deduplicating repeated integer step_index values.
 
     When step_index repeats, the latest record wins while keeping first-seen
     ordering. Blank lines are skipped and malformed/torn lines are counted.
     """
+    cap = _max_transcript_bytes() if max_bytes is None else max_bytes
+    size = path.stat().st_size
+    if size > cap:
+        raise ValueError(
+            f"Transcript file exceeds maximum allowed size ({size:,} > {cap:,} bytes)"
+        )
+
     records: List[Dict[str, Any]] = []
     index_to_pos: Dict[int, int] = {}
     malformed = 0
@@ -1771,11 +2001,16 @@ def _extract_role_from_args(args: Any) -> Optional[str]:
 def _load_full_step_contents(transcript_path: Path, needed_indices: Set[int]) -> Dict[int, str]:
     if not needed_indices:
         return {}
-    full_path = transcript_path.with_name("transcript_full.jsonl")
-    if not full_path.is_file():
+    full_path = _resolve_within(
+        transcript_path.with_name("transcript_full.jsonl"),
+        transcript_path.parent,
+    )
+    if full_path is None or not full_path.is_file():
         return {}
     result: Dict[int, str] = {}
     try:
+        if full_path.stat().st_size > _max_transcript_bytes():
+            return {}
         with full_path.open("r", encoding="utf-8", errors="replace") as fh:
             for raw_line in fh:
                 line = raw_line.strip()
@@ -1899,6 +2134,7 @@ def _parse_steps_usage(
     last_activity_dt: Optional[datetime] = None
     fallback_mtime_dt: Optional[datetime] = None
     fallback_mtime_loaded = False
+    usage_records: List[Dict[str, Any]] = []
 
     for step in steps:
         rec = _extract_usage_record(step)
@@ -1918,6 +2154,7 @@ def _parse_steps_usage(
             continue
         if effective_dt is not None and (last_activity_dt is None or effective_dt > last_activity_dt):
             last_activity_dt = effective_dt
+        usage_records.append(rec)
         model = rec["model"]
         price_dt = effective_dt if effective_dt is not None else default_price_dt
         rate, _ = resolve_model_pricing(
@@ -1953,6 +2190,21 @@ def _parse_steps_usage(
 
     models = [_finalize_model_bucket(buckets[m]) for m in order]
     totals = _totals_from_models(models)
+    speed = speed_telemetry.compute_conversation_speed(
+        steps=steps,
+        usage_records=usage_records,
+        conversation_id=conversation_id,
+        env=env,
+        now=now,
+    )
+    per_model_speed = speed.get("per_model") or {}
+    for m in models:
+        ms = per_model_speed.get(m["model"])
+        if ms:
+            m["avg_tps"] = ms.get("avg_tps")
+            m["median_tps"] = ms.get("median_tps")
+            m["peak_tps"] = ms.get("peak_tps")
+            m["measured_speed_calls"] = ms.get("measured_calls", 0)
     subagent_refs = (
         discover_subagents(path, steps, current_conversation_id=conversation_id)
         if include_subagents
@@ -1969,6 +2221,7 @@ def _parse_steps_usage(
         "last_activity": _format_utc_iso(last_activity_dt) if last_activity_dt else None,
         "models": models,
         "totals": totals,
+        "speed": speed,
         "subagent_refs": subagent_refs,
     }
 
@@ -2175,6 +2428,15 @@ def analyze_conversation(
 
     all_model_lists = [main["models"]] + [s["models"] for s in main["subagents"]]
     combined_models, combined_totals = _aggregate_models(all_model_lists)
+    main_speed = main.get("speed") or {}
+    per_model_speed = main_speed.get("per_model") or {}
+    for cm in combined_models:
+        ms = per_model_speed.get(cm["model"])
+        if ms:
+            cm["avg_tps"] = ms.get("avg_tps")
+            cm["median_tps"] = ms.get("median_tps")
+            cm["peak_tps"] = ms.get("peak_tps")
+            cm["measured_speed_calls"] = ms.get("measured_calls", 0)
     subagent_totals = _totals_from_models(
         _aggregate_models([s["models"] for s in main["subagents"]])[0]
     )
@@ -2220,6 +2482,7 @@ def analyze_conversation(
         "context_window": ctx_info,
         "models": main["models"],
         "totals": main["totals"],
+        "speed": main_speed,
         "subagents": main["subagents"],
         "subagent_totals": subagent_totals,
         "unreadable_subagents": main["unreadable_subagents"],
@@ -2227,6 +2490,38 @@ def analyze_conversation(
         "combined_totals": combined_totals,
         "quota": resolved_quota,
     }
+
+
+def analyze_leaderboard(
+    window_spec: Optional[str] = "all",
+    sort_by: str = "tokens",
+    limit: int = history_index.DEFAULT_LEADERBOARD_LIMIT,
+    app_data_dir: Optional[str] = None,
+    include_subagents: bool = True,
+    include_quota: bool = False,
+    quota_data: Optional[Dict[str, Any]] = None,
+    agy_bin: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    now: Optional[datetime] = None,
+    pricing_file: Optional[str] = None,
+    use_cache: bool = True,
+) -> Dict[str, Any]:
+    """Compute a historical cross-session leaderboard across local conversations."""
+    return history_index.analyze_leaderboard(
+        token_usage_mod=sys.modules[__name__],
+        window_spec=window_spec,
+        sort_by=sort_by,
+        limit=limit,
+        app_data_dir=app_data_dir,
+        include_subagents=include_subagents,
+        include_quota=include_quota,
+        quota_data=quota_data,
+        agy_bin=agy_bin,
+        env=env,
+        now=now,
+        pricing_file=pricing_file,
+        use_cache=use_cache,
+    )
 
 
 def _is_ancestor(
@@ -2301,6 +2596,7 @@ def analyze_all_conversations(
         if not brain_dir.is_dir():
             continue
         try:
+            brain_resolved = brain_dir.resolve()
             entries = list(brain_dir.iterdir())
         except OSError:
             continue
@@ -2313,17 +2609,17 @@ def analyze_all_conversations(
                 continue
             candidate = entry / TRANSCRIPT_SUBPATH
             try:
-                if not candidate.is_file():
+                resolved_tx = _resolve_within(candidate, brain_resolved)
+                if resolved_tx is None or not resolved_tx.is_file():
                     continue
-                stat_res = candidate.stat()
-                resolved_tx = candidate.resolve()
+                stat_res = resolved_tx.stat()
             except OSError:
                 continue
             discovered_by_key[cid_key] = {
                 "key": cid_key,
                 "cid": cid,
                 "tx_path": resolved_tx,
-                "brain_dir": brain_dir.resolve(),
+                "brain_dir": brain_resolved,
                 "app_dir": root,
                 "mtime": stat_res.st_mtime,
             }
@@ -2634,6 +2930,41 @@ def _extract_report_context(
     return used, max_ctx, used_pct, model_str
 
 
+def _strip_control_chars(value: Any, *, preserve_newlines: bool = False) -> str:
+    """Strip C0/C1 control and bidi override chars; optionally collapse whitespace."""
+    text = "" if value is None else str(value)
+    if preserve_newlines:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        return _CONTROL_CHARS_RE.sub("", text)
+    text = _CONTROL_CHARS_ALL_RE.sub(" ", text)
+    return " ".join(text.split())
+
+
+def _md_escape(value: Any) -> str:
+    """Escape untrusted text for safe inline interpolation in Markdown/GFM/KaTeX."""
+    return _MD_ESCAPE_RE.sub(r"\\\1", _strip_control_chars(value))
+
+
+def _md_code(value: Any, *, in_table: bool = True) -> str:
+    """Wrap untrusted text in a CommonMark code span safe for Markdown tables."""
+    clean = _strip_control_chars(value)
+    if in_table:
+        clean = clean.replace("|", "\\|")
+    runs = re.findall(r"`+", clean)
+    fence = "`" * (max((len(r) for r in runs), default=0) + 1)
+    if clean.startswith("`") or clean.endswith("`") or (clean and clean.strip() != clean):
+        return f"{fence} {clean} {fence}"
+    return f"{fence}{clean}{fence}"
+
+
+def _md_code_block(value: Any, lang: str = "text") -> List[str]:
+    """Wrap untrusted multiline text in a fenced block immune to fence breakout."""
+    clean = _strip_control_chars(value, preserve_newlines=True)
+    runs = re.findall(r"`+", clean)
+    fence = "`" * max(3, max((len(r) for r in runs), default=0) + 1)
+    return [f"{fence}{lang}", clean, fence]
+
+
 def _format_context_window_summary(
     report: Mapping[str, Any],
     markdown: bool = True,
@@ -2644,15 +2975,15 @@ def _format_context_window_summary(
         pct = used_pct if used_pct is not None else round((used / max_ctx) * 100.0, 1)
         if markdown and include_bar:
             bar = f"`{_progress_bar(pct)}`"
-            model_part = f" (`{model}`)" if model else ""
+            model_part = f" ({_md_code(model)})" if model else ""
             return f"**{used:,} / {max_ctx:,}** tokens (**{pct:.1f}%** used) {bar}{model_part}"
         if markdown:
-            model_part = f", `{model}`" if model else ""
+            model_part = f", {_md_code(model, in_table=False)}" if model else ""
             return f"{used:,} / {max_ctx:,} tokens ({pct:.1f}% used{model_part})"
         model_part = f", {model}" if model else ""
         return f"{used:,} / {max_ctx:,} tokens ({pct:.1f}% used{model_part})"
     if markdown:
-        return f"{used:,} tokens" + (f" (`{model}`)" if model else "")
+        return f"{used:,} tokens" + (f" ({_md_code(model)})" if model else "")
     return f"{used:,} tokens" + (f" ({model})" if model else "")
 
 
@@ -2663,6 +2994,48 @@ def _progress_bar(percent: float, width: int = 12) -> str:
     return ("█" * filled) + ("░" * (width - filled))
 
 
+def _format_speed_summary(
+    speed: Optional[Mapping[str, Any]],
+    *,
+    markdown: bool = True,
+) -> Optional[str]:
+    if not isinstance(speed, Mapping):
+        return None
+    in_flight = speed.get("in_flight")
+    if not speed.get("available"):
+        if isinstance(in_flight, Mapping) and in_flight.get("active") and in_flight.get("elapsed_s") is not None:
+            el = float(in_flight["elapsed_s"])
+            return f"Generating… ({el:.1f}s elapsed)"
+        return None
+
+    avg_tps = speed.get("weighted_avg_tps")
+    if avg_tps is None:
+        return None
+    latest = speed.get("latest_tps")
+    peak = speed.get("peak_tps")
+    measured = int(speed.get("measured_calls") or 0)
+    total = int(speed.get("total_calls") or 0)
+    src = speed.get("source")
+    src_note = "hook" if src == "hook_telemetry" else ("mixed" if src == "mixed" else "est.")
+
+    details: List[str] = []
+    if latest is not None:
+        details.append(f"latest {float(latest):.1f}")
+    if peak is not None:
+        details.append(f"peak {float(peak):.1f}")
+    if measured > 0 and total > 0:
+        details.append(f"{measured}/{total} steps, {src_note}")
+    else:
+        details.append(src_note)
+
+    if isinstance(in_flight, Mapping) and in_flight.get("active") and in_flight.get("elapsed_s") is not None:
+        details.append(f"in-flight {float(in_flight['elapsed_s']):.1f}s")
+
+    detail_str = f" ({'; '.join(details)})" if details else ""
+    val_str = f"{float(avg_tps):.1f} tok/s"
+    return f"**{val_str}** avg{detail_str}" if markdown else f"{val_str} avg{detail_str}"
+
+
 def _model_table_rows(
     models: List[Dict[str, Any]],
     totals: Dict[str, Any],
@@ -2671,13 +3044,17 @@ def _model_table_rows(
     *,
     escape_dollar: bool = False,
 ) -> Tuple[List[str], List[List[str]]]:
+    show_speed = any(m.get("avg_tps") is not None for m in models)
     headers = ["Model", "Calls", "Input (Uncached)", "Cache Read"]
     if show_cache_write:
         headers.append("Cache Write")
     headers.extend(["Output"])
     if show_thinking:
         headers.append("Thinking*")
-    headers.extend(["Total Tokens", "Cache Hit %", "Est. Cost"])
+    headers.extend(["Total Tokens", "Cache Hit %"])
+    if show_speed:
+        headers.append("Avg tok/s")
+    headers.append("Est. Cost")
 
     rows: List[List[str]] = []
     for m in models:
@@ -2699,7 +3076,11 @@ def _model_table_rows(
             escape_dollar=escape_dollar,
             unknown="-",
         )
-        row.extend([f"{m['total_tokens']:,}", f"{m['cache_hit_rate']:.1f}%", m_cost])
+        row.extend([f"{m['total_tokens']:,}", f"{m['cache_hit_rate']:.1f}%"])
+        if show_speed:
+            avg_tps = m.get("avg_tps")
+            row.append(f"{float(avg_tps):.1f}" if avg_tps is not None else "-")
+        row.append(m_cost)
         rows.append(row)
 
     total_row = [
@@ -2720,7 +3101,10 @@ def _model_table_rows(
         escape_dollar=escape_dollar,
         unknown="-",
     )
-    total_row.extend([f"{totals['total_tokens']:,}", f"{totals['cache_hit_rate']:.1f}%", t_cost])
+    total_row.extend([f"{totals['total_tokens']:,}", f"{totals['cache_hit_rate']:.1f}%"])
+    if show_speed:
+        total_row.append("-")
+    total_row.append(t_cost)
     rows.append(total_row)
     return headers, rows
 
@@ -2747,7 +3131,7 @@ def _append_markdown_model_table(
         if is_total:
             formatted = [f"**{cell}**" for cell in row]
         else:
-            formatted = [f"`{row[0]}`"] + row[1:]
+            formatted = [_md_code(row[0])] + row[1:]
         lines.append("| " + " | ".join(formatted) + " |")
     if show_thinking:
         lines.append("")
@@ -2758,7 +3142,7 @@ def _append_markdown_model_table(
     if unpriced_calls > 0:
         unpriced_models = _unpriced_models_list(models, totals)
         models_md = (
-            ", ".join(f"`{m}`" for m in unpriced_models)
+            ", ".join(_md_code(m, in_table=False) for m in unpriced_models)
             if unpriced_models
             else "unknown"
         )
@@ -2804,8 +3188,8 @@ def _append_markdown_subagents(
             ]
         )
         for sub in subagents:
-            sub_models = ", ".join(f"`{m['model']}`" for m in sub["models"]) or "none"
-            role = sub.get("role") or "-"
+            sub_models = ", ".join(_md_code(m["model"]) for m in sub["models"]) or "none"
+            role = _md_escape(sub.get("role") or "-")
             s_totals = sub["totals"]
             s_cost = format_cost_usd(
                 s_totals.get("cost_usd"),
@@ -2814,16 +3198,17 @@ def _append_markdown_subagents(
                 unknown="-",
             )
             lines.append(
-                f"| `{sub['conversation_id']}` | {role} | {sub_models} | "
+                f"| {_md_code(sub['conversation_id'])} | {role} | {sub_models} | "
                 f"{s_totals['calls']:,} | {s_totals['total_tokens']:,} | {s_cost} |"
             )
 
     if unreadable:
         lines.extend(["", f"{heading_prefix} Inaccessible Subagents", ""])
         for entry in unreadable:
-            role_part = f" ({entry['role']})" if entry.get("role") else ""
+            role_part = f" ({_md_escape(entry['role'])})" if entry.get("role") else ""
             lines.append(
-                f"- `{entry['conversation_id']}`{role_part}: {entry.get('error', 'unreadable')}"
+                f"- {_md_code(entry['conversation_id'], in_table=False)}{role_part}: "
+                f"{_md_escape(entry.get('error', 'unreadable'))}"
             )
 
 
@@ -2841,26 +3226,23 @@ def _append_markdown_quota(
         lines.append("| --- | --- | ---: | ---: | --- |")
         has_bucket = False
         for group in groups:
-            gname = group.get("name") or "Quota"
+            gname = _md_escape(group.get("name") or "Quota")
             for bucket in group.get("buckets") or []:
                 has_bucket = True
-                wlabel = bucket.get("window_label") or bucket.get("name") or "Quota"
+                wlabel = _md_escape(bucket.get("window_label") or bucket.get("name") or "Quota")
                 pct = f"{float(bucket.get('remaining_percent', 0.0)):.1f}%"
-                resets_in = bucket.get("resets_in") or "-"
+                resets_in = _md_escape(bucket.get("resets_in") or "-")
                 reset_time = bucket.get("reset_time") or "-"
+                reset_cell = _md_code(reset_time) if reset_time != "-" else "-"
                 lines.append(
-                    f"| {gname} | {wlabel} | {pct} | {resets_in} | `{reset_time}` |"
-                    if reset_time != "-"
-                    else f"| {gname} | {wlabel} | {pct} | {resets_in} | - |"
+                    f"| {gname} | {wlabel} | {pct} | {resets_in} | {reset_cell} |"
                 )
         if not has_bucket and quota.get("summary_text"):
-            lines.append(f"> {quota['summary_text']}")
+            lines.extend(_md_code_block(quota["summary_text"]))
     elif quota.get("available") and quota.get("summary_text"):
-        lines.append("```text")
-        lines.append(quota["summary_text"])
-        lines.append("```")
+        lines.extend(_md_code_block(quota["summary_text"]))
     else:
-        err = quota.get("error") or "unavailable"
+        err = _md_escape(quota.get("error") or "unavailable")
         lines.append(f"_Quota unavailable: {err}_")
 
 
@@ -2877,25 +3259,25 @@ def _append_artifact_quota(
         lines.append("| --- | --- | ---: | :---: | ---: | --- |")
         has_bucket = False
         for group in groups:
-            gname = group.get("name") or "Quota"
+            gname = _md_escape(group.get("name") or "Quota")
             for bucket in group.get("buckets") or []:
                 has_bucket = True
-                wlabel = bucket.get("window_label") or bucket.get("name") or "Quota"
+                wlabel = _md_escape(bucket.get("window_label") or bucket.get("name") or "Quota")
                 pct_val = float(bucket.get("remaining_percent", 0.0))
                 pct_str = f"{pct_val:.1f}%"
                 bar = f"`{_progress_bar(pct_val)}`"
-                resets_in = bucket.get("resets_in") or "-"
+                resets_in = _md_escape(bucket.get("resets_in") or "-")
                 reset_time = bucket.get("reset_time") or "-"
-                reset_cell = f"`{reset_time}`" if reset_time != "-" else "-"
+                reset_cell = _md_code(reset_time) if reset_time != "-" else "-"
                 lines.append(
                     f"| {gname} | {wlabel} | {pct_str} | {bar} | {resets_in} | {reset_cell} |"
                 )
         if not has_bucket and quota.get("summary_text"):
-            lines.extend(["```text", quota["summary_text"], "```"])
+            lines.extend(_md_code_block(quota["summary_text"]))
     elif quota.get("available") and quota.get("summary_text"):
-        lines.extend(["```text", quota["summary_text"], "```"])
+        lines.extend(_md_code_block(quota["summary_text"]))
     else:
-        err = quota.get("error") or "unavailable"
+        err = _md_escape(quota.get("error") or "unavailable")
         lines.append(f"_Quota unavailable: {err}_")
 
 
@@ -2904,12 +3286,12 @@ def _format_low_quota_warnings(quota: Optional[Mapping[str, Any]]) -> List[str]:
     if quota is None or not quota.get("available"):
         return low_buckets
     for group in quota.get("groups") or []:
-        gname = group.get("name") or "Quota"
+        gname = _md_escape(group.get("name") or "Quota")
         for bucket in group.get("buckets") or []:
             pct = float(bucket.get("remaining_percent", 0.0))
             if pct < 20.0:
-                wlabel = bucket.get("window_label") or bucket.get("name") or "Quota"
-                resets_in = bucket.get("resets_in") or "unknown"
+                wlabel = _md_escape(bucket.get("window_label") or bucket.get("name") or "Quota")
+                resets_in = _md_escape(bucket.get("resets_in") or "unknown")
                 low_buckets.append(f"{gname} ({wlabel}: {pct:.1f}%, resets in {resets_in})")
     return low_buckets
 
@@ -2925,13 +3307,13 @@ def _format_window_reset_suffix(window: Mapping[str, Any], markdown: bool = True
             distinct_resets.append((str(bg.get("group") or "Quota"), rt))
     if len(distinct_resets) > 1:
         if markdown:
-            parts = [f"{g}: `{rt}`" for g, rt in distinct_resets]
+            parts = [f"{_md_escape(g)}: {_md_code(rt)}" for g, rt in distinct_resets]
         else:
             parts = [f"{g}: {rt}" for g, rt in distinct_resets]
         return f" (resets: {', '.join(parts)})"
     reset_time = window.get("reset_time")
     if isinstance(reset_time, str) and reset_time:
-        return f" (resets `{reset_time}`)" if markdown else f" (resets {reset_time})"
+        return f" (resets {_md_code(reset_time)})" if markdown else f" (resets {reset_time})"
     return ""
 
 
@@ -3093,12 +3475,12 @@ def format_markdown(report: Mapping[str, Any]) -> str:
     unreadable = report.get("unreadable_subagents") or []
 
     model_names = [m["model"] for m in models]
-    models_label = ", ".join(f"`{name}`" for name in model_names) if model_names else "none recorded"
+    models_label = ", ".join(_md_code(name, in_table=False) for name in model_names) if model_names else "none recorded"
 
     lines: List[str] = [
         "### Conversation Token Usage",
         "",
-        f"- **Conversation ID**: `{conv_id}`",
+        f"- **Conversation ID**: {_md_code(conv_id, in_table=False)}",
     ]
     if resolved_by == "most_recent":
         lines.append(
@@ -3111,9 +3493,12 @@ def format_markdown(report: Mapping[str, Any]) -> str:
             f"- **Models Consumed**: {models_label}",
             f"- **Total Model Calls**: {totals['calls']:,}",
             f"- **Context Window (Main)**: {_format_context_window_summary(report, markdown=True)}",
-            "",
         ]
     )
+    speed_md = _format_speed_summary(report.get("speed"), markdown=True)
+    if speed_md:
+        lines.append(f"- **Generation Speed**: {speed_md}")
+    lines.append("")
 
     _append_markdown_model_table(lines, models, totals)
     _append_markdown_subagents(
@@ -3144,16 +3529,16 @@ def format_all_markdown(report: Mapping[str, Any]) -> str:
     combined_models = report.get("combined_models") or []
     combined_totals = report.get("combined_totals") or _totals_from_models([])
     model_names = [m["model"] for m in combined_models]
-    models_label = ", ".join(f"`{name}`" for name in model_names) if model_names else "none recorded"
+    models_label = ", ".join(_md_code(name, in_table=False) for name in model_names) if model_names else "none recorded"
 
     reset_suffix = _format_window_reset_suffix(window, markdown=True)
     lines: List[str] = [
-        f"## Token Usage Summary ({label})",
+        f"## Token Usage Summary ({_md_escape(label)})",
         "",
-        f"- **Window**: `{window.get('since', '-')}` to `{window.get('until', '-')}`{reset_suffix}",
+        f"- **Window**: {_md_code(window.get('since', '-'), in_table=False)} to {_md_code(window.get('until', '-'), in_table=False)}{reset_suffix}",
     ]
     if window.get("fallback_reason"):
-        lines.append(f"- **Window Note**: {window['fallback_reason']}")
+        lines.append(f"- **Window Note**: {_md_escape(window['fallback_reason'])}")
     lines.extend(
         [
             f"- **Conversations Matched**: {report.get('conversation_count', len(conversations))}",
@@ -3174,13 +3559,13 @@ def format_all_markdown(report: Mapping[str, Any]) -> str:
 
     for conv in conversations:
         conv_id = conv.get("conversation_id") or "unknown"
-        conv_name = conv.get("conversation_name") or "(untitled)"
+        conv_name = _md_escape(conv.get("conversation_name") or "(untitled)")
         conv_models = conv.get("combined_models") or conv.get("models") or []
         conv_totals = conv.get("combined_totals") or conv.get("totals") or _totals_from_models([])
         conv_main_totals = conv.get("totals") or _totals_from_models([])
         conv_model_names = [m["model"] for m in conv_models]
         conv_models_label = (
-            ", ".join(f"`{name}`" for name in conv_model_names)
+            ", ".join(_md_code(name, in_table=False) for name in conv_model_names)
             if conv_model_names
             else "none recorded"
         )
@@ -3189,11 +3574,11 @@ def format_all_markdown(report: Mapping[str, Any]) -> str:
                 "",
                 "---",
                 "",
-                f"### {conv_name} (`{conv_id}`)",
+                f"### {conv_name} ({_md_code(conv_id, in_table=False)})",
                 "",
                 f"- **Conversation Name**: {conv_name}",
-                f"- **Conversation ID**: `{conv_id}`",
-                f"- **Last Activity**: `{conv.get('last_activity') or '-'}`",
+                f"- **Conversation ID**: {_md_code(conv_id, in_table=False)}",
+                f"- **Last Activity**: {_md_code(conv.get('last_activity') or '-', in_table=False)}",
                 f"- **Grand Total Tokens**: **{conv_totals['total_tokens']:,}**",
                 f"- **Estimated Cost (API-equiv.)**: {_format_cost_summary(conv_totals, markdown=True)}",
                 f"- **Models Consumed**: {conv_models_label}",
@@ -3236,7 +3621,7 @@ def format_artifact(report: Mapping[str, Any]) -> str:
     quota = report.get("quota")
 
     model_names = [m["model"] for m in models]
-    models_label = ", ".join(f"`{name}`" for name in model_names) if model_names else "none recorded"
+    models_label = ", ".join(_md_code(name) for name in model_names) if model_names else "none recorded"
     ctx_summary = _format_context_window_summary(report, markdown=True, include_bar=True)
 
     compact_breakdown = (
@@ -3250,15 +3635,18 @@ def format_artifact(report: Mapping[str, Any]) -> str:
         "",
         "| Metric | Value |",
         "| --- | --- |",
-        f"| **Conversation ID** | `{conv_id}` |",
+        f"| **Conversation ID** | {_md_code(conv_id)} |",
         f"| **Grand Total Tokens** | **{totals['total_tokens']:,}** ({compact_breakdown}) |",
         f"| **Estimated Cost** | {_format_cost_summary(totals, markdown=True)} |",
         f"| **Models Consumed** | {models_label} |",
         f"| **Total Model Calls** | {totals['calls']:,} |",
         f"| **Context Window** | {ctx_summary} |",
     ]
+    speed_md = _format_speed_summary(report.get("speed"), markdown=True)
+    if speed_md:
+        lines.append(f"| **Generation Speed** | {speed_md} |")
     if quota and quota.get("fetched_at"):
-        lines.append(f"| **Quota Checked** | `{quota['fetched_at']}` |")
+        lines.append(f"| **Quota Checked** | {_md_code(quota['fetched_at'])} |")
     if resolved_by == "most_recent":
         lines.append(
             "| **Resolution Note** | Fell back to the most recently modified transcript |"
@@ -3314,7 +3702,7 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
     quota = report.get("quota")
 
     model_names = [m["model"] for m in combined_models]
-    models_label = ", ".join(f"`{name}`" for name in model_names) if model_names else "none recorded"
+    models_label = ", ".join(_md_code(name) for name in model_names) if model_names else "none recorded"
     compact_breakdown = (
         f"in {format_compact_tokens(combined_totals['input_tokens'])}"
         f" · cache {format_compact_tokens(combined_totals['cache_read_tokens'])}"
@@ -3323,14 +3711,14 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
     reset_suffix = _format_window_reset_suffix(window, markdown=True)
 
     lines: List[str] = [
-        f"# Token Usage & Quota ({label})",
+        f"# Token Usage & Quota ({_md_escape(label)})",
         "",
         "| Metric | Value |",
         "| --- | --- |",
-        f"| **Window** | `{window.get('since', '-')}` to `{window.get('until', '-')}`{reset_suffix} |",
+        f"| **Window** | {_md_code(window.get('since', '-'))} to {_md_code(window.get('until', '-'))}{reset_suffix} |",
     ]
     if window.get("fallback_reason"):
-        lines.append(f"| **Window Note** | {window['fallback_reason']} |")
+        lines.append(f"| **Window Note** | {_md_escape(window['fallback_reason'])} |")
     lines.extend(
         [
             f"| **Conversations Matched** | {report.get('conversation_count', len(conversations))} |",
@@ -3341,7 +3729,7 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
         ]
     )
     if quota and quota.get("fetched_at"):
-        lines.append(f"| **Quota Checked** | `{quota['fetched_at']}` |")
+        lines.append(f"| **Quota Checked** | {_md_code(quota['fetched_at'])} |")
 
     low_buckets = _format_low_quota_warnings(quota)
     if low_buckets:
@@ -3368,23 +3756,23 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
     else:
         for conv in conversations:
             conv_id = conv.get("conversation_id") or "unknown"
-            conv_name = conv.get("conversation_name") or "(untitled)"
+            conv_name = _md_escape(conv.get("conversation_name") or "(untitled)")
             conv_models = conv.get("combined_models") or conv.get("models") or []
             conv_totals = conv.get("combined_totals") or conv.get("totals") or _totals_from_models([])
             conv_main_totals = conv.get("totals") or _totals_from_models([])
             conv_model_names = [m["model"] for m in conv_models]
             conv_models_label = (
-                ", ".join(f"`{name}`" for name in conv_model_names)
+                ", ".join(_md_code(name, in_table=False) for name in conv_model_names)
                 if conv_model_names
                 else "none recorded"
             )
             lines.extend(
                 [
-                    f"### {conv_name} (`{conv_id}`)",
+                    f"### {conv_name} ({_md_code(conv_id, in_table=False)})",
                     "",
                     f"- **Conversation Name**: {conv_name}",
-                    f"- **Conversation ID**: `{conv_id}`",
-                    f"- **Last Activity**: `{conv.get('last_activity') or '-'}`",
+                    f"- **Conversation ID**: {_md_code(conv_id, in_table=False)}",
+                    f"- **Last Activity**: {_md_code(conv.get('last_activity') or '-', in_table=False)}",
                     f"- **Grand Total Tokens**: **{conv_totals['total_tokens']:,}**",
                     f"- **Estimated Cost**: {_format_cost_summary(conv_totals, markdown=True)}",
                     f"- **Models Consumed**: {conv_models_label}",
@@ -3437,9 +3825,12 @@ def format_text(report: Mapping[str, Any]) -> str:
             f"Estimated Cost  : {_format_cost_summary(totals, markdown=False)}",
             f"Models Consumed : {', '.join(model_names) if model_names else 'none recorded'}",
             f"Context Window  : {_format_context_window_summary(report, markdown=False)}",
-            "",
         ]
     )
+    speed_txt = _format_speed_summary(report.get("speed"), markdown=False)
+    if speed_txt:
+        lines.append(f"Gen Speed       : {speed_txt}")
+    lines.append("")
 
     _append_text_model_table(lines, models, totals)
     _append_text_subagents(
@@ -3535,6 +3926,243 @@ def format_all_json(report: Mapping[str, Any]) -> str:
     return json.dumps(report, indent=2)
 
 
+def _truncate_title(title: str, max_len: int = 44) -> str:
+    clean = " ".join((title or "(untitled)").split())
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip() + "…"
+
+
+def _format_activity_line(activity: Mapping[str, Any], *, markdown: bool = True) -> Optional[str]:
+    active_days = int(activity.get("active_days") or 0)
+    if active_days <= 0:
+        return None
+    cur_streak = int(activity.get("current_streak_days") or 0)
+    long_streak = int(activity.get("longest_streak_days") or 0)
+    peak = activity.get("peak_day")
+    parts = [f"{active_days:,} active {'day' if active_days == 1 else 'days'}"]
+    if cur_streak > 0 or long_streak > 0:
+        parts.append(f"streak {cur_streak}d (best {long_streak}d)")
+    if isinstance(peak, Mapping) and peak.get("date"):
+        p_tok = format_compact_tokens(int(peak.get("tokens") or 0))
+        p_cost = peak.get("cost_usd")
+        p_cost_part = (
+            f" / {format_cost_usd(p_cost, compact=True, escape_dollar=markdown)}"
+            if p_cost is not None
+            else ""
+        )
+        d_str = f"`{peak['date']}`" if markdown else str(peak["date"])
+        parts.append(f"peak {d_str} ({p_tok}{p_cost_part})")
+    return " · ".join(parts)
+
+
+def _append_leaderboard_markdown_table(
+    lines: List[str],
+    entries: List[Dict[str, Any]],
+) -> None:
+    if not entries:
+        lines.append("_No conversations with model usage found in this window._")
+        return
+    lines.append("| # | Session | Last Active | Primary Model | Calls | Total Tokens | Cache % | Est. Cost |")
+    lines.append("| ---: | --- | --- | --- | ---: | ---: | ---: | ---: |")
+    for item in entries:
+        rank = item.get("rank", "-")
+        name = _md_escape(_truncate_title(str(item.get("conversation_name") or "(untitled)"), 42))
+        cid = str(item.get("conversation_id") or "")
+        short_cid = cid[:8] if cid else "-"
+        sub_cnt = int(item.get("subagent_count") or 0)
+        sub_tag = f" (+{sub_cnt} sub)" if sub_cnt > 0 else ""
+        session_cell = f"{name} ({_md_code(short_cid)}){sub_tag}"
+        last_act = str(item.get("last_activity") or "-")
+        date_short = last_act[:10] if len(last_act) >= 10 else last_act
+        p_model = _md_code(item.get("primary_model") or "unknown")
+        tot = item.get("combined_totals") or {}
+        cost_str = format_cost_usd(
+            tot.get("cost_usd"),
+            partial=int(tot.get("unpriced_calls") or 0) > 0,
+            escape_dollar=True,
+            unknown="-",
+        )
+        lines.append(
+            f"| {rank} | {session_cell} | {_md_code(date_short)} | {p_model} | "
+            f"{int(tot.get('calls') or 0):,} | {int(tot.get('total_tokens') or 0):,} | "
+            f"{float(tot.get('cache_hit_rate') or 0.0):.1f}% | {cost_str} |"
+        )
+
+
+def format_leaderboard_markdown(report: Mapping[str, Any]) -> str:
+    """Render a historical cross-session leaderboard as Markdown."""
+    window = report.get("window") or {}
+    label = window.get("label") or "All Time"
+    sort_by = report.get("sort_by") or "tokens"
+    totals = report.get("combined_totals") or _totals_from_models([])
+    models = report.get("combined_models") or []
+    entries = report.get("leaderboard") or []
+    activity = report.get("activity") or {}
+
+    lines: List[str] = [
+        f"## Token Usage Leaderboard ({_md_escape(label)})",
+        "",
+        f"- **Ranked By**: {_md_code(sort_by, in_table=False)} (Top {len(entries)} of {int(report.get('total_sessions') or 0):,} sessions)",
+        f"- **Grand Total Tokens**: **{totals['total_tokens']:,}**",
+        f"- **Estimated Cost (API-equiv.)**: {_format_cost_summary(totals, markdown=True)}",
+        f"- **Total Model Calls**: {totals['calls']:,} ({totals['cache_hit_rate']:.1f}% cache hit)",
+    ]
+    act_line = _format_activity_line(activity, markdown=True)
+    if act_line:
+        lines.append(f"- **Activity**: {act_line}")
+    lines.append("")
+
+    _append_leaderboard_markdown_table(lines, entries)
+    if models:
+        lines.extend(["", "### Combined Models Consumed", ""])
+        _append_markdown_model_table(lines, models, totals)
+    _append_markdown_quota(lines, report.get("quota"), heading="### Rolling Quota Remaining")
+    return "\n".join(lines)
+
+
+def format_leaderboard_artifact(report: Mapping[str, Any]) -> str:
+    """Render a rich GitHub Flavored Markdown leaderboard dashboard for the Artifacts pane."""
+    window = report.get("window") or {}
+    label = window.get("label") or "All Time"
+    sort_by = report.get("sort_by") or "tokens"
+    totals = report.get("combined_totals") or _totals_from_models([])
+    models = report.get("combined_models") or []
+    entries = report.get("leaderboard") or []
+    activity = report.get("activity") or {}
+
+    compact_breakdown = (
+        f"in {format_compact_tokens(totals['input_tokens'])}"
+        f" · cache {format_compact_tokens(totals['cache_read_tokens'])}"
+        f" · out {format_compact_tokens(totals['output_tokens'])}"
+    )
+
+    lines: List[str] = [
+        f"# Token Usage Leaderboard ({_md_escape(label)})",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| **Window** | {_md_escape(label)} |",
+        f"| **Ranked By** | {_md_code(sort_by)} (Top {len(entries)} of {int(report.get('total_sessions') or 0):,} sessions) |",
+        f"| **Grand Total Tokens** | **{totals['total_tokens']:,}** ({compact_breakdown}) |",
+        f"| **Estimated Cost** | {_format_cost_summary(totals, markdown=True)} |",
+        f"| **Total Model Calls** | {totals['calls']:,} ({totals['cache_hit_rate']:.1f}% cache hit) |",
+    ]
+    act_line = _format_activity_line(activity, markdown=True)
+    if act_line:
+        lines.append(f"| **Activity** | {act_line} |")
+
+    lines.extend(["", "## Top Sessions", ""])
+    _append_leaderboard_markdown_table(lines, entries)
+
+    if models:
+        lines.extend(["", "## Combined Models Consumed", ""])
+        _append_markdown_model_table(lines, models, totals)
+
+    _append_artifact_quota(lines, report.get("quota"))
+    return "\n".join(lines)
+
+
+def format_leaderboard_text(report: Mapping[str, Any]) -> str:
+    """Render a historical cross-session leaderboard as aligned plain text."""
+    window = report.get("window") or {}
+    label = window.get("label") or "All Time"
+    sort_by = report.get("sort_by") or "tokens"
+    totals = report.get("combined_totals") or _totals_from_models([])
+    models = report.get("combined_models") or []
+    entries = report.get("leaderboard") or []
+    activity = report.get("activity") or {}
+
+    lines: List[str] = [
+        f"Token Usage Leaderboard ({label})",
+        f"Ranked By       : {sort_by} (Top {len(entries)} of {int(report.get('total_sessions') or 0):,} sessions)",
+        f"Grand Total     : {totals['total_tokens']:,} tokens ({totals['calls']:,} calls)",
+        f"Estimated Cost  : {_format_cost_summary(totals, markdown=False)}",
+    ]
+    act_line = _format_activity_line(activity, markdown=False)
+    if act_line:
+        lines.append(f"Activity        : {act_line}")
+    lines.append("")
+
+    if not entries:
+        lines.append("No conversations with model usage found in this window.")
+    else:
+        headers = ["#", "Session", "Last Active", "Model", "Calls", "Total Tokens", "Cache %", "Est. Cost"]
+        rows: List[List[str]] = []
+        for item in entries:
+            tot = item.get("combined_totals") or {}
+            name = _truncate_title(str(item.get("conversation_name") or "(untitled)"), 34)
+            sub_cnt = int(item.get("subagent_count") or 0)
+            if sub_cnt > 0:
+                name += f" (+{sub_cnt}s)"
+            last_act = str(item.get("last_activity") or "-")[:10]
+            cost_str = format_cost_usd(
+                tot.get("cost_usd"),
+                partial=int(tot.get("unpriced_calls") or 0) > 0,
+                unknown="-",
+            )
+            rows.append([
+                str(item.get("rank", "-")),
+                name,
+                last_act,
+                str(item.get("primary_model") or "unknown"),
+                f"{int(tot.get('calls') or 0):,}",
+                f"{int(tot.get('total_tokens') or 0):,}",
+                f"{float(tot.get('cache_hit_rate') or 0.0):.1f}%",
+                cost_str,
+            ])
+        widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(len(headers))]
+
+        def _fmt_lb_row(cells: List[str]) -> str:
+            parts = [
+                cells[0].rjust(widths[0]),
+                cells[1].ljust(widths[1]),
+                cells[2].ljust(widths[2]),
+                cells[3].ljust(widths[3]),
+                cells[4].rjust(widths[4]),
+                cells[5].rjust(widths[5]),
+                cells[6].rjust(widths[6]),
+                cells[7].rjust(widths[7]),
+            ]
+            return "  ".join(parts)
+
+        lines.append(_fmt_lb_row(headers))
+        lines.append("  ".join("-" * w for w in widths))
+        for r in rows:
+            lines.append(_fmt_lb_row(r))
+
+    if models:
+        lines.extend(["", "Combined Models Consumed"])
+        _append_text_model_table(lines, models, totals)
+    _append_text_quota(lines, report.get("quota"))
+    return "\n".join(lines)
+
+
+def format_leaderboard_json(report: Mapping[str, Any]) -> str:
+    """Render a leaderboard report as pretty-printed JSON."""
+    return json.dumps(report, indent=2)
+
+
+def format_leaderboard_statusline(report: Mapping[str, Any]) -> str:
+    """Render a compact single-line summary for leaderboard mode."""
+    total_sessions = int(report.get("total_sessions") or 0)
+    totals = report.get("combined_totals") or _totals_from_models([])
+    entries = report.get("leaderboard") or []
+    total_str = format_compact_tokens(totals["total_tokens"])
+    cost_val = totals.get("cost_usd")
+    cost_part = (
+        f" | Cost: {format_cost_usd(cost_val, partial=int(totals.get('unpriced_calls') or 0) > 0, compact=True)}"
+        if cost_val is not None
+        else ""
+    )
+    top_part = ""
+    if entries:
+        top = entries[0]
+        top_tok = format_compact_tokens(int((top.get("combined_totals") or {}).get("total_tokens") or 0))
+        top_part = f" | #1: {_truncate_title(str(top.get('conversation_name') or '(untitled)'), 24)} ({top_tok})"
+    return f"Sessions: {total_sessions} | Tokens: {total_str}{cost_part}{top_part}"
+
+
 def format_all_statusline(report: Mapping[str, Any]) -> str:
     """Render a compact single-line summary for multi-conversation usage."""
     count = int(report.get("conversation_count", len(report.get("conversations") or [])))
@@ -3628,6 +4256,7 @@ def format_statusline(
     report: Optional[Mapping[str, Any]],
     fallback_model: Optional[str] = None,
     runtime_context: Optional[Mapping[str, Any]] = None,
+    runtime_speed: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Render a compact single-line summary for the agy CLI status line."""
     rt = runtime_context if isinstance(runtime_context, Mapping) else {}
@@ -3635,11 +4264,15 @@ def format_statusline(
     rt_max = rt.get("max_tokens")
     rt_pct = rt.get("used_percent")
     rt_ctx_str = _format_statusline_ctx(rt_used, rt_max, rt_pct)
+    rt_spd = runtime_speed if isinstance(runtime_speed, Mapping) else {}
+    rt_tps = rt_spd.get("tps")
 
     if not report:
         parts = ["Tokens: 0"]
         if rt_ctx_str:
             parts.append(f"Ctx: {rt_ctx_str}")
+        if rt_tps is not None:
+            parts.append(f"Speed: {float(rt_tps):.0f} tok/s")
         if fallback_model:
             parts.append(f"Model: {fallback_model}")
         return " | ".join(parts)
@@ -3652,6 +4285,8 @@ def format_statusline(
         parts = ["Tokens: 0"]
         if rt_ctx_str:
             parts.append(f"Ctx: {rt_ctx_str}")
+        if rt_tps is not None:
+            parts.append(f"Speed: {float(rt_tps):.0f} tok/s")
         if fallback_model:
             parts.append(f"Model: {fallback_model}")
         return " | ".join(parts)
@@ -3682,13 +4317,23 @@ def format_statusline(
         ctx_str = rt_ctx_str
     ctx_part = f" | Ctx: {ctx_str}" if ctx_str else ""
 
+    speed_part = ""
+    speed_obj = report.get("speed") if isinstance(report.get("speed"), Mapping) else {}
+    in_flight = speed_obj.get("in_flight") if isinstance(speed_obj.get("in_flight"), Mapping) else {}
+    if rt_tps is not None:
+        speed_part = f" | Speed: {float(rt_tps):.0f} tok/s"
+    elif in_flight.get("active") and in_flight.get("elapsed_s") is not None:
+        speed_part = f" | Gen: {float(in_flight['elapsed_s']):.1f}s…"
+    elif speed_obj.get("available") and speed_obj.get("weighted_avg_tps") is not None:
+        speed_part = f" | Speed: {float(speed_obj['weighted_avg_tps']):.0f} tok/s"
+
     model_names = [m["model"] for m in models]
     if not model_names and fallback_model:
         model_names = [fallback_model]
     models_part = ", ".join(model_names) if model_names else "unknown"
     return (
         f"Tokens: {total_str} (in {in_str} | cache {cache_str} | out {out_str})"
-        f"{sub_suffix}{cost_part}{ctx_part} | Models: {models_part}"
+        f"{sub_suffix}{cost_part}{ctx_part}{speed_part} | Models: {models_part}"
     )
 
 
@@ -3755,18 +4400,54 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         nargs="?",
         const=_ALL_DEFAULT_SENTINEL,
         default=None,
-        metavar="HOURS|5h|weekly",
+        metavar="HOURS|Nd|5h|weekly|all",
         help=(
             "Display usage across all conversations active in the last N hours "
-            "(default: 24), or in the current rolling quota bucket ('5h' or 'weekly')."
+            "(default: 24), '<N>d' days, '5h'/'weekly' rolling bucket, or 'all' (all-time)."
         ),
     )
     parser.add_argument(
         "--hours",
-        metavar="HOURS|5h|weekly",
+        metavar="HOURS|Nd|5h|weekly|all",
         help=(
-            "Window for --all: positive number of hours, '5h' (current 5-hour "
-            "rolling bucket), or 'weekly' (current weekly rolling bucket). Implies --all."
+            "Window for --all / --leaderboard: positive hours, '<N>d', '5h', 'weekly', or 'all'."
+        ),
+    )
+    parser.add_argument(
+        "--leaderboard",
+        action="store_true",
+        help="Show a ranked historical cross-session leaderboard (defaults to window 'all').",
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Number of top sessions to show in leaderboard mode (1-100; implies --leaderboard).",
+    )
+    parser.add_argument(
+        "--sort",
+        choices=sorted(history_index.VALID_SORT_BY),
+        default="tokens",
+        help="Leaderboard ranking metric (default: tokens).",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Bypass the incremental SQLite history index cache in leaderboard mode.",
+    )
+    parser.add_argument(
+        "--show-prefs",
+        action="store_true",
+        help="Display current token-usage plugin preferences and hooks.json status.",
+    )
+    parser.add_argument(
+        "--set-pref",
+        action="append",
+        metavar="KEY=VALUE",
+        help=(
+            "Set a plugin preference (e.g., show_sidebar_entrypoint=false or "
+            "precision_speed_hooks=true). May be repeated."
         ),
     )
     parser.add_argument(
@@ -3781,12 +4462,109 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.set_pref:
+        updates: Dict[str, Any] = {}
+        for item in args.set_pref:
+            if "=" not in item:
+                print(
+                    f"Error: Invalid --set-pref {item!r}; expected KEY=VALUE.",
+                    file=sys.stderr,
+                )
+                return 2
+            k, v = item.split("=", 1)
+            updates[k.strip()] = v.strip()
+        try:
+            prefs = preferences.save_preferences(updates)
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if args.format == "json":
+            print(json.dumps(prefs, indent=2))
+        else:
+            print(f"Preferences saved to {prefs['prefs_path']}")
+            print(f"  show_sidebar_entrypoint : {prefs['show_sidebar_entrypoint']}")
+            print(f"  precision_speed_hooks   : {prefs['precision_speed_hooks']}")
+            hs = prefs.get("hooks_sync")
+            if isinstance(hs, Mapping):
+                if hs.get("synced"):
+                    print(f"  hooks.json synced       : {hs['hooks_path']} (enabled={hs['enabled']})")
+                elif hs.get("error"):
+                    print(f"  hooks.json note         : {hs['error']}")
+        return 0
+
+    if args.show_prefs:
+        prefs = preferences.load_preferences()
+        if args.format == "json":
+            print(json.dumps(prefs, indent=2))
+        else:
+            print(f"Preferences file        : {prefs['prefs_path']}")
+            print(f"show_sidebar_entrypoint : {prefs['show_sidebar_entrypoint']}")
+            print(f"precision_speed_hooks   : {prefs['precision_speed_hooks']}")
+            print(f"hooks.json              : {prefs['hooks_path']} (enabled={prefs['hooks_enabled_on_disk']}, writable={prefs['hooks_writable']})")
+            if prefs.get("env_overrides"):
+                print(f"env overrides           : {prefs['env_overrides']}")
+        return 0
+
     if args.max_context_tokens is not None and args.max_context_tokens <= 0:
         print(
             f"Error: --max-context-tokens must be a positive integer, got {args.max_context_tokens}.",
             file=sys.stderr,
         )
         return 2
+
+    leaderboard_mode = bool(args.leaderboard or args.top is not None)
+    if leaderboard_mode:
+        if args.all is not None and args.all != _ALL_DEFAULT_SENTINEL and args.hours is not None:
+            print(
+                "Error: Specify a window with either --all VALUE or --hours VALUE, not both.",
+                file=sys.stderr,
+            )
+            return 2
+        if args.conversation_id or args.transcript_path or args.statusline_stdin:
+            print(
+                "Error: --leaderboard / --top cannot be combined with "
+                "--conversation-id, --transcript-path, or --statusline-stdin.",
+                file=sys.stderr,
+            )
+            return 2
+        if args.hours is not None:
+            lb_window: Optional[str] = args.hours
+        elif args.all is not None and args.all != _ALL_DEFAULT_SENTINEL:
+            lb_window = args.all
+        else:
+            lb_window = "all"
+        lb_limit = args.top if args.top is not None else history_index.DEFAULT_LEADERBOARD_LIMIT
+        include_quota = args.format != "statusline" and not args.no_quota
+        try:
+            report = analyze_leaderboard(
+                window_spec=lb_window,
+                sort_by=args.sort,
+                limit=lb_limit,
+                app_data_dir=args.app_data_dir,
+                include_subagents=not args.no_subagents,
+                include_quota=include_quota,
+                agy_bin=args.agy_bin,
+                pricing_file=args.pricing_file,
+                use_cache=not args.no_cache,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        if args.format == "markdown":
+            print(format_leaderboard_markdown(report))
+        elif args.format == "artifact":
+            print(format_leaderboard_artifact(report))
+        elif args.format == "text":
+            print(format_leaderboard_text(report))
+        elif args.format == "json":
+            print(format_leaderboard_json(report))
+        elif args.format == "statusline":
+            print(format_leaderboard_statusline(report))
+        return 0
 
     all_mode = args.all is not None or args.hours is not None
     if all_mode:
@@ -3839,6 +4617,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     conversation_id = args.conversation_id
     fallback_model: Optional[str] = None
     runtime_ctx: Dict[str, Any] = {"max_tokens": None, "used_percent": None, "used_tokens": None}
+    runtime_spd: Dict[str, Optional[float]] = {"tps": None, "ttft_ms": None}
 
     if args.statusline_stdin:
         raw_stdin = sys.stdin.read().strip()
@@ -3850,6 +4629,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if isinstance(payload, Mapping):
                 fallback_model = _extract_model_from_statusline_payload(payload)
                 runtime_ctx = _extract_context_from_statusline_payload(payload)
+                runtime_spd = speed_telemetry.extract_speed_from_statusline_payload(payload)
                 if not transcript_path and isinstance(payload.get("transcript_path"), str):
                     tx = payload["transcript_path"].strip()
                     if tx:
@@ -3876,6 +4656,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     None,
                     fallback_model=fallback_model,
                     runtime_context=runtime_ctx,
+                    runtime_speed=runtime_spd,
                 )
             )
             return 0
@@ -3884,6 +4665,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 report,
                 fallback_model=fallback_model,
                 runtime_context=runtime_ctx,
+                runtime_speed=runtime_spd,
             )
         )
         return 0

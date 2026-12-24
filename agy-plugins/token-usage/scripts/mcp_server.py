@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Zero-dependency stdio MCP server exposing Antigravity conversation token usage."""
+"""Zero-dependency stdio MCP server exposing Antigravity conversation token usage,
+historical cross-session leaderboards, generation speed telemetry, and preferences.
+"""
 
 from __future__ import annotations
 
@@ -8,18 +10,23 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import history_index  # noqa: E402
+import preferences  # noqa: E402
 import token_usage  # noqa: E402
 
 SERVER_NAME = "token-usage"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 TOOL_NAME = "get_conversation_token_usage"
+LEADERBOARD_TOOL_NAME = "get_token_usage_leaderboard"
+GET_PREFS_TOOL_NAME = "get_token_usage_preferences"
+UPDATE_PREFS_TOOL_NAME = "update_token_usage_preferences"
 APP_URI = "ui://token-usage/app.html"
 APP_MIME_TYPE = "text/html;profile=mcp-app"
 DEFAULT_APP_HTML_PATH = Path(SCRIPT_DIR).resolve().parent / "ui" / "app.html"
@@ -59,13 +66,14 @@ TOOL_DEFINITION: Dict[str, Any] = {
     "description": (
         "Return the total number of tokens consumed (uncached input, cache read, "
         "optional cache write, output, grand total, cache hit rate, current context "
-        "window size, and current model maximum context capacity), estimated "
-        "API-equivalent USD cost (with cache savings and unpriced call tracking), "
-        "every model used by the current Antigravity conversation (optionally including "
-        "spawned subagents), and the remaining 5-hour and weekly rolling quota from "
-        "`agy usage --json`. Pass conversation_id and app_data_dir from <user_information> "
-        "(or transcript_path) for exact scoping. In the Antigravity App, this tool also "
-        "opens/updates the interactive Token Usage side panel."
+        "window size, and current model maximum context capacity), generation speed "
+        "telemetry (effective tok/s across steps and models), estimated API-equivalent "
+        "USD cost (with cache savings and unpriced call tracking), every model used by "
+        "the current Antigravity conversation (optionally including spawned subagents), "
+        "and the remaining 5-hour and weekly rolling quota from `agy usage --json`. "
+        "Pass conversation_id and app_data_dir from <user_information> (or transcript_path) "
+        "for exact scoping. In the Antigravity App, this tool also opens/updates the "
+        "interactive Token Usage side panel."
     ),
     "inputSchema": {
         "type": "object",
@@ -135,6 +143,162 @@ TOOL_DEFINITION: Dict[str, Any] = {
 }
 
 
+def _build_leaderboard_tool_definition(show_sidebar_entrypoint: bool) -> Dict[str, Any]:
+    meta: Dict[str, Any] = {
+        "ui": {"resourceUri": APP_URI},
+    }
+    if show_sidebar_entrypoint:
+        meta["com.google.antigravity/ui"] = {
+            "entrypoints": [
+                {"type": "global", "title": "Token Usage"}
+            ]
+        }
+    return {
+        "name": LEADERBOARD_TOOL_NAME,
+        "description": (
+            "Rank past Antigravity conversations across a time window ('all', '30d', "
+            "'7d', '24h', '5h', 'weekly', or positive hours) by total tokens, estimated "
+            "USD cost, output tokens, model calls, cache savings, or recency. Returns "
+            "historical KPIs (total tokens, cost, active days, streak, peak day, daily "
+            "activity series for heatmap) and the Top-N heaviest sessions using an "
+            "incremental local SQLite index cache."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window": {
+                    "type": "string",
+                    "description": (
+                        "Time window: 'all' (default), '<N>d' (e.g. '7d', '30d', '90d'), "
+                        "'5h', 'weekly', or positive hours (e.g. '24h')."
+                    ),
+                    "default": "all",
+                },
+                "sort_by": {
+                    "type": "string",
+                    "enum": ["tokens", "cost", "output", "calls", "cache_savings", "recent"],
+                    "description": "Metric to rank sessions by (default: tokens).",
+                    "default": "tokens",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": history_index.MAX_LEADERBOARD_LIMIT,
+                    "description": "Number of top sessions to return (1-100, default: 10).",
+                    "default": history_index.DEFAULT_LEADERBOARD_LIMIT,
+                },
+                "app_data_dir": {
+                    "type": "string",
+                    "description": "Optional override for the Antigravity app data directory.",
+                },
+                "include_subagents": {
+                    "type": "boolean",
+                    "description": "Roll spawned subagents into their parent session (default: true).",
+                    "default": True,
+                },
+                "include_quota": {
+                    "type": "boolean",
+                    "description": "Include 5-hour/weekly quota summary (default: false).",
+                    "default": False,
+                },
+                "force_refresh_quota": {
+                    "type": "boolean",
+                    "description": "Bypass the 30s quota cache when include_quota is true.",
+                    "default": False,
+                },
+                "use_cache": {
+                    "type": "boolean",
+                    "description": "Use incremental SQLite history index cache (default: true).",
+                    "default": True,
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["markdown", "artifact", "json", "text"],
+                    "description": "Text presentation format for the tool result (default: markdown).",
+                    "default": "markdown",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "_meta": meta,
+    }
+
+
+GET_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
+    "name": GET_PREFS_TOOL_NAME,
+    "description": "Return current token-usage plugin preferences and hooks.json status.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    },
+    "annotations": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "_meta": {
+        "ui": {"visibility": ["app"]},
+    },
+}
+
+UPDATE_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
+    "name": UPDATE_PREFS_TOOL_NAME,
+    "description": (
+        "Update persistent token-usage plugin preferences (show_sidebar_entrypoint, "
+        "precision_speed_hooks) and sync hooks.json."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "show_sidebar_entrypoint": {
+                "type": "boolean",
+                "description": (
+                    "Show or hide the full-page Token Usage Leaderboard icon in the left "
+                    "sidebar (hide to save space on mobile PWA screens)."
+                ),
+            },
+            "precision_speed_hooks": {
+                "type": "boolean",
+                "description": (
+                    "Enable or disable PreInvocation/Stop hooks in hooks.json for "
+                    "millisecond speed telemetry, final-turn coverage, and in-flight timer."
+                ),
+            },
+        },
+        "additionalProperties": False,
+    },
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "_meta": {
+        "ui": {"visibility": ["app"]},
+    },
+}
+
+
+def _build_tools_list() -> List[Dict[str, Any]]:
+    prefs = preferences.load_preferences()
+    return [
+        TOOL_DEFINITION,
+        _build_leaderboard_tool_definition(
+            show_sidebar_entrypoint=bool(prefs.get("show_sidebar_entrypoint", True))
+        ),
+        GET_PREFS_TOOL_DEFINITION,
+        UPDATE_PREFS_TOOL_DEFINITION,
+    ]
+
+
 def _jsonrpc_result(req_id: Any, result: Any) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
@@ -154,17 +318,62 @@ def _tool_error(message: str) -> Dict[str, Any]:
     }
 
 
-def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
-    name = params.get("name")
-    if name != TOOL_NAME:
-        return _tool_error(f"Unknown tool: {name!r}")
+def _validate_mcp_app_data_dir(raw_dir: str) -> str:
+    if not raw_dir or "\x00" in raw_dir:
+        raise ValueError("app_data_dir must be a non-empty path without NUL bytes.")
+    candidate = Path(raw_dir).expanduser()
+    if not token_usage.is_allowed_app_data_dir(candidate):
+        raise ValueError(
+            "app_data_dir is not a recognized Antigravity app data directory. "
+            "Set ANTIGRAVITY_APP_DATA_DIR or TOKEN_USAGE_ALLOWED_APP_DATA_DIRS "
+            "in the MCP server environment to allow a custom directory."
+        )
+    return str(candidate.resolve())
 
-    arguments = params.get("arguments")
-    if arguments is None:
-        arguments = {}
-    if not isinstance(arguments, Mapping):
-        return _tool_error("Tool arguments must be a JSON object.")
 
+def _validate_mcp_transcript_path(
+    raw_path: str,
+    validated_app_dir: Optional[str] = None,
+) -> str:
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError("transcript_path must be a non-empty path without NUL bytes.")
+    try:
+        resolved = Path(raw_path).expanduser().resolve()
+    except OSError:
+        raise ValueError("transcript_path is not a permitted Antigravity transcript path.")
+
+    if resolved.name not in ("transcript.jsonl", "transcript_full.jsonl"):
+        raise ValueError(
+            "transcript_path must point to a transcript.jsonl or transcript_full.jsonl file "
+            "inside an allowed Antigravity brain directory."
+        )
+
+    cid, brain_dir = token_usage._derive_conversation_id_and_brain(resolved)
+    if cid is None or brain_dir is None or brain_dir.name != "brain":
+        raise ValueError(
+            "transcript_path must follow the Antigravity layout "
+            "<app_data_dir>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl."
+        )
+
+    token_usage._validate_conversation_id(cid)
+    brain_resolved = brain_dir.resolve()
+    if not resolved.is_relative_to(brain_resolved):
+        raise ValueError("transcript_path escapes its brain directory.")
+
+    app_root = brain_resolved.parent
+    if not token_usage.is_allowed_app_data_dir(app_root):
+        raise ValueError(
+            "transcript_path must be located under a recognized Antigravity app data directory. "
+            "Set ANTIGRAVITY_APP_DATA_DIR or TOKEN_USAGE_ALLOWED_APP_DATA_DIRS "
+            "in the MCP server environment to allow a custom directory."
+        )
+    if validated_app_dir is not None:
+        if os.path.normcase(str(app_root)) != os.path.normcase(str(Path(validated_app_dir).resolve())):
+            raise ValueError("transcript_path does not reside inside the specified app_data_dir.")
+    return str(resolved)
+
+
+def _handle_conversation_tool(arguments: Mapping[str, Any]) -> Dict[str, Any]:
     allowed_keys = {
         "conversation_id",
         "transcript_path",
@@ -201,13 +410,25 @@ def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
     if fmt not in ("markdown", "artifact", "json", "text"):
         return _tool_error("format must be one of: markdown, artifact, json, text.")
 
+    validated_app_dir: Optional[str] = None
+    validated_tx_path: Optional[str] = None
+    try:
+        if app_data_dir:
+            validated_app_dir = _validate_mcp_app_data_dir(app_data_dir)
+        if tx_path:
+            validated_tx_path = _validate_mcp_transcript_path(
+                tx_path, validated_app_dir=validated_app_dir
+            )
+    except ValueError as exc:
+        return _tool_error(str(exc))
+
     quota_data = _get_quota_cached(force_refresh=force_refresh_quota) if include_quota else None
 
     try:
         report = token_usage.analyze_conversation(
-            transcript_path=tx_path or None,
+            transcript_path=validated_tx_path,
             conversation_id=conv_id or None,
-            app_data_dir=app_data_dir or None,
+            app_data_dir=validated_app_dir,
             include_subagents=include_subagents,
             include_quota=False,
             quota_data=quota_data,
@@ -231,10 +452,173 @@ def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
-    """Process a single JSON-RPC 2.0 message and return a response dict or None."""
+def _handle_leaderboard_tool(arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    allowed_keys = {
+        "window",
+        "sort_by",
+        "limit",
+        "app_data_dir",
+        "include_subagents",
+        "include_quota",
+        "force_refresh_quota",
+        "use_cache",
+        "format",
+    }
+    unknown = sorted(set(arguments.keys()) - allowed_keys)
+    if unknown:
+        return _tool_error(f"Unknown argument(s): {', '.join(unknown)}")
+
+    window = arguments.get("window", "all")
+    sort_by = arguments.get("sort_by", "tokens")
+    limit = arguments.get("limit", history_index.DEFAULT_LEADERBOARD_LIMIT)
+    app_data_dir = arguments.get("app_data_dir")
+    include_subagents = arguments.get("include_subagents", True)
+    include_quota = arguments.get("include_quota", False)
+    force_refresh_quota = arguments.get("force_refresh_quota", False)
+    use_cache = arguments.get("use_cache", True)
+    fmt = arguments.get("format", "markdown")
+
+    if window is not None and not isinstance(window, str):
+        return _tool_error("window must be a string.")
+    if not isinstance(sort_by, str):
+        return _tool_error("sort_by must be a string.")
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return _tool_error("limit must be an integer.")
+    if app_data_dir is not None and not isinstance(app_data_dir, str):
+        return _tool_error("app_data_dir must be a string.")
+    if not isinstance(include_subagents, bool):
+        return _tool_error("include_subagents must be a boolean.")
+    if not isinstance(include_quota, bool):
+        return _tool_error("include_quota must be a boolean.")
+    if not isinstance(force_refresh_quota, bool):
+        return _tool_error("force_refresh_quota must be a boolean.")
+    if not isinstance(use_cache, bool):
+        return _tool_error("use_cache must be a boolean.")
+    if fmt not in ("markdown", "artifact", "json", "text"):
+        return _tool_error("format must be one of: markdown, artifact, json, text.")
+
+    validated_app_dir: Optional[str] = None
+    if app_data_dir:
+        try:
+            validated_app_dir = _validate_mcp_app_data_dir(app_data_dir)
+        except ValueError as exc:
+            return _tool_error(str(exc))
+
+    quota_data = _get_quota_cached(force_refresh=force_refresh_quota) if include_quota else None
+
+    try:
+        report = token_usage.analyze_leaderboard(
+            window_spec=window or "all",
+            sort_by=sort_by,
+            limit=limit,
+            app_data_dir=validated_app_dir,
+            include_subagents=include_subagents,
+            include_quota=False,
+            quota_data=quota_data,
+            use_cache=use_cache,
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        return _tool_error(str(exc))
+
+    if fmt == "artifact":
+        rendered = token_usage.format_leaderboard_artifact(report)
+    elif fmt == "json":
+        rendered = token_usage.format_leaderboard_json(report)
+    elif fmt == "text":
+        rendered = token_usage.format_leaderboard_text(report)
+    else:
+        rendered = token_usage.format_leaderboard_markdown(report)
+
+    return {
+        "content": [{"type": "text", "text": rendered}],
+        "structuredContent": report,
+        "isError": False,
+    }
+
+
+def _handle_get_prefs_tool(arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    if arguments:
+        unknown = sorted(arguments.keys())
+        return _tool_error(f"Unknown argument(s): {', '.join(unknown)}")
+    prefs = preferences.load_preferences()
+    return {
+        "content": [{"type": "text", "text": json.dumps(prefs, indent=2)}],
+        "structuredContent": prefs,
+        "isError": False,
+    }
+
+
+def _handle_update_prefs_tool(
+    arguments: Mapping[str, Any],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    allowed_keys = set(preferences.ALLOWED_PREF_KEYS)
+    unknown = sorted(set(arguments.keys()) - allowed_keys)
+    if unknown:
+        return _tool_error(f"Unknown argument(s): {', '.join(unknown)}"), []
+
+    before = preferences.load_preferences()
+    updates: Dict[str, bool] = {}
+    for key in allowed_keys:
+        if key in arguments:
+            val = arguments[key]
+            if not isinstance(val, bool):
+                return _tool_error(f"{key} must be a boolean."), []
+            updates[key] = val
+
+    if not updates:
+        return {
+            "content": [{"type": "text", "text": json.dumps(before, indent=2)}],
+            "structuredContent": before,
+            "isError": False,
+        }, []
+
+    try:
+        updated = preferences.save_preferences(updates)
+    except (ValueError, OSError) as exc:
+        return _tool_error(str(exc)), []
+
+    notifications: List[Dict[str, Any]] = []
+    sidebar_changed = before.get("show_sidebar_entrypoint") != updated.get("show_sidebar_entrypoint")
+    updated["sidebar_changed"] = sidebar_changed
+    if sidebar_changed:
+        notifications.append(
+            {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+        )
+
+    return {
+        "content": [{"type": "text", "text": json.dumps(updated, indent=2)}],
+        "structuredContent": updated,
+        "isError": False,
+    }, notifications
+
+
+def _handle_tool_call(
+    params: Mapping[str, Any],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    name = params.get("name")
+    arguments = params.get("arguments")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, Mapping):
+        return _tool_error("Tool arguments must be a JSON object."), []
+
+    if name == TOOL_NAME:
+        return _handle_conversation_tool(arguments), []
+    if name == LEADERBOARD_TOOL_NAME:
+        return _handle_leaderboard_tool(arguments), []
+    if name == GET_PREFS_TOOL_NAME:
+        return _handle_get_prefs_tool(arguments), []
+    if name == UPDATE_PREFS_TOOL_NAME:
+        return _handle_update_prefs_tool(arguments)
+    return _tool_error(f"Unknown tool: {name!r}"), []
+
+
+def handle_message_with_notifications(
+    msg: Any,
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Process a single JSON-RPC 2.0 message, returning (response, notifications)."""
     if not isinstance(msg, dict):
-        return _jsonrpc_error(None, -32600, "Invalid Request: expected JSON object")
+        return _jsonrpc_error(None, -32600, "Invalid Request: expected JSON object"), []
 
     has_id = "id" in msg
     req_id = msg.get("id")
@@ -242,16 +626,16 @@ def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
 
     # Notifications carry no id and must not receive a response.
     if not has_id:
-        return None
+        return None, []
 
     if not isinstance(method, str):
-        return _jsonrpc_error(req_id, -32600, "Invalid Request: missing method string")
+        return _jsonrpc_error(req_id, -32600, "Invalid Request: missing method string"), []
 
     params = msg.get("params")
     if params is None:
         params = {}
     if not isinstance(params, Mapping):
-        return _jsonrpc_error(req_id, -32602, "Invalid params: expected JSON object")
+        return _jsonrpc_error(req_id, -32602, "Invalid params: expected JSON object"), []
 
     if method == "initialize":
         requested_version = params.get("protocolVersion")
@@ -265,7 +649,7 @@ def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
             {
                 "protocolVersion": protocol_version,
                 "capabilities": {
-                    "tools": {"listChanged": False},
+                    "tools": {"listChanged": True},
                     "resources": {"subscribe": False, "listChanged": False},
                 },
                 "serverInfo": {
@@ -273,16 +657,17 @@ def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
                     "version": SERVER_VERSION,
                 },
             },
-        )
+        ), []
 
     if method == "ping":
-        return _jsonrpc_result(req_id, {})
+        return _jsonrpc_result(req_id, {}), []
 
     if method == "tools/list":
-        return _jsonrpc_result(req_id, {"tools": [TOOL_DEFINITION]})
+        return _jsonrpc_result(req_id, {"tools": _build_tools_list()}), []
 
     if method == "tools/call":
-        return _jsonrpc_result(req_id, _handle_tool_call(params))
+        result, notifications = _handle_tool_call(params)
+        return _jsonrpc_result(req_id, result), notifications
 
     if method == "resources/list":
         return _jsonrpc_result(
@@ -293,25 +678,25 @@ def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
                         "uri": APP_URI,
                         "name": "Token Usage Panel",
                         "description": (
-                            "Interactive side panel showing conversation token usage, "
-                            "estimated API-equivalent USD cost and cache savings, "
-                            "models consumed, and 5-hour/weekly rolling quota."
+                            "Interactive dashboard showing conversation token usage, "
+                            "generation speed telemetry, estimated API-equivalent USD "
+                            "cost, historical cross-session leaderboards, and rolling quota."
                         ),
                         "mimeType": APP_MIME_TYPE,
                         "_meta": {"ui": {"prefersBorder": False}},
                     }
                 ]
             },
-        )
+        ), []
 
     if method == "resources/read":
         uri = params.get("uri")
         if uri != APP_URI:
-            return _jsonrpc_error(req_id, -32602, f"Unknown resource URI: {uri!r}")
+            return _jsonrpc_error(req_id, -32602, f"Unknown resource URI: {uri!r}"), []
         try:
             html_text = _read_app_html()
         except OSError as exc:
-            return _jsonrpc_error(req_id, -32603, f"Failed to read UI resource: {exc}")
+            return _jsonrpc_error(req_id, -32603, f"Failed to read UI resource: {exc}"), []
         return _jsonrpc_result(
             req_id,
             {
@@ -324,12 +709,18 @@ def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
                     }
                 ]
             },
-        )
+        ), []
 
     if method == "prompts/list":
-        return _jsonrpc_result(req_id, {"prompts": []})
+        return _jsonrpc_result(req_id, {"prompts": []}), []
 
-    return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
+    return _jsonrpc_error(req_id, -32601, f"Method not found: {method}"), []
+
+
+def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
+    """Process a single JSON-RPC 2.0 message and return a response dict or None."""
+    response, _ = handle_message_with_notifications(msg)
+    return response
 
 
 def _write_message(response: Dict[str, Any]) -> None:
@@ -338,6 +729,11 @@ def _write_message(response: Dict[str, Any]) -> None:
 
 
 def main() -> int:
+    try:
+        preferences.sync_preferences_on_startup()
+    except Exception:
+        pass
+
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -348,7 +744,7 @@ def main() -> int:
             _write_message(_jsonrpc_error(None, -32700, f"Parse error: {exc}"))
             continue
         try:
-            response = handle_message(msg)
+            response, notifications = handle_message_with_notifications(msg)
         except Exception as exc:  # pragma: no cover - defensive loop guard
             print(f"[token-usage mcp] internal error: {exc}", file=sys.stderr)
             req_id = msg.get("id") if isinstance(msg, dict) else None
@@ -357,6 +753,8 @@ def main() -> int:
             continue
         if response is not None:
             _write_message(response)
+        for notif in notifications:
+            _write_message(notif)
     return 0
 
 
