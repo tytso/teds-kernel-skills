@@ -270,6 +270,7 @@
 
     .back-bar {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
@@ -279,6 +280,15 @@
       border-radius: 7px;
       font-size: 12px;
       color: var(--text-info);
+    }
+
+    .back-bar-label {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .back-bar .btn {
+      flex-shrink: 0;
     }
 
     .filter-bar {
@@ -316,10 +326,10 @@
 
     .select-ctrl {
       border: 1px solid var(--border-primary);
-      background: var(--bg-secondary);
+      background: var(--bg-primary);
       color: var(--text-primary);
       border-radius: 6px;
-      padding: 4px 8px;
+      padding: 3px 8px;
       font-size: 12px;
       font-family: inherit;
     }
@@ -407,10 +417,18 @@
 
     .card-header {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
       margin-bottom: 10px;
+    }
+
+    .card-header-left {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
     }
 
     .card-title {
@@ -738,6 +756,8 @@
         lastSessionReport: null,
         lastLeaderboardReport: null,
         drilldownFromLeaderboard: false,
+        drilldownSessionId: "",
+        drilldownSessionName: "",
         lbWindow: "all",
         lbSort: "tokens",
         lbLimit: 10,
@@ -1787,11 +1807,20 @@
         }
         if (state.drilldownFromLeaderboard) {
           var bar = makeEl("div", "back-bar");
-          bar.appendChild(makeEl("span", "", "Inspecting historical session " + (report.conversation_id || "")));
+          var cid = report.conversation_id || state.drilldownSessionId || "";
+          var cname = report.conversation_name || (cid && cid === state.drilldownSessionId ? state.drilldownSessionName : "") || "";
+          var label = cname && cid
+            ? 'Inspecting historical session "' + cname + '" (' + cid + ")"
+            : cname
+              ? 'Inspecting historical session "' + cname + '"'
+              : "Inspecting historical session " + cid;
+          bar.appendChild(makeEl("span", "back-bar-label", label));
           var backBtn = makeEl("button", "btn", "← Back to Leaderboard");
           backBtn.type = "button";
           backBtn.addEventListener("click", function () {
             state.drilldownFromLeaderboard = false;
+            state.drilldownSessionId = "";
+            state.drilldownSessionName = "";
             switchView("leaderboard");
           });
           bar.appendChild(backBtn);
@@ -1837,28 +1866,6 @@
           pills.appendChild(p);
         });
         filterBar.appendChild(pills);
-
-        var sortSel = document.createElement("select");
-        sortSel.className = "select-ctrl";
-        [
-          ["tokens", "Sort: Tokens"],
-          ["cost", "Sort: Est. Cost"],
-          ["output", "Sort: Output"],
-          ["calls", "Sort: Calls"],
-          ["cache_savings", "Sort: Cache Saved"],
-          ["recent", "Sort: Recent"]
-        ].forEach(function (pair) {
-          var opt = document.createElement("option");
-          opt.value = pair[0];
-          opt.textContent = pair[1];
-          if (state.lbSort === pair[0]) opt.selected = true;
-          sortSel.appendChild(opt);
-        });
-        sortSel.addEventListener("change", function () {
-          state.lbSort = sortSel.value;
-          triggerLeaderboardRefresh();
-        });
-        filterBar.appendChild(sortSel);
         elContent.appendChild(filterBar);
 
         if (!report) {
@@ -1906,7 +1913,32 @@
         var entries = Array.isArray(report.leaderboard) ? report.leaderboard : [];
         var lbCard = makeEl("div", "card");
         var lbHdr = makeEl("div", "card-header");
-        lbHdr.appendChild(makeEl("h2", "card-title", "Top Sessions"));
+        var lbHdrLeft = makeEl("div", "card-header-left");
+        lbHdrLeft.appendChild(makeEl("h2", "card-title", "Top Sessions"));
+
+        var sortSel = document.createElement("select");
+        sortSel.className = "select-ctrl";
+        sortSel.setAttribute("aria-label", "Sort top sessions");
+        [
+          ["tokens", "Sort: Tokens"],
+          ["cost", "Sort: Est. Cost"],
+          ["output", "Sort: Output"],
+          ["calls", "Sort: Calls"],
+          ["cache_savings", "Sort: Cache Saved"],
+          ["recent", "Sort: Recent"]
+        ].forEach(function (pair) {
+          var opt = document.createElement("option");
+          opt.value = pair[0];
+          opt.textContent = pair[1];
+          if (state.lbSort === pair[0]) opt.selected = true;
+          sortSel.appendChild(opt);
+        });
+        sortSel.addEventListener("change", function () {
+          state.lbSort = sortSel.value;
+          triggerLeaderboardRefresh();
+        });
+        lbHdrLeft.appendChild(sortSel);
+        lbHdr.appendChild(lbHdrLeft);
         lbHdr.appendChild(makeEl("span", "card-note", "Click a row to inspect"));
         lbCard.appendChild(lbHdr);
 
@@ -1946,7 +1978,7 @@
             tr.appendChild(makeEl("td", "", fmtUsd(ct.cost_usd, Number(ct.unpriced_calls || 0) > 0, "-")));
             if (canCall && item.conversation_id) {
               tr.addEventListener("click", function () {
-                drillIntoSession(item.conversation_id);
+                drillIntoSession(item.conversation_id, item.conversation_name);
               });
             }
             tbody.appendChild(tr);
@@ -1991,6 +2023,8 @@
         state.activeView = view;
         if (view === "leaderboard") {
           state.drilldownFromLeaderboard = false;
+          state.drilldownSessionId = "";
+          state.drilldownSessionName = "";
           renderActiveView();
           if (!state.lastLeaderboardReport) triggerLeaderboardRefresh();
         } else {
@@ -2062,8 +2096,10 @@
         });
       }
 
-      function drillIntoSession(cid) {
+      function drillIntoSession(cid, name) {
         state.drilldownFromLeaderboard = true;
+        state.drilldownSessionId = cid || "";
+        state.drilldownSessionName = name || "";
         state.activeView = "session";
         triggerSessionRefresh(false, false, cid);
       }
