@@ -6,7 +6,7 @@ on:
       - main
     paths:
       - 'agy-plugins/token-usage/**'
-      - '.github/workflows/mirror-token-usage.yml'
+      - '.github/workflows/**'
   workflow_dispatch:
 
 jobs:
@@ -17,10 +17,15 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Push subdirectory to mirror repository
         env:
           MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
         run: |
+          if [ -z "$MIRROR_TOKEN" ]; then
+            echo "Error: MIRROR_TOKEN secret is not set or empty."
+            exit 1
+          fi
           git subtree split --prefix=agy-plugins/token-usage -b token-usage-split
-          git push --force "https://x-access-token:${MIRROR_TOKEN}@github.com" token-usage-split:main
+          git push --force "https://x-access-token:${MIRROR_TOKEN}@github.com/tytso/agy-token-usage.git" token-usage-split:main
