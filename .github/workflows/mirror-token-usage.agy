@@ -1,0 +1,26 @@
+name: Mirror token-usage Plugin
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'agy-plugins/token-usage/**'
+      - '.github/workflows/mirror-token-usage.yml'
+  workflow_dispatch:
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push subdirectory to mirror repository
+        env:
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+        run: |
+          git subtree split --prefix=agy-plugins/token-usage -b token-usage-split
+          git push --force "https://x-access-token:${MIRROR_TOKEN}@github.com" token-usage-split:main
