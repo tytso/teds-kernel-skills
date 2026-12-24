@@ -34,6 +34,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import preferences  # noqa: E402
 import speed_telemetry  # noqa: E402
 
 SCHEMA_VERSION = "1"
@@ -42,9 +43,6 @@ DEFAULT_LEADERBOARD_LIMIT = 10
 MAX_LEADERBOARD_LIMIT = 100
 MAX_HEATMAP_DAYS = 366
 DB_FILENAME = "history_index.sqlite3"
-# Where Claude Code keeps this plugin's data when installed from its
-# marketplace, so CLI runs share the MCP server's index.
-DEFAULT_PLUGIN_DATA_SUBPATH = Path(".claude") / "plugins" / "data" / "token-usage-teds-token-usage"
 
 _SUM_FIELDS: Tuple[str, ...] = (
     "input_tokens",
@@ -73,12 +71,9 @@ def get_index_db_path(env: Optional[Mapping[str, str]] = None) -> Path:
     explicit = (environ.get("TOKEN_USAGE_INDEX_DB") or "").strip()
     if explicit:
         return Path(explicit).expanduser()
-    plugin_data = (environ.get("CLAUDE_PLUGIN_DATA") or "").strip()
-    if plugin_data:
-        return Path(plugin_data).expanduser() / DB_FILENAME
-    home = (environ.get("HOME") or environ.get("USERPROFILE") or "").strip()
-    base = Path(home) if home else Path.home()
-    return base / DEFAULT_PLUGIN_DATA_SUBPATH / DB_FILENAME
+    # $CLAUDE_PLUGIN_DATA, else the directory Claude Code uses for this
+    # plugin, so CLI runs share the MCP server's index.
+    return preferences.get_plugin_data_dir(env=environ) / DB_FILENAME
 
 
 def _create_schema(con: sqlite3.Connection) -> None:

@@ -3930,6 +3930,30 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Build the leaderboard without reading or writing the on-disk history index.",
     )
     parser.add_argument(
+        "--show-prefs",
+        action="store_true",
+        help="Show plugin preferences and whether the status line is installed.",
+    )
+    parser.add_argument(
+        "--set-pref",
+        action="append",
+        metavar="KEY=VALUE",
+        help="Set a plugin preference (statusline=true|false). May be repeated.",
+    )
+    parser.add_argument(
+        "--enable-statusline",
+        action="store_true",
+        help=(
+            "Add this plugin's status line to Claude Code's settings.json, saving "
+            "any status line it replaces."
+        ),
+    )
+    parser.add_argument(
+        "--disable-statusline",
+        action="store_true",
+        help="Remove this plugin's status line, restoring the one it replaced, if any.",
+    )
+    parser.add_argument(
         "--statusline-stdin",
         action="store_true",
         help="Read Claude Code statusLine JSON payload from stdin and emit a single status line.",
@@ -3950,6 +3974,80 @@ def _emit(rendered: str, output: Optional[str]) -> int:
         return 1
     print(path)
     return 0
+
+
+def _print_prefs(prefs: Mapping[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(prefs, indent=2))
+        return
+    print(f"Preferences file : {prefs['prefs_path']}")
+    print(f"statusline       : {prefs['statusline']}")
+    print(
+        f"settings.json    : {prefs['statusline_settings_path']} "
+        f"(installed={prefs['statusline_enabled_on_disk']}, writable={prefs['statusline_writable']})"
+    )
+    current = prefs.get("statusline_command_on_disk")
+    if current and not prefs.get("statusline_enabled_on_disk"):
+        print(f"other statusLine : {_strip_control_chars(current)}")
+    if prefs.get("writes_disabled"):
+        print("writes           : disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE")
+
+
+def _run_preferences(args: argparse.Namespace) -> int:
+    import preferences
+
+    if args.enable_statusline and args.disable_statusline:
+        print("Error: --enable-statusline and --disable-statusline conflict.", file=sys.stderr)
+        return 2
+    as_json = args.format == "json"
+    updates: Dict[str, Any] = {}
+    for item in args.set_pref or []:
+        key, sep, value = item.partition("=")
+        if not sep:
+            print(f"Error: --set-pref expects KEY=VALUE, got {item!r}.", file=sys.stderr)
+            return 2
+        updates[key.strip()] = value.strip()
+    if args.enable_statusline:
+        updates["statusline"] = True
+    elif args.disable_statusline:
+        updates["statusline"] = False
+    if not updates:
+        _print_prefs(preferences.load_preferences(), as_json)
+        return 0
+    try:
+        result = preferences.save_preferences(updates)
+    except PermissionError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    sync = result.get("statusline_sync") or {}
+    if as_json:
+        print(json.dumps(result, indent=2))
+    elif sync:
+        if sync.get("error"):
+            print(f"Error: {sync['error']}", file=sys.stderr)
+            return 1
+        path = sync.get("settings_path")
+        if sync.get("enabled"):
+            verb = "Added" if sync.get("changed") else "Already set:"
+            print(f"{verb} the token-usage status line in {path}")
+            if sync.get("saved_previous"):
+                print("Saved the previous statusLine; --disable-statusline restores it.")
+            print("Claude Code shows it on its next status line refresh or in a new session.")
+        elif not sync.get("changed"):
+            print(f"The token-usage status line is not installed in {path}; nothing changed.")
+        elif sync.get("restored_previous"):
+            print(f"Removed the token-usage status line and restored the previous one in {path}")
+        else:
+            print(f"Removed the token-usage status line from {path}")
+    else:
+        _print_prefs(result, as_json)
+    return 0 if not sync.get("error") else 1
 
 
 def _run_leaderboard(args: argparse.Namespace) -> int:
@@ -4016,6 +4114,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if args.show_prefs or args.set_pref or args.enable_statusline or args.disable_statusline:
+        return _run_preferences(args)
 
     if args.leaderboard:
         return _run_leaderboard(args)

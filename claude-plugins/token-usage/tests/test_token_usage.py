@@ -19,6 +19,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import history_index  # noqa: E402
 import mcp_server  # noqa: E402
+import preferences  # noqa: E402
 import speed_telemetry  # noqa: E402
 import token_usage  # noqa: E402
 
@@ -728,7 +729,7 @@ class TestLeaderboard(unittest.TestCase):
             Path("/x/data") / history_index.DB_FILENAME,
         )
         fallback = history_index.get_index_db_path({"HOME": "/home/u", "CLAUDE_CONFIG_DIR": "/evil"})
-        self.assertEqual(fallback.parent, Path("/home/u") / history_index.DEFAULT_PLUGIN_DATA_SUBPATH)
+        self.assertEqual(fallback.parent, Path("/home/u") / preferences.DEFAULT_PLUGIN_DATA_SUBPATH)
 
         # A symlinked index path is never opened; an in-memory index is used instead.
         target = self.tmp / "elsewhere.sqlite3"
@@ -766,6 +767,108 @@ class TestLeaderboard(unittest.TestCase):
         with mock.patch.dict(os.environ, self.env, clear=False), mock.patch("sys.stderr"):
             self.assertEqual(token_usage.main(["--leaderboard", "--format", "html", "--no-quota"]), 2)
             self.assertEqual(token_usage.main(["--leaderboard", "--sort", "nope", "--no-quota"]), 2)
+
+
+
+class TestPreferencesAndStatusline(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.settings = self.tmp / "claude" / "settings.json"
+        self.env = {
+            "HOME": str(self.tmp),
+            "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"),
+            "CLAUDE_PLUGIN_DATA": str(self.tmp / "data"),
+        }
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _settings(self) -> dict:
+        return json.loads(self.settings.read_text(encoding="utf-8"))
+
+    def test_enable_disable_restores_previous_and_keeps_other_keys(self) -> None:
+        self.settings.parent.mkdir(parents=True)
+        other = {"type": "command", "command": "~/bin/my-status"}
+        self.settings.write_text(json.dumps({"model": "opus", "statusLine": other}), encoding="utf-8")
+        os.chmod(self.settings, 0o644)
+
+        res = preferences.save_preferences({"statusline": True}, env=self.env)
+        self.assertTrue(res["statusline"])
+        self.assertTrue(res["statusline_enabled_on_disk"])
+        data = self._settings()
+        self.assertEqual(data["model"], "opus")
+        self.assertIn("scripts/statusline.py", data["statusLine"]["command"])
+        self.assertEqual(data["statusLine"]["type"], "command")
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o644)
+        self.assertTrue(res["previous_statusline_saved"])
+        self.assertEqual((Path(self.env["CLAUDE_PLUGIN_DATA"]) / "preferences.json").stat().st_mode & 0o777, 0o600)
+
+        # Enabling again is a no-op and keeps the saved status line.
+        again = preferences.save_preferences({"statusline": "on"}, env=self.env)
+        self.assertFalse(again["statusline_sync"]["changed"])
+        self.assertTrue(again["previous_statusline_saved"])
+
+        res = preferences.save_preferences({"statusline": False}, env=self.env)
+        self.assertTrue(res["statusline_sync"]["restored_previous"])
+        self.assertEqual(self._settings(), {"model": "opus", "statusLine": other})
+        self.assertFalse(res["statusline"])
+        self.assertFalse(res["previous_statusline_saved"])
+
+    def test_disable_never_removes_a_foreign_statusline(self) -> None:
+        self.settings.parent.mkdir(parents=True)
+        other = {"statusLine": {"type": "command", "command": "mine"}}
+        self.settings.write_text(json.dumps(other), encoding="utf-8")
+        res = preferences.save_preferences({"statusline": False}, env=self.env)
+        self.assertFalse(res["statusline_sync"]["changed"])
+        self.assertEqual(self._settings(), other)
+
+    def test_enable_creates_settings_and_disable_removes_entry(self) -> None:
+        preferences.save_preferences({"statusline": True}, env=self.env)
+        self.assertIn("statusLine", self._settings())
+        res = preferences.save_preferences({"statusline": False}, env=self.env)
+        self.assertFalse(res["statusline_sync"]["restored_previous"])
+        self.assertEqual(self._settings(), {})
+
+    def test_refusals(self) -> None:
+        with self.assertRaises(ValueError):
+            preferences.save_preferences({"bogus": True}, env=self.env)
+        with self.assertRaises(ValueError):
+            preferences.save_preferences({"statusline": "maybe"}, env=self.env)
+        with self.assertRaises(PermissionError):
+            preferences.save_preferences(
+                {"statusline": True}, env=dict(self.env, TOKEN_USAGE_DISABLE_PREFS_WRITE="1")
+            )
+        self.assertFalse(self.settings.exists())
+
+        real = self.tmp / "real.json"
+        real.write_text("{}", encoding="utf-8")
+        self.settings.parent.mkdir(parents=True)
+        self.settings.symlink_to(real)
+        res = preferences.save_preferences({"statusline": True}, env=self.env)
+        self.assertIn("symlink", res["statusline_sync"]["error"])
+        self.assertFalse(res["statusline"])
+        self.assertEqual(real.read_text(encoding="utf-8"), "{}")
+
+        self.settings.unlink()
+        self.settings.write_text("[1, 2]", encoding="utf-8")
+        res = preferences.save_preferences({"statusline": True}, env=self.env)
+        self.assertIn("JSON object", res["statusline_sync"]["error"])
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), "[1, 2]")
+
+    def test_cli_flags(self) -> None:
+        with mock.patch.dict(os.environ, self.env, clear=False), mock.patch("sys.stdout") as out:
+            self.assertEqual(token_usage.main(["--enable-statusline"]), 0)
+            self.assertIn("statusLine", self._settings())
+            self.assertEqual(token_usage.main(["--show-prefs", "--format", "json"]), 0)
+            self.assertEqual(token_usage.main(["--disable-statusline"]), 0)
+            self.assertNotIn("statusLine", self._settings())
+        printed = "".join(call.args[0] for call in out.write.call_args_list)
+        self.assertIn("Added the token-usage status line", printed)
+        with mock.patch.dict(os.environ, self.env, clear=False), mock.patch("sys.stderr"):
+            self.assertEqual(token_usage.main(["--enable-statusline", "--disable-statusline"]), 2)
+            self.assertEqual(token_usage.main(["--set-pref", "statusline"]), 2)
+            self.assertEqual(token_usage.main(["--set-pref", "nope=1"]), 2)
 
 
 if __name__ == "__main__":

@@ -116,8 +116,10 @@ Sessions that are already open may keep the plugin loaded until they are
 restarted. Uninstalling also deletes the plugin's data directory, including saved
 dashboard HTML files; pass `--keep-data` to `uninstall` to keep it. The plugin
 source directory is not deleted. If you added the optional
-[status line](#4-optional-live-status-line), remove its `statusLine` entry from
-`~/.claude/settings.json` as well.
+[status line](#4-optional-live-status-line), run `token_usage.py --disable-statusline`
+before uninstalling. That removes it and restores any status line it replaced,
+which is saved in the data directory. Otherwise remove its `statusLine` entry
+from `~/.claude/settings.json` by hand.
 
 ### Validate
 
@@ -228,8 +230,26 @@ python3 scripts/token_usage.py --leaderboard --format text --no-quota
 Display live token, estimated cost (`Cost: $0.45`), context window
 (`Ctx: <used>/<max> (<pct>%)`), generation speed (`Speed: 95 tok/s`), and model
 usage in the Claude Code status line
-(does **not** run `/usage` on refresh). Plugins cannot install a status line, so
-add it to `~/.claude/settings.json`:
+(does **not** run `/usage` on refresh). A plugin cannot install a status line
+by itself, so the plugin can add one to your Claude Code settings when you ask.
+Use either of these:
+
+1. **From a terminal**:
+   ```bash
+   python3 /path/to/claude-plugins/token-usage/scripts/token_usage.py --enable-statusline
+   ```
+   `--disable-statusline` removes it again and `--show-prefs` shows the current
+   state.
+2. **By hand**: add the entry shown below to `~/.claude/settings.json`.
+
+Enabling adds a `statusLine` entry to `~/.claude/settings.json`
+(`$CLAUDE_CONFIG_DIR/settings.json` when that is set) and keeps every other
+setting. If you already had a status line, the plugin saves it in its
+`preferences.json`, and disabling restores it. Disabling never removes a status
+line the plugin did not add. `settings.json` is rewritten with 2-space
+indentation. Set `TOKEN_USAGE_DISABLE_PREFS_WRITE=1` to block these writes.
+
+The manual entry:
 
 ```json
 {
