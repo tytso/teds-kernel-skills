@@ -10,6 +10,7 @@ time windows.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -135,7 +136,17 @@ def _pricing_fingerprint(
     env_override = environ.get("TOKEN_USAGE_MODEL_PRICING") or ""
     env_file = environ.get("TOKEN_USAGE_PRICING_FILE") or ""
     if env_override or env_file:
-        return f"{ver}|env:{hash((env_override, env_file))}"
+        h = hashlib.sha256()
+        h.update(env_override.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(env_file.encode("utf-8"))
+        if env_file:
+            try:
+                st = Path(env_file).expanduser().stat()
+                h.update(f"\x00{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
+            except OSError:
+                pass
+        return f"{ver}|sha256:{h.hexdigest()[:16]}"
     return ver
 
 

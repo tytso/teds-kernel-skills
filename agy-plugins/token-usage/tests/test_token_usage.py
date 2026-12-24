@@ -947,6 +947,15 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertEqual([f["conversation_id"] for f in found], [real_sub])
         self.assertEqual(found[0]["role"], "Researcher")
 
+    def test_pricing_fingerprint_is_deterministic_sha256(self) -> None:
+        cat = {"catalog_version": "2026-12"}
+        fp1 = history_index._pricing_fingerprint(cat, env={"TOKEN_USAGE_MODEL_PRICING": '{"m":{"input":1}}'})
+        fp2 = history_index._pricing_fingerprint(cat, env={"TOKEN_USAGE_MODEL_PRICING": '{"m":{"input":1}}'})
+        fp3 = history_index._pricing_fingerprint(cat, env={"TOKEN_USAGE_MODEL_PRICING": '{"m":{"input":2}}'})
+        self.assertEqual(fp1, fp2)
+        self.assertNotEqual(fp1, fp3)
+        self.assertTrue(fp1.startswith("2026-12|sha256:"))
+
     def test_app_html_postmessage_and_css_hardening(self) -> None:
         html_path = SCRIPTS_DIR.parent / "ui" / "app.html"
         content = html_path.read_text(encoding="utf-8")
