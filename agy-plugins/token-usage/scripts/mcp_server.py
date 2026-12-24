@@ -306,7 +306,9 @@ def _build_tools_list() -> List[Dict[str, Any]]:
                 show_sidebar_entrypoint=bool(prefs.get("show_sidebar_entrypoint", True))
             )
         )
-    tools.extend([GET_PREFS_TOOL_DEFINITION, UPDATE_PREFS_TOOL_DEFINITION])
+    tools.append(GET_PREFS_TOOL_DEFINITION)
+    if not _env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE"):
+        tools.append(UPDATE_PREFS_TOOL_DEFINITION)
     return tools
 
 
@@ -581,6 +583,8 @@ def _handle_get_prefs_tool(arguments: Mapping[str, Any]) -> Dict[str, Any]:
 def _handle_update_prefs_tool(
     arguments: Mapping[str, Any],
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    if _env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE"):
+        return _tool_error("Preference writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE."), []
     allowed_keys = set(preferences.ALLOWED_PREF_KEYS)
     unknown = sorted(set(arguments.keys()) - allowed_keys)
     if unknown:

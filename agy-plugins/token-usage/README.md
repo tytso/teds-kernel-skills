@@ -98,7 +98,10 @@ Invoke `/token-usage` in chat, or ask naturally:
 
 ### 2. MCP Tool (`token-usage-mcp`)
 
-The plugin registers a read-only stdio MCP server exposing:
+The plugin registers a local stdio MCP server (no network calls; reads local
+transcripts and maintains a local SQLite history index in `$PLUGIN_DATA` or
+`~/.gemini/config/`, plus optional `preferences.json` / `hooks.json` toggles via
+app-only UI tools) exposing:
 
 - `get_conversation_token_usage`
   - `conversation_id` *(string, optional)*: Target conversation UUID.

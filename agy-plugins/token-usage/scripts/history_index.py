@@ -45,6 +45,7 @@ def get_index_db_path(
     env: Optional[Mapping[str, str]] = None,
 ) -> Path:
     """Resolve the SQLite history index database path."""
+    del app_dirs  # Never write cache files inside app_data_dir.
     environ = env if env is not None else os.environ
     explicit = environ.get("TOKEN_USAGE_INDEX_DB")
     if isinstance(explicit, str) and explicit.strip():
@@ -52,9 +53,6 @@ def get_index_db_path(
     plugin_data = preferences.get_plugin_data_dir(env=environ)
     if plugin_data is not None:
         return plugin_data / "history_index.sqlite3"
-    for root in app_dirs:
-        if _safe_is_dir(root):
-            return root / ".cache" / "token-usage-index.sqlite3"
     home = preferences._resolve_home_dir(env=environ)
     return home / ".gemini" / "config" / "token-usage-index.sqlite3"
 

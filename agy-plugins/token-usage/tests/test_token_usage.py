@@ -999,6 +999,33 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertTrue(res_other["result"]["isError"])
             self.assertIn("TOKEN_USAGE_CURRENT_SESSION_ONLY", res_other["result"]["content"][0]["text"])
 
+    def test_cache_path_never_writes_into_app_data_dir_and_prefs_write_toggle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "app"
+            app_dir.mkdir()
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
+            db_path = history_index.get_index_db_path([app_dir], env={"HOME": str(fake_home)})
+            self.assertFalse(db_path.is_relative_to(app_dir))
+            self.assertEqual(db_path, fake_home / ".gemini" / "config" / "token-usage-index.sqlite3")
+
+        with mock.patch.dict(os.environ, {"TOKEN_USAGE_DISABLE_PREFS_WRITE": "1"}, clear=False):
+            listed = mcp_server.handle_message({"jsonrpc": "2.0", "id": 60, "method": "tools/list", "params": {}})
+            names = [t["name"] for t in listed["result"]["tools"]]
+            self.assertNotIn(mcp_server.UPDATE_PREFS_TOOL_NAME, names)
+            res = mcp_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 61,
+                    "method": "tools/call",
+                    "params": {
+                        "name": mcp_server.UPDATE_PREFS_TOOL_NAME,
+                        "arguments": {"precision_speed_hooks": True},
+                    },
+                }
+            )
+            self.assertTrue(res["result"]["isError"])
+
     def test_app_html_postmessage_and_css_hardening(self) -> None:
         html_path = SCRIPTS_DIR.parent / "ui" / "app.html"
         content = html_path.read_text(encoding="utf-8")
