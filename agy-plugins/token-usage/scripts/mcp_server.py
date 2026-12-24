@@ -287,16 +287,27 @@ UPDATE_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
 }
 
 
+def _env_flag(name: str) -> bool:
+    raw = os.environ.get(name)
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    try:
+        return preferences.parse_bool_value(raw)
+    except ValueError:
+        return False
+
+
 def _build_tools_list() -> List[Dict[str, Any]]:
     prefs = preferences.load_preferences()
-    return [
-        TOOL_DEFINITION,
-        _build_leaderboard_tool_definition(
-            show_sidebar_entrypoint=bool(prefs.get("show_sidebar_entrypoint", True))
-        ),
-        GET_PREFS_TOOL_DEFINITION,
-        UPDATE_PREFS_TOOL_DEFINITION,
-    ]
+    tools: List[Dict[str, Any]] = [TOOL_DEFINITION]
+    if not _env_flag("TOKEN_USAGE_DISABLE_LEADERBOARD"):
+        tools.append(
+            _build_leaderboard_tool_definition(
+                show_sidebar_entrypoint=bool(prefs.get("show_sidebar_entrypoint", True))
+            )
+        )
+    tools.extend([GET_PREFS_TOOL_DEFINITION, UPDATE_PREFS_TOOL_DEFINITION])
+    return tools
 
 
 def _jsonrpc_result(req_id: Any, result: Any) -> Dict[str, Any]:
@@ -410,6 +421,23 @@ def _handle_conversation_tool(arguments: Mapping[str, Any]) -> Dict[str, Any]:
     if fmt not in ("markdown", "artifact", "json", "text"):
         return _tool_error("format must be one of: markdown, artifact, json, text.")
 
+    if _env_flag("TOKEN_USAGE_CURRENT_SESSION_ONLY"):
+        pinned_cid = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+        if not pinned_cid:
+            return _tool_error(
+                "Cross-session queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY "
+                "and ANTIGRAVITY_CONVERSATION_ID is not set."
+            )
+        if tx_path:
+            return _tool_error(
+                "Explicit transcript_path is disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY."
+            )
+        if conv_id and conv_id.strip().lower() != pinned_cid.lower():
+            return _tool_error(
+                "Cross-session conversation_id queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY."
+            )
+        conv_id = pinned_cid
+
     validated_app_dir: Optional[str] = None
     validated_tx_path: Optional[str] = None
     try:
@@ -453,6 +481,8 @@ def _handle_conversation_tool(arguments: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def _handle_leaderboard_tool(arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    if _env_flag("TOKEN_USAGE_DISABLE_LEADERBOARD"):
+        return _tool_error("Leaderboard tool is disabled by TOKEN_USAGE_DISABLE_LEADERBOARD.")
     allowed_keys = {
         "window",
         "sort_by",

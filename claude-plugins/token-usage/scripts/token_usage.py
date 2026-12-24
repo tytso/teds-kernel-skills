@@ -1587,7 +1587,7 @@ CLOUD_SESSIONS_NOTE = (
 def _conversation_name(titles: Mapping[str, str]) -> str:
     """Name a session as the /resume picker does: set name, AI title, then prompt."""
     for kind in ("custom-title", "ai-title", "last-prompt"):
-        text = " ".join(titles.get(kind, "").split())
+        text = _strip_control_chars(titles.get(kind, ""))
         if text:
             return text if len(text) <= 60 else text[:57] + "..."
     return "(untitled)"
@@ -1874,10 +1874,10 @@ def _subagent_role(meta_path: Path, fallback: Optional[str]) -> Tuple[Optional[s
         meta = {}
     desc = meta.get("description")
     kind = meta.get("agentType")
-    desc = " ".join(desc.split()) if isinstance(desc, str) else ""
-    kind = kind.strip() if isinstance(kind, str) else ""
+    desc = _strip_control_chars(desc) if isinstance(desc, str) else ""
+    kind = _strip_control_chars(kind) if isinstance(kind, str) else ""
     role = f"{desc} ({kind})" if desc and kind else (desc or kind or fallback)
-    return role, max(1, _safe_int(meta.get("spawnDepth")) or 1)
+    return (_strip_control_chars(role) if isinstance(role, str) else role), max(1, _safe_int(meta.get("spawnDepth")) or 1)
 
 
 def _analyze_session(

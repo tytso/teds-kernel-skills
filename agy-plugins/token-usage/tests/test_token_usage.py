@@ -956,6 +956,49 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertNotEqual(fp1, fp3)
         self.assertTrue(fp1.startswith("2026-12|sha256:"))
 
+    def test_mcp_session_scoping_and_metadata_stripping(self) -> None:
+        # Extraction-time stripping removes ANSI/BiDi from roles
+        cleaned_role = token_usage._extract_role_from_args({"Role": "Admin\x1b[31m\u202eBot"})
+        self.assertNotIn("\x1b", cleaned_role)
+        self.assertNotIn("\u202e", cleaned_role)
+
+        # Opt-in leaderboard disable hides and blocks leaderboard tool
+        with mock.patch.dict(os.environ, {"TOKEN_USAGE_DISABLE_LEADERBOARD": "1"}, clear=False):
+            listed = mcp_server.handle_message({"jsonrpc": "2.0", "id": 50, "method": "tools/list", "params": {}})
+            names = [t["name"] for t in listed["result"]["tools"]]
+            self.assertNotIn(mcp_server.LEADERBOARD_TOOL_NAME, names)
+            res = mcp_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 51,
+                    "method": "tools/call",
+                    "params": {"name": mcp_server.LEADERBOARD_TOOL_NAME, "arguments": {"include_quota": False}},
+                }
+            )
+            self.assertTrue(res["result"]["isError"])
+
+        # Opt-in current-session-only blocks cross-session conversation_id and transcript_path
+        pinned = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        other = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        with mock.patch.dict(
+            os.environ,
+            {"TOKEN_USAGE_CURRENT_SESSION_ONLY": "1", "ANTIGRAVITY_CONVERSATION_ID": pinned},
+            clear=False,
+        ):
+            res_other = mcp_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 52,
+                    "method": "tools/call",
+                    "params": {
+                        "name": mcp_server.TOOL_NAME,
+                        "arguments": {"conversation_id": other, "include_quota": False},
+                    },
+                }
+            )
+            self.assertTrue(res_other["result"]["isError"])
+            self.assertIn("TOKEN_USAGE_CURRENT_SESSION_ONLY", res_other["result"]["content"][0]["text"])
+
     def test_app_html_postmessage_and_css_hardening(self) -> None:
         html_path = SCRIPTS_DIR.parent / "ui" / "app.html"
         content = html_path.read_text(encoding="utf-8")

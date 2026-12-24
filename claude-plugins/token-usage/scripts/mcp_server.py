@@ -264,6 +264,23 @@ def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
     if fmt not in ("markdown", "artifact", "json", "text"):
         return _tool_error("format must be one of: markdown, artifact, json, text.")
 
+    if (os.environ.get("TOKEN_USAGE_CURRENT_SESSION_ONLY") or "").strip().lower() in ("1", "true", "yes", "on"):
+        pinned_cid = (os.environ.get("CLAUDE_SESSION_ID") or "").strip()
+        if not pinned_cid:
+            return _tool_error(
+                "Cross-session queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY "
+                "and CLAUDE_SESSION_ID is not set."
+            )
+        if tx_path:
+            return _tool_error(
+                "Explicit transcript_path is disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY."
+            )
+        if conv_id and conv_id.strip().lower() != pinned_cid.lower():
+            return _tool_error(
+                "Cross-session conversation_id queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY."
+            )
+        conv_id = pinned_cid
+
     validated_app_dir: Optional[str] = None
     validated_tx_path: Optional[str] = None
     try:

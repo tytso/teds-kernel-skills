@@ -1484,7 +1484,7 @@ def _read_annotation_title(
     match = PBTXT_TITLE_RE.search(text)
     if not match:
         return None
-    title = _unescape_pbtxt_string(match.group(1)).strip()
+    title = _strip_control_chars(_unescape_pbtxt_string(match.group(1)))
     return title or None
 
 
@@ -1517,7 +1517,9 @@ def _load_db_conversation_metadata(
                         continue
                     key = cid.strip().lower()
                     if isinstance(title, str) and title.strip():
-                        titles[key] = title.strip()
+                        clean_title = _strip_control_chars(title)
+                        if clean_title:
+                            titles[key] = clean_title
                     if isinstance(parent_id, str) and parent_id.strip():
                         parents[key] = parent_id.strip().lower()
             except sqlite3.Error:
@@ -1994,6 +1996,7 @@ def _extract_role_from_args(args: Any) -> Optional[str]:
                     cleaned = unquoted.strip()
             except json.JSONDecodeError:
                 pass
+        cleaned = _strip_control_chars(cleaned)
         return cleaned or None
     return None
 

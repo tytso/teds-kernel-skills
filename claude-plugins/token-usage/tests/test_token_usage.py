@@ -370,6 +370,32 @@ class TestClaudeSecurityHardening(unittest.TestCase):
         )
         self.assertEqual(token_usage._validate_conversation_id("agent-a1b2c3"), "agent-a1b2c3")
 
+    def test_mcp_session_scoping_and_metadata_stripping(self) -> None:
+        name = token_usage._conversation_name({"custom-title": "Title\x1b[31m\u202eHack"})
+        self.assertNotIn("\x1b", name)
+        self.assertNotIn("\u202e", name)
+
+        pinned = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        other = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        with mock.patch.dict(
+            os.environ,
+            {"TOKEN_USAGE_CURRENT_SESSION_ONLY": "1", "CLAUDE_SESSION_ID": pinned},
+            clear=False,
+        ):
+            res = mcp_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 50,
+                    "method": "tools/call",
+                    "params": {
+                        "name": mcp_server.TOOL_NAME,
+                        "arguments": {"conversation_id": other, "include_quota": False},
+                    },
+                }
+            )
+            self.assertTrue(res["result"]["isError"])
+            self.assertIn("TOKEN_USAGE_CURRENT_SESSION_ONLY", res["result"]["content"][0]["text"])
+
     def test_app_html_postmessage_and_css_hardening(self) -> None:
         content = (SCRIPTS_DIR.parent / "ui" / "app.html").read_text(encoding="utf-8")
         self.assertIn('http-equiv="Content-Security-Policy"', content)
