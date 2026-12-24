@@ -152,6 +152,71 @@ def _advertises_ui(capabilities: Any) -> bool:
     return isinstance(extensions, Mapping) and UI_EXTENSION in extensions
 
 
+def _validate_mcp_app_data_dir(raw_dir: str) -> str:
+    if not raw_dir or "\x00" in raw_dir:
+        raise ValueError("app_data_dir must be a non-empty path without NUL bytes.")
+    candidate = Path(raw_dir).expanduser()
+    if not token_usage.is_allowed_config_dir(candidate):
+        raise ValueError(
+            "app_data_dir is not a recognized Claude config directory. "
+            "Set CLAUDE_CONFIG_DIR or TOKEN_USAGE_ALLOWED_APP_DATA_DIRS "
+            "in the MCP server environment to allow a custom directory."
+        )
+    return str(candidate.resolve())
+
+
+def _validate_mcp_transcript_path(
+    raw_path: str,
+    validated_app_dir: Optional[str] = None,
+) -> str:
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError("transcript_path must be a non-empty path without NUL bytes.")
+    try:
+        resolved = Path(raw_path).expanduser().resolve()
+    except OSError:
+        raise ValueError("transcript_path is not a permitted Claude transcript path.")
+
+    if resolved.suffix.lower() != ".jsonl":
+        raise ValueError(
+            "transcript_path must point to a .jsonl transcript file inside a Claude projects directory."
+        )
+
+    allowed_roots = (
+        [Path(validated_app_dir).resolve()]
+        if validated_app_dir is not None
+        else token_usage.allowed_config_roots()
+    )
+    for root in allowed_roots:
+        projects_dir = (root / "projects").resolve()
+        if not resolved.is_relative_to(projects_dir):
+            continue
+        rel = resolved.relative_to(projects_dir).parts
+        # <project>/<session_id>.jsonl
+        if len(rel) == 2 and rel[1].endswith(".jsonl"):
+            token_usage._validate_conversation_id(rel[1][:-6])
+            return str(resolved)
+        # <project>/<session_id>/subagents/agent-<id>.jsonl
+        if (
+            len(rel) == 4
+            and rel[2] == "subagents"
+            and rel[3].startswith("agent-")
+            and rel[3].endswith(".jsonl")
+        ):
+            token_usage._validate_conversation_id(rel[1])
+            token_usage._validate_conversation_id(rel[3][:-6])
+            return str(resolved)
+
+    if validated_app_dir is not None:
+        raise ValueError(
+            "transcript_path does not match a Claude transcript layout inside the specified app_data_dir."
+        )
+    raise ValueError(
+        "transcript_path must be located under a recognized Claude config directory's projects/ folder. "
+        "Set CLAUDE_CONFIG_DIR or TOKEN_USAGE_ALLOWED_APP_DATA_DIRS "
+        "in the MCP server environment to allow a custom directory."
+    )
+
+
 def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
     name = params.get("name")
     if name != TOOL_NAME:
@@ -199,13 +264,25 @@ def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
     if fmt not in ("markdown", "artifact", "json", "text"):
         return _tool_error("format must be one of: markdown, artifact, json, text.")
 
+    validated_app_dir: Optional[str] = None
+    validated_tx_path: Optional[str] = None
+    try:
+        if app_data_dir:
+            validated_app_dir = _validate_mcp_app_data_dir(app_data_dir)
+        if tx_path:
+            validated_tx_path = _validate_mcp_transcript_path(
+                tx_path, validated_app_dir=validated_app_dir
+            )
+    except ValueError as exc:
+        return _tool_error(str(exc))
+
     quota_data = _get_quota_cached(force_refresh=force_refresh_quota) if include_quota else None
 
     try:
         report = token_usage.analyze_conversation(
-            transcript_path=tx_path or None,
+            transcript_path=validated_tx_path,
             conversation_id=conv_id or None,
-            app_data_dir=app_data_dir or None,
+            app_data_dir=validated_app_dir,
             include_subagents=include_subagents,
             include_quota=False,
             quota_data=quota_data,

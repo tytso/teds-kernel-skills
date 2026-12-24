@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Security and portability regression tests for claude-plugins/token-usage."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import mcp_server  # noqa: E402
+import token_usage  # noqa: E402
+
+
+def _write_claude_transcript(config_dir: Path, project: str, session_id: str, lines: list) -> Path:
+    tx_path = config_dir / "projects" / project / f"{session_id}.jsonl"
+    tx_path.parent.mkdir(parents=True, exist_ok=True)
+    with tx_path.open("w", encoding="utf-8") as fh:
+        for obj in lines:
+            fh.write(json.dumps(obj) + "\n")
+    return tx_path
+
+
+class TestClaudeSecurityHardening(unittest.TestCase):
+    def test_mcp_rejects_unallowed_paths_and_allows_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            evil_dir = Path(tmp) / "evil"
+            evil_dir.mkdir()
+            evil_file = evil_dir / "secret.jsonl"
+            evil_file.write_text('{"type":"user"}\n', encoding="utf-8")
+
+            res_tx = mcp_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": mcp_server.TOOL_NAME,
+                        "arguments": {
+                            "transcript_path": str(evil_file),
+                            "include_quota": False,
+                        },
+                    },
+                }
+            )
+            self.assertTrue(res_tx["result"]["isError"])
+            self.assertIn("TOKEN_USAGE_ALLOWED_APP_DATA_DIRS", res_tx["result"]["content"][0]["text"])
+
+            res_missing = mcp_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": mcp_server.TOOL_NAME,
+                        "arguments": {
+                            "transcript_path": str(evil_dir / "missing.jsonl"),
+                            "include_quota": False,
+                        },
+                    },
+                }
+            )
+            self.assertEqual(
+                res_tx["result"]["content"][0]["text"],
+                res_missing["result"]["content"][0]["text"],
+            )
+
+            res_dir = mcp_server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": mcp_server.TOOL_NAME,
+                        "arguments": {
+                            "app_data_dir": str(evil_dir),
+                            "include_quota": False,
+                        },
+                    },
+                }
+            )
+            self.assertTrue(res_dir["result"]["isError"])
+
+            allowed = Path(tmp) / "custom-claude"
+            sid = "11111111-1111-1111-1111-111111111111"
+            tx = _write_claude_transcript(
+                allowed,
+                "-tmp-proj",
+                sid,
+                [
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-12-23T10:00:00Z",
+                        "message": {
+                            "id": "msg_1",
+                            "model": "claude-sonnet-4-6",
+                            "usage": {
+                                "input_tokens": 120,
+                                "cache_read_input_tokens": 30,
+                                "output_tokens": 40,
+                            },
+                        },
+                    }
+                ],
+            )
+            with mock.patch.dict(os.environ, {"TOKEN_USAGE_ALLOWED_APP_DATA_DIRS": str(allowed)}, clear=False):
+                res_ok = mcp_server.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": mcp_server.TOOL_NAME,
+                            "arguments": {
+                                "transcript_path": str(tx),
+                                "app_data_dir": str(allowed),
+                                "include_quota": False,
+                            },
+                        },
+                    }
+                )
+            self.assertFalse(res_ok["result"]["isError"])
+            self.assertIn("190", res_ok["result"]["content"][0]["text"])
+
+    def test_portable_home_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "winuser"
+            claude_dir = fake_home / ".claude"
+            claude_dir.mkdir(parents=True)
+            env = {"USERPROFILE": str(fake_home)}
+            self.assertEqual(token_usage._resolve_home_dir(env), fake_home)
+            self.assertTrue(token_usage.is_allowed_config_dir(claude_dir, env=env))
+            self.assertFalse(token_usage.is_allowed_config_dir(Path(tmp) / "other", env=env))
+
+    def test_symlink_escape_and_size_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "claude"
+            outside = Path(tmp) / "outside.jsonl"
+            outside.write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-12-23T10:00:00Z",
+                        "message": {
+                            "id": "msg_out",
+                            "model": "claude-sonnet-4-6",
+                            "usage": {"input_tokens": 10, "output_tokens": 5},
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sid = "22222222-2222-2222-2222-222222222222"
+            link = cfg / "projects" / "-proj" / f"{sid}.jsonl"
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(outside)
+
+            with self.assertRaises(FileNotFoundError):
+                token_usage.resolve_transcript_path(conversation_id=sid, app_data_dir=str(cfg))
+
+            all_rep = token_usage.analyze_all_conversations(
+                window_spec="24",
+                app_data_dir=str(cfg),
+                include_quota=False,
+                now=datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(all_rep["conversation_count"], 0)
+
+            with self.assertRaises(ValueError):
+                token_usage._read_transcript(outside, max_bytes=16)
+
+    def test_markdown_and_artifact_sanitization(self) -> None:
+        evil = "bad | cell `tick` [link](https://evil.test) <script> $y$ ~strike~\nnext"
+        evil_summary = "row1\n```\nBREAK\n```\nrow2"
+        totals = {
+            "calls": 1,
+            "input_tokens": 10,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "output_tokens": 5,
+            "thinking_tokens": 0,
+            "total_tokens": 15,
+            "cache_hit_rate": 0.0,
+            "cost_usd": 0.01,
+            "cache_savings_usd": 0.0,
+            "unpriced_calls": 0,
+        }
+        report = {
+            "conversation_id": evil,
+            "conversation_name": evil,
+            "combined_models": [
+                {
+                    "model": evil,
+                    "calls": 1,
+                    "input_tokens": 10,
+                    "cache_read_tokens": 0,
+                    "cache_creation_tokens": 0,
+                    "output_tokens": 5,
+                    "thinking_tokens": 0,
+                    "total_tokens": 15,
+                    "cache_hit_rate": 0.0,
+                    "cost_usd": 0.01,
+                    "unpriced_calls": 0,
+                }
+            ],
+            "models": [],
+            "totals": totals,
+            "combined_totals": totals,
+            "subagents": [
+                {
+                    "conversation_id": evil,
+                    "role": evil,
+                    "models": [{"model": evil}],
+                    "totals": {"calls": 1, "total_tokens": 15, "cost_usd": 0.01, "unpriced_calls": 0},
+                }
+            ],
+            "subagent_totals": {"calls": 1, "total_tokens": 15, "cost_usd": 0.01, "unpriced_calls": 0},
+            "unreadable_subagents": [{"conversation_id": evil, "role": evil, "error": evil}],
+            "latest_context_tokens": 10,
+            "latest_model": evil,
+            "quota": {"available": True, "groups": [], "summary_text": evil_summary},
+        }
+        for renderer in (token_usage.format_markdown, token_usage.format_artifact):
+            out = renderer(report)
+            self.assertNotIn("\nnext", out)
+            self.assertIn("````text", out)
+            import re as _re
+            outside_code = _re.sub(r"````text.*?````|``.*?``|`.*?`", "", out, flags=_re.S)
+            self.assertNotIn("<script>", outside_code)
+            self.assertNotIn("[link](https://evil.test)", outside_code)
+            self.assertNotIn("$y$", outside_code)
+            table_pipes = None
+            for line in out.splitlines():
+                if line.startswith("|"):
+                    unesc = len(_re.findall(r"(?<!\\)\|", line))
+                    if table_pipes is None:
+                        table_pipes = unesc
+                    else:
+                        self.assertEqual(unesc, table_pipes, f"Pipe mismatch in row: {line}")
+                else:
+                    table_pipes = None
+
+    def test_app_html_postmessage_and_css_hardening(self) -> None:
+        content = (SCRIPTS_DIR.parent / "ui" / "app.html").read_text(encoding="utf-8")
+        self.assertIn("event.source !== window.parent", content)
+        self.assertIn("state.hostOrigin", content)
+        self.assertIn("/^--[a-zA-Z0-9_-]+$/", content)
+        self.assertIn("CSS_VAR_NAME_RE.test(k)", content)
+        self.assertNotIn('window.parent.postMessage(payload, "*")', content)
+
+
+if __name__ == "__main__":
+    unittest.main()

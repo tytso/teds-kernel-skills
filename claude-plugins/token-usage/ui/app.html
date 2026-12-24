@@ -559,14 +559,19 @@
         lastReport: null,
         loading: false,
         nextId: 1,
+        initRequestId: null,
+        hostOrigin: null,
         pending: new Map(),
         lastSize: { width: 0, height: 0 },
         resizeRaf: 0
       };
 
+      var CSS_VAR_NAME_RE = /^--[a-zA-Z0-9_-]+$/;
+
       function postToHost(payload) {
         if (window.parent && typeof window.parent.postMessage === "function") {
-          window.parent.postMessage(payload, "*");
+          var targetOrigin = state.hostOrigin || "*";
+          window.parent.postMessage(payload, targetOrigin);
         }
       }
 
@@ -588,7 +593,7 @@
           var keys = Object.keys(vars);
           for (var i = 0; i < keys.length; i++) {
             var k = keys[i];
-            if (typeof vars[k] === "string" && document.documentElement.style && document.documentElement.style.setProperty) {
+            if (CSS_VAR_NAME_RE.test(k) && typeof vars[k] === "string" && document.documentElement.style && document.documentElement.style.setProperty) {
               document.documentElement.style.setProperty(k, vars[k]);
             }
           }
@@ -1220,13 +1225,18 @@
       }
 
       function handleMessage(event) {
-        var msg = event && event.data;
+        if (!event || (window.parent && event.source !== window.parent)) return;
+        if (state.hostOrigin && event.origin && event.origin !== state.hostOrigin) return;
+        var msg = event.data;
         if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
 
         // Response to a request initiated by this app
         if (msg.id !== undefined && !msg.method) {
           var pending = state.pending.get(msg.id);
           if (!pending) return;
+          if (msg.id === state.initRequestId && !state.hostOrigin && event.origin && event.origin !== "null") {
+            state.hostOrigin = event.origin;
+          }
           state.pending.delete(msg.id);
           if (msg.error) {
             pending.reject(new Error(msg.error.message || "RPC error"));
@@ -1321,6 +1331,7 @@
         renderReport: renderReport
       };
 
+      state.initRequestId = state.nextId;
       sendRequest("ui/initialize", {
         protocolVersion: PROTOCOL_VERSION,
         appInfo: { name: APP_NAME, version: APP_VERSION },

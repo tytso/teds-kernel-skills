@@ -46,6 +46,11 @@ BUCKET_DURATIONS: Dict[str, timedelta] = {
 }
 
 CONTEXT_WARNING_PERCENT = 80.0
+MAX_TRANSCRIPT_BYTES = 256 * 1024 * 1024  # 256 MiB defensive cap for regular files
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+_CONTROL_CHARS_ALL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+_MD_ESCAPE_RE = re.compile(r"([\\|`\[\]<>*_~$])")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_PRICING_CATALOG_PATH = SCRIPT_DIR / "pricing_catalog.json"
@@ -1122,6 +1127,92 @@ def _first_present_int(mapping: Mapping[str, Any], keys: Tuple[str, ...]) -> Opt
     return None
 
 
+def _resolve_home_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolve the user home directory portably across POSIX and Windows."""
+    environ = env if env is not None else os.environ
+    home = environ.get("HOME")
+    if isinstance(home, str) and home.strip():
+        return Path(home.strip())
+    userprofile = environ.get("USERPROFILE")
+    if isinstance(userprofile, str) and userprofile.strip():
+        return Path(userprofile.strip())
+    homedrive = environ.get("HOMEDRIVE")
+    homepath = environ.get("HOMEPATH")
+    if isinstance(homedrive, str) and isinstance(homepath, str) and homedrive.strip() and homepath.strip():
+        return Path(homedrive.strip() + homepath.strip())
+    return Path.home()
+
+
+def _resolve_within(candidate: Path, root: Path) -> Optional[Path]:
+    """Resolve candidate and return it only if contained within resolved root."""
+    try:
+        resolved_root = root.resolve()
+        resolved_cand = candidate.resolve()
+    except OSError:
+        return None
+    if not resolved_cand.is_relative_to(resolved_root):
+        return None
+    return resolved_cand
+
+
+def _max_transcript_bytes(env: Optional[Mapping[str, str]] = None) -> int:
+    environ = env if env is not None else os.environ
+    raw = environ.get("TOKEN_USAGE_MAX_TRANSCRIPT_BYTES")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            val = int(raw.strip())
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return MAX_TRANSCRIPT_BYTES
+
+
+def allowed_config_roots(env: Optional[Mapping[str, str]] = None) -> List[Path]:
+    """Return resolved Claude config roots permitted for MCP tool access."""
+    environ = env if env is not None else os.environ
+    raw_roots: List[Path] = [
+        _config_dir(app_data_dir=None, env=environ),
+        _resolve_home_dir(environ) / ".claude",
+    ]
+    raw_roots.extend(_desktop_config_dirs(env=environ))
+    extra = environ.get("TOKEN_USAGE_ALLOWED_APP_DATA_DIRS")
+    if isinstance(extra, str) and extra.strip():
+        for part in extra.split(os.pathsep):
+            cleaned = part.strip()
+            if cleaned and "\x00" not in cleaned:
+                raw_roots.append(Path(cleaned).expanduser())
+
+    seen: Set[str] = set()
+    resolved_roots: List[Path] = []
+    for root in raw_roots:
+        try:
+            res = root.expanduser().resolve()
+        except OSError:
+            continue
+        key = os.path.normcase(str(res))
+        if key not in seen:
+            seen.add(key)
+            resolved_roots.append(res)
+    return resolved_roots
+
+
+def is_allowed_config_dir(
+    path: Path,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Return True if path resolves to a recognized/allowed Claude config root."""
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return False
+    norm = os.path.normcase(str(resolved))
+    return any(
+        norm == os.path.normcase(str(root))
+        for root in allowed_config_roots(env=env)
+    )
+
+
 def _config_dir(
     app_data_dir: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
@@ -1133,7 +1224,7 @@ def _config_dir(
     env_dir = environ.get("CLAUDE_CONFIG_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
-    return Path(environ.get("HOME") or str(Path.home())) / ".claude"
+    return _resolve_home_dir(environ) / ".claude"
 
 
 def _desktop_config_dirs(env: Optional[Mapping[str, str]] = None) -> List[Path]:
@@ -1143,7 +1234,7 @@ def _desktop_config_dirs(env: Optional[Mapping[str, str]] = None) -> List[Path]:
     local-agent-mode-sessions/<account>/<org>/local_<id>/ instead of ~/.claude.
     """
     environ = env if env is not None else os.environ
-    home = Path(environ.get("HOME") or str(Path.home()))
+    home = _resolve_home_dir(environ)
     if sys.platform == "darwin":
         base = home / "Library" / "Application Support"
     elif os.name == "nt":
@@ -1197,16 +1288,19 @@ def _is_session_file(path: Path) -> bool:
 
 def _find_session_transcript(config_dirs: List[Path], session_id: str) -> Optional[Path]:
     # A session can leave a copy behind when it moves between projects.
-    project_dirs: List[Path] = []
+    matches: List[Path] = []
     for config_dir in config_dirs:
+        projects_root = config_dir / "projects"
         try:
-            project_dirs.extend((config_dir / "projects").iterdir())
+            proj_resolved = projects_root.resolve()
+            project_dirs = list(projects_root.iterdir())
         except OSError:
             continue
-    matches = [
-        p for p in (d / f"{session_id}.jsonl" for d in project_dirs) if p.is_file()
-    ]
-    return max(matches, key=_mtime).resolve() if matches else None
+        for proj_dir in project_dirs:
+            resolved_tx = _resolve_within(proj_dir / f"{session_id}.jsonl", proj_resolved)
+            if resolved_tx is not None and resolved_tx.is_file():
+                matches.append(resolved_tx)
+    return max(matches, key=_mtime) if matches else None
 
 
 def resolve_transcript_path(
@@ -1252,9 +1346,15 @@ def resolve_transcript_path(
     # 4. Fallback: most recently modified transcript, preferring this project
     project_dir = environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     for pattern in (f"{_project_dir_name(project_dir)}*/*.jsonl", "*/*.jsonl"):
-        candidates = [p for p in _glob_files(projects_dir, pattern) if _is_session_file(p)]
+        candidates = []
+        for p in _glob_files(projects_dir, pattern):
+            if not _is_session_file(p):
+                continue
+            resolved_p = _resolve_within(p, projects_dir)
+            if resolved_p is not None and resolved_p.is_file():
+                candidates.append(resolved_p)
         if candidates:
-            newest = max(candidates, key=_mtime).resolve()
+            newest = max(candidates, key=_mtime)
             return newest, newest.stem, "most_recent"
 
     raise FileNotFoundError(f"Could not locate any Claude Code transcript under {projects_dir}")
@@ -1318,13 +1418,24 @@ _LINE_MARKERS = (
 )
 
 
-def _read_transcript(path: Path, is_subagent: bool = False) -> Dict[str, Any]:
+def _read_transcript(
+    path: Path,
+    is_subagent: bool = False,
+    max_bytes: Optional[int] = None,
+) -> Dict[str, Any]:
     """Extract usage records and session metadata from a transcript JSONL file.
 
     Claude Code writes one line per content block and repeats the API message's
     usage on each, so records are merged by message ID. Blank lines are skipped
     and malformed/torn lines are counted.
     """
+    cap = _max_transcript_bytes() if max_bytes is None else max_bytes
+    size = path.stat().st_size
+    if size > cap:
+        raise ValueError(
+            f"Transcript file exceeds maximum allowed size ({size:,} > {cap:,} bytes)"
+        )
+
     records: List[Dict[str, Any]] = []
     position: Dict[str, int] = {}
     agents: Dict[str, Optional[str]] = {}
@@ -1784,9 +1895,12 @@ def _analyze_session(
     sub_dir = _session_dir(tx_path)
     main_parts = [main_tx]
     for calls_path in sorted(_glob_files(sub_dir, "**/model-calls/calls.jsonl*")):
+        resolved_calls = _resolve_within(calls_path, sub_dir)
+        if resolved_calls is None or not resolved_calls.is_file():
+            continue
         try:
-            main_parts.append(_read_transcript(calls_path))
-        except OSError:
+            main_parts.append(_read_transcript(resolved_calls))
+        except (OSError, ValueError):
             continue
 
     kwargs: Dict[str, Any] = {
@@ -1802,10 +1916,11 @@ def _analyze_session(
     subagents: List[Dict[str, Any]] = []
     unreadable: List[Dict[str, Any]] = []
     if include_subagents:
-        pending: Dict[str, Tuple[Optional[Path], Optional[str]]] = {
-            p.stem[len("agent-") :]: (p, None)
-            for p in sorted(_glob_files(sub_dir, "**/agent-*.jsonl"), key=_mtime)
-        }
+        pending: Dict[str, Tuple[Optional[Path], Optional[str]]] = {}
+        for p in sorted(_glob_files(sub_dir, "**/agent-*.jsonl"), key=_mtime):
+            resolved_p = _resolve_within(p, sub_dir)
+            if resolved_p is not None and resolved_p.is_file():
+                pending[p.stem[len("agent-") :]] = (resolved_p, None)
 
         def _reference(agents: Mapping[str, Optional[str]]) -> None:
             for agent_id, role in agents.items():
@@ -1820,7 +1935,9 @@ def _analyze_session(
                     elsewhere = _glob_files(
                         tx_path.parent, f"*/subagents/**/agent-{agent_id}.jsonl"
                     )
-                    path = elsewhere[0] if elsewhere else None
+                    if elsewhere:
+                        resolved_e = _resolve_within(elsewhere[0], tx_path.parent)
+                        path = resolved_e if resolved_e is not None and resolved_e.is_file() else None
                 pending[agent_id] = (path, role)
 
         _reference(main_tx["agents"])
@@ -1833,10 +1950,12 @@ def _analyze_session(
             error = "transcript not found"
             sub_tx = None
             if path is not None:
-                role, depth = _subagent_role(path.with_suffix(".meta.json"), fallback_role)
+                meta_path = _resolve_within(path.with_suffix(".meta.json"), path.parent)
+                if meta_path is not None:
+                    role, depth = _subagent_role(meta_path, fallback_role)
                 try:
                     sub_tx = _read_transcript(path, is_subagent=True)
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
                     error = str(exc)
             if sub_tx is None:
                 unreadable.append(
@@ -2001,18 +2120,24 @@ def analyze_all_conversations(
     config_dirs = _config_dirs(app_data_dir=app_data_dir, env=env)
     cutoff = since_dt.timestamp() - 60.0
     candidates: Dict[str, Tuple[float, Path]] = {}
-    for path in (
-        p for d in config_dirs for p in _glob_files(d / "projects", "*/*.jsonl")
-    ):
-        if not _is_session_file(path):
-            continue
-        activity = max([_mtime(path)] + [_mtime(p) for p in _glob_files(_session_dir(path), "**/*.jsonl*")])
-        if activity < cutoff:
-            continue
-        # Prefer the freshest copy of a session that moved between projects.
-        known = candidates.get(path.stem)
-        if known is None or activity > known[0]:
-            candidates[path.stem] = (activity, path)
+    for d in config_dirs:
+        projects_root = d / "projects"
+        for path in _glob_files(projects_root, "*/*.jsonl"):
+            if not _is_session_file(path):
+                continue
+            resolved_path = _resolve_within(path, projects_root)
+            if resolved_path is None or not resolved_path.is_file():
+                continue
+            activity = max(
+                [_mtime(resolved_path)]
+                + [_mtime(p) for p in _glob_files(_session_dir(resolved_path), "**/*.jsonl*")]
+            )
+            if activity < cutoff:
+                continue
+            # Prefer the freshest copy of a session that moved between projects.
+            known = candidates.get(resolved_path.stem)
+            if known is None or activity > known[0]:
+                candidates[resolved_path.stem] = (activity, resolved_path)
 
     def _created(item: Tuple[str, Tuple[float, Path]]) -> float:
         path = item[1][1]
@@ -2209,6 +2334,36 @@ def _extract_report_context(
     return used, max_ctx, used_pct, model_str
 
 
+def _strip_control_chars(value: Any, *, preserve_newlines: bool = False) -> str:
+    """Strip C0/C1 control and bidi override chars; optionally collapse whitespace."""
+    text = "" if value is None else str(value)
+    if preserve_newlines:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        return _CONTROL_CHARS_RE.sub("", text)
+    text = _CONTROL_CHARS_ALL_RE.sub(" ", text)
+    return " ".join(text.split())
+
+
+def _md_code(value: Any, *, in_table: bool = True) -> str:
+    """Wrap untrusted text in a CommonMark code span safe for Markdown tables."""
+    clean = _strip_control_chars(value)
+    if in_table:
+        clean = clean.replace("|", "\\|")
+    runs = re.findall(r"`+", clean)
+    fence = "`" * (max((len(r) for r in runs), default=0) + 1)
+    if clean.startswith("`") or clean.endswith("`") or (clean and clean.strip() != clean):
+        return f"{fence} {clean} {fence}"
+    return f"{fence}{clean}{fence}"
+
+
+def _md_code_block(value: Any, lang: str = "text") -> List[str]:
+    """Wrap untrusted multiline text in a fenced block immune to fence breakout."""
+    clean = _strip_control_chars(value, preserve_newlines=True)
+    runs = re.findall(r"`+", clean)
+    fence = "`" * max(3, max((len(r) for r in runs), default=0) + 1)
+    return [f"{fence}{lang}", clean, fence]
+
+
 def _format_context_window_summary(
     report: Mapping[str, Any],
     markdown: bool = True,
@@ -2219,15 +2374,15 @@ def _format_context_window_summary(
         pct = used_pct if used_pct is not None else round((used / max_ctx) * 100.0, 1)
         if markdown and include_bar:
             bar = f"`{_progress_bar(pct)}`"
-            model_part = f" (`{model}`)" if model else ""
+            model_part = f" ({_md_code(model)})" if model else ""
             return f"**{used:,} / {max_ctx:,}** tokens (**{pct:.1f}%** used) {bar}{model_part}"
         if markdown:
-            model_part = f", `{model}`" if model else ""
+            model_part = f", {_md_code(model, in_table=False)}" if model else ""
             return f"{used:,} / {max_ctx:,} tokens ({pct:.1f}% used{model_part})"
         model_part = f", {model}" if model else ""
         return f"{used:,} / {max_ctx:,} tokens ({pct:.1f}% used{model_part})"
     if markdown:
-        return f"{used:,} tokens" + (f" (`{model}`)" if model else "")
+        return f"{used:,} tokens" + (f" ({_md_code(model)})" if model else "")
     return f"{used:,} tokens" + (f" ({model})" if model else "")
 
 
@@ -2322,7 +2477,7 @@ def _append_markdown_model_table(
         if is_total:
             formatted = [f"**{cell}**" for cell in row]
         else:
-            formatted = [f"`{row[0]}`"] + row[1:]
+            formatted = [_md_code(row[0])] + row[1:]
         lines.append("| " + " | ".join(formatted) + " |")
     if show_thinking:
         lines.append("")
@@ -2333,7 +2488,7 @@ def _append_markdown_model_table(
     if unpriced_calls > 0:
         unpriced_models = _unpriced_models_list(models, totals)
         models_md = (
-            ", ".join(f"`{m}`" for m in unpriced_models)
+            ", ".join(_md_code(m, in_table=False) for m in unpriced_models)
             if unpriced_models
             else "unknown"
         )
@@ -2345,9 +2500,9 @@ def _append_markdown_model_table(
         )
 
 
-def _escape_markdown_cell(text: str) -> str:
-    """Keep free-form titles from breaking tables or triggering KaTeX."""
-    return re.sub(r"([\\`*_|$<>\[\]])", r"\\\1", text)
+def _escape_markdown_cell(text: Any) -> str:
+    """Keep free-form strings from breaking tables, injecting Markdown, or triggering KaTeX."""
+    return _MD_ESCAPE_RE.sub(r"\\\1", _strip_control_chars(text))
 
 
 def _append_markdown_subagents(
@@ -2384,7 +2539,7 @@ def _append_markdown_subagents(
             ]
         )
         for sub in subagents:
-            sub_models = ", ".join(f"`{m['model']}`" for m in sub["models"]) or "none"
+            sub_models = ", ".join(_md_code(m["model"]) for m in sub["models"]) or "none"
             role = _escape_markdown_cell(sub.get("role") or "-")
             s_totals = sub["totals"]
             s_cost = format_cost_usd(
@@ -2394,7 +2549,7 @@ def _append_markdown_subagents(
                 unknown="-",
             )
             lines.append(
-                f"| `{sub['conversation_id']}` | {role} | {sub_models} | "
+                f"| {_md_code(sub['conversation_id'])} | {role} | {sub_models} | "
                 f"{s_totals['calls']:,} | {s_totals['total_tokens']:,} | {s_cost} |"
             )
 
@@ -2405,7 +2560,8 @@ def _append_markdown_subagents(
                 f" ({_escape_markdown_cell(entry['role'])})" if entry.get("role") else ""
             )
             lines.append(
-                f"- `{entry['conversation_id']}`{role_part}: {entry.get('error', 'unreadable')}"
+                f"- {_md_code(entry['conversation_id'], in_table=False)}{role_part}: "
+                f"{_escape_markdown_cell(entry.get('error', 'unreadable'))}"
             )
 
 
@@ -2423,26 +2579,23 @@ def _append_markdown_quota(
         lines.append("| --- | --- | ---: | ---: | --- |")
         has_bucket = False
         for group in groups:
-            gname = group.get("name") or "Quota"
+            gname = _escape_markdown_cell(group.get("name") or "Quota")
             for bucket in group.get("buckets") or []:
                 has_bucket = True
-                wlabel = bucket.get("window_label") or bucket.get("name") or "Quota"
+                wlabel = _escape_markdown_cell(bucket.get("window_label") or bucket.get("name") or "Quota")
                 pct = f"{float(bucket.get('remaining_percent', 0.0)):.1f}%"
-                resets_in = bucket.get("resets_in") or "-"
+                resets_in = _escape_markdown_cell(bucket.get("resets_in") or "-")
                 reset_time = bucket.get("reset_time") or "-"
+                reset_cell = _md_code(reset_time) if reset_time != "-" else "-"
                 lines.append(
-                    f"| {gname} | {wlabel} | {pct} | {resets_in} | `{reset_time}` |"
-                    if reset_time != "-"
-                    else f"| {gname} | {wlabel} | {pct} | {resets_in} | - |"
+                    f"| {gname} | {wlabel} | {pct} | {resets_in} | {reset_cell} |"
                 )
         if not has_bucket and quota.get("summary_text"):
-            lines.append(f"> {quota['summary_text']}")
+            lines.extend(_md_code_block(quota["summary_text"]))
     elif quota.get("available") and quota.get("summary_text"):
-        lines.append("```text")
-        lines.append(quota["summary_text"])
-        lines.append("```")
+        lines.extend(_md_code_block(quota["summary_text"]))
     else:
-        err = quota.get("error") or "unavailable"
+        err = _escape_markdown_cell(quota.get("error") or "unavailable")
         lines.append(f"_Quota unavailable: {err}_")
 
 
@@ -2459,25 +2612,25 @@ def _append_artifact_quota(
         lines.append("| --- | --- | ---: | :---: | ---: | --- |")
         has_bucket = False
         for group in groups:
-            gname = group.get("name") or "Quota"
+            gname = _escape_markdown_cell(group.get("name") or "Quota")
             for bucket in group.get("buckets") or []:
                 has_bucket = True
-                wlabel = bucket.get("window_label") or bucket.get("name") or "Quota"
+                wlabel = _escape_markdown_cell(bucket.get("window_label") or bucket.get("name") or "Quota")
                 pct_val = float(bucket.get("remaining_percent", 0.0))
                 pct_str = f"{pct_val:.1f}%"
                 bar = f"`{_progress_bar(pct_val)}`"
-                resets_in = bucket.get("resets_in") or "-"
+                resets_in = _escape_markdown_cell(bucket.get("resets_in") or "-")
                 reset_time = bucket.get("reset_time") or "-"
-                reset_cell = f"`{reset_time}`" if reset_time != "-" else "-"
+                reset_cell = _md_code(reset_time) if reset_time != "-" else "-"
                 lines.append(
                     f"| {gname} | {wlabel} | {pct_str} | {bar} | {resets_in} | {reset_cell} |"
                 )
         if not has_bucket and quota.get("summary_text"):
-            lines.extend(["```text", quota["summary_text"], "```"])
+            lines.extend(_md_code_block(quota["summary_text"]))
     elif quota.get("available") and quota.get("summary_text"):
-        lines.extend(["```text", quota["summary_text"], "```"])
+        lines.extend(_md_code_block(quota["summary_text"]))
     else:
-        err = quota.get("error") or "unavailable"
+        err = _escape_markdown_cell(quota.get("error") or "unavailable")
         lines.append(f"_Quota unavailable: {err}_")
 
 
@@ -2486,12 +2639,12 @@ def _format_low_quota_warnings(quota: Optional[Mapping[str, Any]]) -> List[str]:
     if quota is None or not quota.get("available"):
         return low_buckets
     for group in quota.get("groups") or []:
-        gname = group.get("name") or "Quota"
+        gname = _escape_markdown_cell(group.get("name") or "Quota")
         for bucket in group.get("buckets") or []:
             pct = float(bucket.get("remaining_percent", 0.0))
             if pct < 20.0:
-                wlabel = bucket.get("window_label") or bucket.get("name") or "Quota"
-                resets_in = bucket.get("resets_in") or "unknown"
+                wlabel = _escape_markdown_cell(bucket.get("window_label") or bucket.get("name") or "Quota")
+                resets_in = _escape_markdown_cell(bucket.get("resets_in") or "unknown")
                 low_buckets.append(f"{gname} ({wlabel}: {pct:.1f}%, resets in {resets_in})")
     return low_buckets
 
@@ -2507,13 +2660,13 @@ def _format_window_reset_suffix(window: Mapping[str, Any], markdown: bool = True
             distinct_resets.append((str(bg.get("group") or "Quota"), rt))
     if len(distinct_resets) > 1:
         if markdown:
-            parts = [f"{g}: `{rt}`" for g, rt in distinct_resets]
+            parts = [f"{_escape_markdown_cell(g)}: {_md_code(rt)}" for g, rt in distinct_resets]
         else:
             parts = [f"{g}: {rt}" for g, rt in distinct_resets]
         return f" (resets: {', '.join(parts)})"
     reset_time = window.get("reset_time")
     if isinstance(reset_time, str) and reset_time:
-        return f" (resets `{reset_time}`)" if markdown else f" (resets {reset_time})"
+        return f" (resets {_md_code(reset_time)})" if markdown else f" (resets {reset_time})"
     return ""
 
 
@@ -2675,12 +2828,12 @@ def format_markdown(report: Mapping[str, Any]) -> str:
     unreadable = report.get("unreadable_subagents") or []
 
     model_names = [m["model"] for m in models]
-    models_label = ", ".join(f"`{name}`" for name in model_names) if model_names else "none recorded"
+    models_label = ", ".join(_md_code(name, in_table=False) for name in model_names) if model_names else "none recorded"
 
     lines: List[str] = [
         "### Conversation Token Usage",
         "",
-        f"- **Conversation ID**: `{conv_id}`",
+        f"- **Conversation ID**: {_md_code(conv_id, in_table=False)}",
     ]
     if resolved_by == "most_recent":
         lines.append(
@@ -2726,16 +2879,16 @@ def format_all_markdown(report: Mapping[str, Any]) -> str:
     combined_models = report.get("combined_models") or []
     combined_totals = report.get("combined_totals") or _totals_from_models([])
     model_names = [m["model"] for m in combined_models]
-    models_label = ", ".join(f"`{name}`" for name in model_names) if model_names else "none recorded"
+    models_label = ", ".join(_md_code(name, in_table=False) for name in model_names) if model_names else "none recorded"
 
     reset_suffix = _format_window_reset_suffix(window, markdown=True)
     lines: List[str] = [
-        f"## Token Usage Summary ({label})",
+        f"## Token Usage Summary ({_escape_markdown_cell(label)})",
         "",
-        f"- **Window**: `{window.get('since', '-')}` to `{window.get('until', '-')}`{reset_suffix}",
+        f"- **Window**: {_md_code(window.get('since', '-'), in_table=False)} to {_md_code(window.get('until', '-'), in_table=False)}{reset_suffix}",
     ]
     if window.get("fallback_reason"):
-        lines.append(f"- **Window Note**: {window['fallback_reason']}")
+        lines.append(f"- **Window Note**: {_escape_markdown_cell(window['fallback_reason'])}")
     lines.extend(
         [
             f"- **Conversations Matched**: {report.get('conversation_count', len(conversations))}",
@@ -2763,7 +2916,7 @@ def format_all_markdown(report: Mapping[str, Any]) -> str:
         conv_main_totals = conv.get("totals") or _totals_from_models([])
         conv_model_names = [m["model"] for m in conv_models]
         conv_models_label = (
-            ", ".join(f"`{name}`" for name in conv_model_names)
+            ", ".join(_md_code(name, in_table=False) for name in conv_model_names)
             if conv_model_names
             else "none recorded"
         )
@@ -2772,12 +2925,12 @@ def format_all_markdown(report: Mapping[str, Any]) -> str:
                 "",
                 "---",
                 "",
-                f"### {conv_name} (`{conv_id}`)",
+                f"### {conv_name} ({_md_code(conv_id, in_table=False)})",
                 "",
                 f"- **Conversation Name**: {conv_name}",
-                f"- **Conversation ID**: `{conv_id}`",
-                f"- **Source**: {conv.get('source') or 'unknown'}",
-                f"- **Last Activity**: `{conv.get('last_activity') or '-'}`",
+                f"- **Conversation ID**: {_md_code(conv_id, in_table=False)}",
+                f"- **Source**: {_escape_markdown_cell(conv.get('source') or 'unknown')}",
+                f"- **Last Activity**: {_md_code(conv.get('last_activity') or '-', in_table=False)}",
                 f"- **Grand Total Tokens**: **{conv_totals['total_tokens']:,}**",
                 f"- **Estimated Cost (API-equiv.)**: {_format_cost_summary(conv_totals, markdown=True)}",
                 f"- **Models Consumed**: {conv_models_label}",
@@ -2822,7 +2975,7 @@ def format_artifact(report: Mapping[str, Any]) -> str:
     quota = report.get("quota")
 
     model_names = [m["model"] for m in models]
-    models_label = ", ".join(f"`{name}`" for name in model_names) if model_names else "none recorded"
+    models_label = ", ".join(_md_code(name) for name in model_names) if model_names else "none recorded"
     ctx_summary = _format_context_window_summary(report, markdown=True, include_bar=True)
 
     compact_breakdown = (
@@ -2836,7 +2989,7 @@ def format_artifact(report: Mapping[str, Any]) -> str:
         "",
         "| Metric | Value |",
         "| --- | --- |",
-        f"| **Conversation ID** | `{conv_id}` |",
+        f"| **Conversation ID** | {_md_code(conv_id)} |",
         f"| **Grand Total Tokens** | **{totals['total_tokens']:,}** ({compact_breakdown}) |",
         f"| **Estimated Cost** | {_format_cost_summary(totals, markdown=True)} |",
         f"| **Models Consumed** | {models_label} |",
@@ -2844,7 +2997,7 @@ def format_artifact(report: Mapping[str, Any]) -> str:
         f"| **Context Window** | {ctx_summary} |",
     ]
     if quota and quota.get("fetched_at"):
-        lines.append(f"| **Quota Checked** | `{quota['fetched_at']}` |")
+        lines.append(f"| **Quota Checked** | {_md_code(quota['fetched_at'])} |")
     if resolved_by == "most_recent":
         lines.append(
             "| **Resolution Note** | Fell back to the most recently modified transcript |"
@@ -2900,7 +3053,7 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
     quota = report.get("quota")
 
     model_names = [m["model"] for m in combined_models]
-    models_label = ", ".join(f"`{name}`" for name in model_names) if model_names else "none recorded"
+    models_label = ", ".join(_md_code(name) for name in model_names) if model_names else "none recorded"
     compact_breakdown = (
         f"in {format_compact_tokens(combined_totals['input_tokens'])}"
         f" · cache {format_compact_tokens(combined_totals['cache_read_tokens'])}"
@@ -2909,14 +3062,14 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
     reset_suffix = _format_window_reset_suffix(window, markdown=True)
 
     lines: List[str] = [
-        f"# Token Usage & Quota ({label})",
+        f"# Token Usage & Quota ({_escape_markdown_cell(label)})",
         "",
         "| Metric | Value |",
         "| --- | --- |",
-        f"| **Window** | `{window.get('since', '-')}` to `{window.get('until', '-')}`{reset_suffix} |",
+        f"| **Window** | {_md_code(window.get('since', '-'))} to {_md_code(window.get('until', '-'))}{reset_suffix} |",
     ]
     if window.get("fallback_reason"):
-        lines.append(f"| **Window Note** | {window['fallback_reason']} |")
+        lines.append(f"| **Window Note** | {_escape_markdown_cell(window['fallback_reason'])} |")
     lines.extend(
         [
             f"| **Conversations Matched** | {report.get('conversation_count', len(conversations))} |",
@@ -2928,7 +3081,7 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
         ]
     )
     if quota and quota.get("fetched_at"):
-        lines.append(f"| **Quota Checked** | `{quota['fetched_at']}` |")
+        lines.append(f"| **Quota Checked** | {_md_code(quota['fetched_at'])} |")
 
     low_buckets = _format_low_quota_warnings(quota)
     if low_buckets:
@@ -2961,18 +3114,18 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
             conv_main_totals = conv.get("totals") or _totals_from_models([])
             conv_model_names = [m["model"] for m in conv_models]
             conv_models_label = (
-                ", ".join(f"`{name}`" for name in conv_model_names)
+                ", ".join(_md_code(name, in_table=False) for name in conv_model_names)
                 if conv_model_names
                 else "none recorded"
             )
             lines.extend(
                 [
-                    f"### {conv_name} (`{conv_id}`)",
+                    f"### {conv_name} ({_md_code(conv_id, in_table=False)})",
                     "",
                     f"- **Conversation Name**: {conv_name}",
-                    f"- **Conversation ID**: `{conv_id}`",
-                    f"- **Source**: {conv.get('source') or 'unknown'}",
-                    f"- **Last Activity**: `{conv.get('last_activity') or '-'}`",
+                    f"- **Conversation ID**: {_md_code(conv_id, in_table=False)}",
+                    f"- **Source**: {_escape_markdown_cell(conv.get('source') or 'unknown')}",
+                    f"- **Last Activity**: {_md_code(conv.get('last_activity') or '-', in_table=False)}",
                     f"- **Grand Total Tokens**: **{conv_totals['total_tokens']:,}**",
                     f"- **Estimated Cost**: {_format_cost_summary(conv_totals, markdown=True)}",
                     f"- **Models Consumed**: {conv_models_label}",
