@@ -84,19 +84,15 @@ see [Differences from the Antigravity plugin](#differences-from-the-antigravity-
 
 ## Installation
 
-Inside a Claude Code session, install directly from GitHub:
+Claude Code does not install a plugin from a raw URL. Add the repository as a
+marketplace first, then install the plugin from it. Inside a Claude Code session:
 
 ```text
-/plugin install https://github.com/tytso/claude-token-usage
+/plugin marketplace add tytso/claude-token-usage
+/plugin install token-usage@teds-token-usage
 ```
 
 Or from a terminal:
-
-```bash
-claude plugin install https://github.com/tytso/claude-token-usage
-```
-
-On older versions of Claude Code that require registering the marketplace first:
 
 ```bash
 claude plugin marketplace add tytso/claude-token-usage
@@ -434,8 +430,8 @@ The directory is created with mode `0700` and the database with mode `0600`.
 - The primary repository where this plugin is developed is at
   https://github.com/tytso/teds-kernel-skills. It is mirrored to
   https://github.com/tytso/claude-token-usage as a standalone repository
-  containing only this plugin to make it easier to install using
-  `/plugin install`.
+  containing only this plugin, which doubles as its marketplace, to make it
+  easier to install using `/plugin marketplace add` and `/plugin install`.
 - Counts reflect completed responses written to the session transcript; the
   currently in-flight response is recorded after the turn finishes.
 - Claude Code's transcript format and `/usage` text are internal and can change
