@@ -10,7 +10,7 @@ description: >-
   much quota remains for the current conversation or recent conversations,
   for a leaderboard of the heaviest or most expensive sessions, for generation
   speed (tok/s), or to enable or disable the token-usage status line.
-argument-hint: "[artifact | all [WINDOW] | leaderboard [WINDOW] [SORT] [N] | statusline on|off]"
+argument-hint: "[artifact | all [WINDOW] | leaderboard [WINDOW] [SORT] [N] [artifact] | statusline on|off]"
 allowed-tools:
   - mcp__plugin_token-usage_token-usage-mcp__get_conversation_token_usage
   - mcp__plugin_token-usage_token-usage-mcp__get_token_usage_leaderboard
@@ -109,6 +109,21 @@ fastest sessions, or all-time / 30-day / 7-day rankings:
 3. Present the report verbatim. Sessions marked `†` are ones whose transcript
    Claude Code has since deleted; their totals come from the plugin's history
    index.
+
+When the user asks for the leaderboard as an artifact or dashboard (for
+example, on Remote Control, where no panel is shown):
+
+1. Write the page with the requested window, sort and size. It is a finished,
+   self-contained page: do not read or edit it.
+   ```bash
+   python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --leaderboard --all all --sort tokens --top 25 --format html --output "${CLAUDE_PLUGIN_DATA}/leaderboard.html"
+   ```
+2. If the `Artifact` tool is available, publish that file with it. Use the same
+   path on later runs so the same artifact is updated in place. Otherwise give
+   the user the file path.
+3. Reply with one line: sessions, total tokens and estimated cost for the
+   window, taken from `get_token_usage_leaderboard` with the same arguments
+   rather than from the page.
 
 ## Status line (`statusline on` / `statusline off`)
 

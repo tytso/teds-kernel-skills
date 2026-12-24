@@ -27,7 +27,9 @@ see [Differences from the Antigravity plugin](#differences-from-the-antigravity-
   standalone HTML snapshot and publishes it with Claude Code's `Artifact` tool
   when available (private to you until you share it). `--format artifact`
   produces a Markdown dashboard with a summary table, Unicode quota progress
-  bars, and low-quota `[!WARNING]` alerts.
+  bars, and low-quota `[!WARNING]` alerts. `/token-usage leaderboard artifact`
+  publishes the leaderboard, heatmap included, the same way, which gives Remote
+  Control users on the web a dashboard without the panel.
 - **Per-model breakdown**: Lists every model identifier invoked in the
   conversation along with call count, uncached input tokens, cache read tokens,
   cache write tokens, output tokens, total tokens, cache hit rate, and estimated
@@ -145,7 +147,8 @@ Invoke `/token-usage` in chat, or ask naturally:
 > Show the total tokens, models consumed, and remaining quota for this conversation.
 
 - **Terminal, IDE extensions, and Remote Control**: Displays the Markdown report
-  in chat. A terminal cannot display the panel.
+  in chat. A terminal cannot display the panel; use the status line for
+  at-a-glance numbers and `/token-usage leaderboard artifact` for a dashboard.
 - **Claude desktop app (Code sessions)**: Shows the interactive **Token Usage**
   panel inline in the conversation. To keep it visible beside the chat, click the
   panel's button for showing it in another pane; the app does not do this
@@ -388,6 +391,14 @@ The directory is created with mode `0700` and the database with mode `0600`.
   Claude's standard multipliers (1.25x input for 5-minute writes, 2x for 1-hour
   writes) instead of the plain input rate.
 - **No Gemini/GPT rates or placeholder model IDs** in the bundled catalog.
+- **No precision speed hooks**: Antigravity's optional Tier 2 hooks are not
+  ported. Claude Code transcripts time every response, so speed comes from them,
+  with the status line payload's API duration as a fallback. There is no
+  in-flight timer.
+- **No sidebar entrypoints**: Claude has no host entrypoint API, so there is no
+  `aux_pane` / `global` entrypoint and no sidebar preference.
+- **Leaderboards are kept across transcript cleanup**: The history index keeps
+  sessions whose transcripts Claude Code has deleted, marked `†`.
 
 ## Notes
 
