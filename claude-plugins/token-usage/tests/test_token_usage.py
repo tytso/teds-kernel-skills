@@ -871,5 +871,104 @@ class TestPreferencesAndStatusline(unittest.TestCase):
             self.assertEqual(token_usage.main(["--set-pref", "nope=1"]), 2)
 
 
+
+def _mcp_call(name: str, arguments: dict, req_id: int = 1) -> dict:
+    return mcp_server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+    )["result"]
+
+
+def _mcp_tool_names() -> list:
+    res = mcp_server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    return [t["name"] for t in res["result"]["tools"]]
+
+
+class TestMcpLeaderboardAndPreferences(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.cfg = self.tmp / ".claude"
+        self.env = {
+            "HOME": str(self.tmp),
+            "CLAUDE_CONFIG_DIR": str(self.cfg),
+            "CLAUDE_PLUGIN_DATA": str(self.tmp / "data"),
+            "TOKEN_USAGE_INDEX_DB": str(self.tmp / "data" / "idx.sqlite3"),
+        }
+        _write_claude_transcript(self.cfg, "-p", SID_A, [_assistant_line("m1", "2026-12-24T10:00:00Z", 9)])
+        self._patch = mock.patch.dict(os.environ, self.env, clear=False)
+        self._patch.start()
+        for flag in ("TOKEN_USAGE_DISABLE_LEADERBOARD", "TOKEN_USAGE_DISABLE_PREFS_WRITE", "TOKEN_USAGE_CURRENT_SESSION_ONLY"):
+            os.environ.pop(flag, None)
+
+    def tearDown(self) -> None:
+        self._patch.stop()
+        self._tmp.cleanup()
+
+    def test_tools_list_and_gating(self) -> None:
+        names = _mcp_tool_names()
+        for tool in (
+            mcp_server.TOOL_NAME,
+            mcp_server.LEADERBOARD_TOOL_NAME,
+            mcp_server.GET_PREFS_TOOL_NAME,
+            mcp_server.UPDATE_PREFS_TOOL_NAME,
+        ):
+            self.assertIn(tool, names)
+        for flag in ("TOKEN_USAGE_DISABLE_LEADERBOARD", "TOKEN_USAGE_CURRENT_SESSION_ONLY"):
+            with mock.patch.dict(os.environ, {flag: "1"}):
+                self.assertNotIn(mcp_server.LEADERBOARD_TOOL_NAME, _mcp_tool_names())
+                res = _mcp_call(mcp_server.LEADERBOARD_TOOL_NAME, {})
+                self.assertTrue(res["isError"])
+                self.assertIn(flag, res["content"][0]["text"])
+        with mock.patch.dict(os.environ, {"TOKEN_USAGE_DISABLE_PREFS_WRITE": "yes"}):
+            self.assertNotIn(mcp_server.UPDATE_PREFS_TOOL_NAME, _mcp_tool_names())
+            res = _mcp_call(mcp_server.UPDATE_PREFS_TOOL_NAME, {"statusline": True})
+            self.assertTrue(res["isError"])
+            self.assertFalse((self.cfg / "settings.json").exists())
+
+    def test_leaderboard_tool(self) -> None:
+        res = _mcp_call(
+            mcp_server.LEADERBOARD_TOOL_NAME,
+            {"window": "30d", "sort_by": "cost", "limit": 5, "format": "text", "app_data_dir": str(self.cfg)},
+        )
+        self.assertFalse(res["isError"], res)
+        self.assertIn("Token Usage Leaderboard (Last 30 days)", res["content"][0]["text"])
+        self.assertNotIn("structuredContent", res)
+        report = res["_meta"][mcp_server.REPORT_META]
+        self.assertEqual(report["leaderboard"][0]["conversation_id"], SID_A)
+        for bad in (
+            {"window": "bogus"},
+            {"sort_by": "nope"},
+            {"limit": 0},
+            {"limit": "3"},
+            {"use_cache": "yes"},
+            {"format": "html"},
+            {"extra": 1},
+            {"app_data_dir": str(self.tmp / "elsewhere")},
+        ):
+            self.assertTrue(_mcp_call(mcp_server.LEADERBOARD_TOOL_NAME, bad)["isError"], bad)
+
+    def test_preference_tools(self) -> None:
+        res = _mcp_call(mcp_server.GET_PREFS_TOOL_NAME, {})
+        self.assertFalse(res["isError"])
+        self.assertIn("statusline: False", res["content"][0]["text"])
+        self.assertTrue(_mcp_call(mcp_server.GET_PREFS_TOOL_NAME, {"x": 1})["isError"])
+
+        res = _mcp_call(mcp_server.UPDATE_PREFS_TOOL_NAME, {"statusline": True})
+        self.assertFalse(res["isError"], res)
+        self.assertIn("installed", res["content"][0]["text"])
+        settings = json.loads((self.cfg / "settings.json").read_text(encoding="utf-8"))
+        self.assertIn("statusline.py", settings["statusLine"]["command"])
+        res = _mcp_call(mcp_server.UPDATE_PREFS_TOOL_NAME, {"statusline": False})
+        self.assertIn("removed", res["content"][0]["text"])
+        self.assertNotIn("statusLine", json.loads((self.cfg / "settings.json").read_text(encoding="utf-8")))
+        for bad in ({}, {"statusline": "true"}, {"other": True}):
+            self.assertTrue(_mcp_call(mcp_server.UPDATE_PREFS_TOOL_NAME, bad)["isError"], bad)
+
+
 if __name__ == "__main__":
     unittest.main()

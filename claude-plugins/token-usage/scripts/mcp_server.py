@@ -8,23 +8,29 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import history_index  # noqa: E402
+import preferences  # noqa: E402
 import token_usage  # noqa: E402
 
 SERVER_NAME = "token-usage"
 SERVER_VERSION = "1.1.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 TOOL_NAME = "get_conversation_token_usage"
+LEADERBOARD_TOOL_NAME = "get_token_usage_leaderboard"
+GET_PREFS_TOOL_NAME = "get_token_usage_preferences"
+UPDATE_PREFS_TOOL_NAME = "update_token_usage_preferences"
 APP_URI = "ui://token-usage/app.html"
 APP_MIME_TYPE = "text/html;profile=mcp-app"
 UI_EXTENSION = "io.modelcontextprotocol/ui"
 CLIENT_CAPABILITIES_META = "io.modelcontextprotocol/clientCapabilities"
 REPORT_META = "token-usage/report"
+PREFS_META = "token-usage/preferences"
 QUOTA_CACHE_TTL_SECONDS = 30.0
 
 _quota_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -128,6 +134,146 @@ TOOL_DEFINITION: Dict[str, Any] = {
 }
 
 
+LEADERBOARD_TOOL_DEFINITION: Dict[str, Any] = {
+    "name": LEADERBOARD_TOOL_NAME,
+    "description": (
+        "Rank the Claude Code sessions that ran on this computer over a time window "
+        "(all time by default) by tokens, cost, output, calls, cache savings, "
+        "generation speed, or recency, with combined totals, per-model usage, active "
+        "days / streak / peak day, and a daily activity series. Uses an incremental "
+        "local index, so repeated calls are fast."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "window": {
+                "type": "string",
+                "description": (
+                    "'all' (default), '<N>d' such as '7d' or '30d', a number of hours "
+                    "or '<N>h', '5h' (current 5-hour quota bucket), or 'weekly'."
+                ),
+                "default": "all",
+            },
+            "sort_by": {
+                "type": "string",
+                "enum": sorted(history_index.VALID_SORT_BY),
+                "description": "Ranking metric (default: tokens).",
+                "default": "tokens",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": history_index.MAX_LEADERBOARD_LIMIT,
+                "description": "Number of sessions to return (default: 10).",
+                "default": history_index.DEFAULT_LEADERBOARD_LIMIT,
+            },
+            "app_data_dir": {
+                "type": "string",
+                "description": "Limit the scan to one Claude config directory.",
+            },
+            "include_subagents": {
+                "type": "boolean",
+                "description": "Count subagent usage toward each session (default: true).",
+                "default": True,
+            },
+            "include_quota": {
+                "type": "boolean",
+                "description": "Include the 5-hour/weekly quota summary (default: false).",
+                "default": False,
+            },
+            "force_refresh_quota": {
+                "type": "boolean",
+                "description": "Bypass the 30s quota cache (default: false).",
+                "default": False,
+            },
+            "use_cache": {
+                "type": "boolean",
+                "description": "Use the on-disk history index (default: true).",
+                "default": True,
+            },
+            "format": {
+                "type": "string",
+                "enum": ["markdown", "artifact", "json", "text"],
+                "description": "Text presentation format for the tool result (default: markdown).",
+                "default": "markdown",
+            },
+        },
+        "additionalProperties": False,
+    },
+    "annotations": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+}
+
+GET_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
+    "name": GET_PREFS_TOOL_NAME,
+    "description": (
+        "Show the token-usage plugin's preferences, including whether its status "
+        "line is installed in Claude Code's settings.json."
+    ),
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    "annotations": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "_meta": {"ui": {"visibility": ["model", "app"]}},
+}
+
+UPDATE_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
+    "name": UPDATE_PREFS_TOOL_NAME,
+    "description": (
+        "Change the token-usage plugin's preferences. statusline=true adds this "
+        "plugin's status line to Claude Code's settings.json (saving any status line "
+        "it replaces); statusline=false removes it and restores the saved one. Use "
+        "only when the user asks to enable or disable the token-usage status line."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "statusline": {
+                "type": "boolean",
+                "description": "Install (true) or remove (false) the token-usage status line.",
+            },
+        },
+        "additionalProperties": False,
+    },
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "_meta": {"ui": {"visibility": ["model", "app"]}},
+}
+
+
+def _session_only() -> bool:
+    return preferences.env_flag("TOKEN_USAGE_CURRENT_SESSION_ONLY")
+
+
+def _leaderboard_disabled_reason() -> Optional[str]:
+    if preferences.env_flag("TOKEN_USAGE_DISABLE_LEADERBOARD"):
+        return "The leaderboard is disabled by TOKEN_USAGE_DISABLE_LEADERBOARD."
+    if _session_only():
+        return "Cross-session queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY."
+    return None
+
+
+def _build_tools_list() -> List[Dict[str, Any]]:
+    tools: List[Dict[str, Any]] = [TOOL_DEFINITION]
+    if _leaderboard_disabled_reason() is None:
+        tools.append(LEADERBOARD_TOOL_DEFINITION)
+    tools.append(GET_PREFS_TOOL_DEFINITION)
+    if not preferences.env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE"):
+        tools.append(UPDATE_PREFS_TOOL_DEFINITION)
+    return tools
+
+
 def _jsonrpc_result(req_id: Any, result: Any) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
@@ -217,17 +363,45 @@ def _validate_mcp_transcript_path(
     )
 
 
+def _wants_structured(params: Mapping[str, Any]) -> bool:
+    # Claude Code shows the model structuredContent *instead of* the text, which
+    # would replace the requested format with raw JSON. Send it only to hosts
+    # that render the panel.
+    meta = params.get("_meta")
+    per_request = meta.get(CLIENT_CAPABILITIES_META) if isinstance(meta, Mapping) else None
+    return _client_renders_ui or _advertises_ui(per_request)
+
+
+def _report_result(params: Mapping[str, Any], rendered: str, report: Mapping[str, Any]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        "content": [{"type": "text", "text": rendered}],
+        "isError": False,
+        "_meta": {REPORT_META: report},
+    }
+    if _wants_structured(params):
+        result["structuredContent"] = report
+    return result
+
+
 def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
     name = params.get("name")
-    if name != TOOL_NAME:
-        return _tool_error(f"Unknown tool: {name!r}")
-
     arguments = params.get("arguments")
     if arguments is None:
         arguments = {}
     if not isinstance(arguments, Mapping):
         return _tool_error("Tool arguments must be a JSON object.")
+    if name == TOOL_NAME:
+        return _handle_conversation_tool(params, arguments)
+    if name == LEADERBOARD_TOOL_NAME:
+        return _handle_leaderboard_tool(params, arguments)
+    if name == GET_PREFS_TOOL_NAME:
+        return _handle_get_prefs_tool(params, arguments)
+    if name == UPDATE_PREFS_TOOL_NAME:
+        return _handle_update_prefs_tool(params, arguments)
+    return _tool_error(f"Unknown tool: {name!r}")
 
+
+def _handle_conversation_tool(params: Mapping[str, Any], arguments: Mapping[str, Any]) -> Dict[str, Any]:
     allowed_keys = {
         "conversation_id",
         "transcript_path",
@@ -264,7 +438,7 @@ def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
     if fmt not in ("markdown", "artifact", "json", "text"):
         return _tool_error("format must be one of: markdown, artifact, json, text.")
 
-    if (os.environ.get("TOKEN_USAGE_CURRENT_SESSION_ONLY") or "").strip().lower() in ("1", "true", "yes", "on"):
+    if _session_only():
         pinned_cid = (os.environ.get("CLAUDE_SESSION_ID") or "").strip()
         if not pinned_cid:
             return _tool_error(
@@ -316,19 +490,146 @@ def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
     else:
         rendered = token_usage.format_markdown(report)
 
-    result: Dict[str, Any] = {
-        "content": [{"type": "text", "text": rendered}],
-        "isError": False,
-        "_meta": {REPORT_META: report},
+    return _report_result(params, rendered, report)
+
+
+def _handle_leaderboard_tool(params: Mapping[str, Any], arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    disabled = _leaderboard_disabled_reason()
+    if disabled is not None:
+        return _tool_error(disabled)
+    allowed_keys = {
+        "window",
+        "sort_by",
+        "limit",
+        "app_data_dir",
+        "include_subagents",
+        "include_quota",
+        "force_refresh_quota",
+        "use_cache",
+        "format",
     }
-    # Claude Code shows the model structuredContent *instead of* the text, which
-    # would replace the requested format with raw JSON. Send it only to hosts
-    # that render the panel.
-    meta = params.get("_meta")
-    per_request = meta.get(CLIENT_CAPABILITIES_META) if isinstance(meta, Mapping) else None
-    if _client_renders_ui or _advertises_ui(per_request):
-        result["structuredContent"] = report
+    unknown = sorted(set(arguments.keys()) - allowed_keys)
+    if unknown:
+        return _tool_error(f"Unknown argument(s): {', '.join(unknown)}")
+    window = arguments.get("window", "all")
+    sort_by = arguments.get("sort_by", "tokens")
+    limit = arguments.get("limit", history_index.DEFAULT_LEADERBOARD_LIMIT)
+    app_data_dir = arguments.get("app_data_dir")
+    fmt = arguments.get("format", "markdown")
+    if not isinstance(window, str):
+        return _tool_error("window must be a string.")
+    if not isinstance(sort_by, str):
+        return _tool_error("sort_by must be a string.")
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return _tool_error("limit must be an integer.")
+    if app_data_dir is not None and not isinstance(app_data_dir, str):
+        return _tool_error("app_data_dir must be a string.")
+    flags: Dict[str, bool] = {}
+    for key, default in (
+        ("include_subagents", True),
+        ("include_quota", False),
+        ("force_refresh_quota", False),
+        ("use_cache", True),
+    ):
+        val = arguments.get(key, default)
+        if not isinstance(val, bool):
+            return _tool_error(f"{key} must be a boolean.")
+        flags[key] = val
+    if fmt not in ("markdown", "artifact", "json", "text"):
+        return _tool_error("format must be one of: markdown, artifact, json, text.")
+    try:
+        validated_app_dir = _validate_mcp_app_data_dir(app_data_dir) if app_data_dir else None
+        token_usage.parse_time_window_spec(window)
+    except ValueError as exc:
+        return _tool_error(str(exc))
+
+    quota_data = (
+        _get_quota_cached(force_refresh=flags["force_refresh_quota"])
+        if flags["include_quota"]
+        else None
+    )
+    try:
+        report = history_index.analyze_leaderboard(
+            token_usage,
+            window_spec=window,
+            sort_by=sort_by,
+            limit=limit,
+            app_data_dir=validated_app_dir,
+            include_subagents=flags["include_subagents"],
+            include_quota=False,
+            quota_data=quota_data,
+            use_cache=flags["use_cache"],
+        )
+    except (ValueError, OSError) as exc:
+        return _tool_error(str(exc))
+    rendered = {
+        "markdown": token_usage.format_leaderboard_markdown,
+        "artifact": token_usage.format_leaderboard_artifact,
+        "json": token_usage.format_leaderboard_json,
+        "text": token_usage.format_leaderboard_text,
+    }[fmt](report)
+    return _report_result(params, rendered, report)
+
+
+def _prefs_result(
+    params: Mapping[str, Any], prefs: Mapping[str, Any], note: Optional[str] = None
+) -> Dict[str, Any]:
+    lines = [
+        f"statusline: {prefs.get('statusline')}",
+        f"settings.json: {prefs.get('statusline_settings_path')}",
+        f"preferences file: {prefs.get('prefs_path')}",
+    ]
+    if note:
+        lines.insert(0, note)
+    result: Dict[str, Any] = {
+        "content": [{"type": "text", "text": "\n".join(lines)}],
+        "isError": False,
+        "_meta": {PREFS_META: dict(prefs)},
+    }
+    if _wants_structured(params):
+        result["structuredContent"] = dict(prefs)
     return result
+
+
+def _handle_get_prefs_tool(params: Mapping[str, Any], arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    if arguments:
+        return _tool_error(f"Unknown argument(s): {', '.join(sorted(arguments))}")
+    return _prefs_result(params, preferences.load_preferences())
+
+
+def _handle_update_prefs_tool(params: Mapping[str, Any], arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    if preferences.env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE"):
+        return _tool_error("Preference writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
+    unknown = sorted(set(arguments) - preferences.ALLOWED_PREF_KEYS)
+    if unknown:
+        return _tool_error(f"Unknown argument(s): {', '.join(unknown)}")
+    if not arguments:
+        return _tool_error("Pass at least one preference to change, such as statusline.")
+    for key, val in arguments.items():
+        if not isinstance(val, bool):
+            return _tool_error(f"{key} must be a boolean.")
+    try:
+        result = preferences.save_preferences(dict(arguments))
+    except (ValueError, OSError) as exc:
+        return _tool_error(str(exc))
+    sync = result.pop("statusline_sync", None) or {}
+    if sync.get("error"):
+        return _tool_error(f"Could not update {sync.get('settings_path')}: {sync['error']}")
+    note = None
+    if sync:
+        if sync.get("enabled"):
+            note = (
+                f"Token-usage status line installed in {sync.get('settings_path')}"
+                + (" (previous status line saved)." if sync.get("saved_previous") else ".")
+                + " Claude Code shows it on its next status line refresh or in a new session."
+            )
+        elif sync.get("restored_previous"):
+            note = f"Token-usage status line removed; previous status line restored in {sync.get('settings_path')}."
+        elif sync.get("changed"):
+            note = f"Token-usage status line removed from {sync.get('settings_path')}."
+        else:
+            note = "The token-usage status line was not installed; nothing changed."
+    return _prefs_result(params, result, note)
 
 
 def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
@@ -381,7 +682,7 @@ def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
         return _jsonrpc_result(req_id, {})
 
     if method == "tools/list":
-        return _jsonrpc_result(req_id, {"tools": [TOOL_DEFINITION]})
+        return _jsonrpc_result(req_id, {"tools": _build_tools_list()})
 
     if method == "tools/call":
         return _jsonrpc_result(req_id, _handle_tool_call(params))

@@ -146,7 +146,8 @@ Invoke `/token-usage` in chat, or ask naturally:
 - **Other hosts that render MCP Apps**: Shows the panel where the host places it.
 
 `/token-usage artifact` writes and publishes the dashboard; re-running it updates
-the same page. `/token-usage all 5h` (or a number of hours, a number of days such as `30d`,
+the same page. `/token-usage leaderboard 30d cost` ranks recent sessions, and
+`/token-usage statusline on` installs the status line. `/token-usage all 5h` (or a number of hours, a number of days such as `30d`,
 `weekly`, or `all` for all time) reports
 on every recent conversation.
 
@@ -154,7 +155,10 @@ If another command already uses the short name, use `/token-usage:token-usage`.
 
 ### 2. MCP Tool (`token-usage-mcp`)
 
-The plugin registers a read-only stdio MCP server exposing:
+The plugin registers a local stdio MCP server. It makes no network calls. It
+reads local transcripts and writes only its own
+[history index](#leaderboard-history-index) and, when asked, the status line
+entry in your settings. It exposes:
 
 - `get_conversation_token_usage`
   - `conversation_id` *(string, optional)*: Target session ID.
@@ -166,6 +170,28 @@ The plugin registers a read-only stdio MCP server exposing:
   - `force_refresh_quota` *(boolean, default `false`)*: Bypass the 30s cache.
   - `format` *(`"markdown"` | `"artifact"` | `"json"` | `"text"`, default `"markdown"`)*:
     Text output format (`"artifact"` renders the Markdown dashboard).
+
+- `get_token_usage_leaderboard`
+  - `window` *(string, default `"all"`)*: `"all"`, `"<N>d"` (`"7d"`, `"30d"`),
+    hours (`"48"` or `"48h"`), `"5h"`, or `"weekly"`.
+  - `sort_by` *(`"tokens"` | `"cost"` | `"output"` | `"calls"` | `"cache_savings"` | `"speed"` | `"recent"`, default `"tokens"`)*
+  - `limit` *(integer `1..100`, default `10`)*
+  - `app_data_dir`, `include_subagents` *(default `true`)*, `include_quota`
+    *(default `false`)*, `force_refresh_quota`, `use_cache` *(default `true`)*,
+    and `format` *(as above)*.
+
+- `get_token_usage_preferences` and `update_token_usage_preferences`
+  *(`statusline`: boolean)*: inspect or change the plugin's preferences. The
+  update tool installs or removes the status line. The skill does not
+  pre-approve it, so Claude Code asks before it runs.
+
+Environment controls for the server:
+
+- `TOKEN_USAGE_DISABLE_LEADERBOARD=1` hides the leaderboard tool.
+- `TOKEN_USAGE_CURRENT_SESSION_ONLY=1` limits the conversation tool to the
+  current session and hides the leaderboard.
+- `TOKEN_USAGE_DISABLE_PREFS_WRITE=1` hides the update tool and blocks preference
+  writes.
 
 And the UI resource:
 
@@ -232,7 +258,7 @@ Display live token, estimated cost (`Cost: $0.45`), context window
 usage in the Claude Code status line
 (does **not** run `/usage` on refresh). A plugin cannot install a status line
 by itself, so the plugin can add one to your Claude Code settings when you ask.
-Use either of these:
+Use any of these:
 
 1. **From a terminal**:
    ```bash
@@ -240,7 +266,9 @@ Use either of these:
    ```
    `--disable-statusline` removes it again and `--show-prefs` shows the current
    state.
-2. **By hand**: add the entry shown below to `~/.claude/settings.json`.
+2. **In chat**: ask Claude to "enable the token-usage status line" (or run
+   `/token-usage statusline on`). Claude Code asks you to approve the change.
+3. **By hand**: add the entry shown below to `~/.claude/settings.json`.
 
 Enabling adds a `statusLine` entry to `~/.claude/settings.json`
 (`$CLAUDE_CONFIG_DIR/settings.json` when that is set) and keeps every other
