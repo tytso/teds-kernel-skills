@@ -186,6 +186,11 @@ agy plugin validate --strict /path/to/token-usage
 
 ## Notes
 
+- The primary repository where this plugin is developed is 
+  at https://github.com/tytso/teds-kernel-skills.   It is mirrored
+  to https://github.com/tytso/agy-token-usage as a standalone
+  repository containing only this plugin to make it easier for
+  people to install using the `agy plugin install' command.
 - Counts reflect completed steps written to `transcript.jsonl`; the currently
   in-flight assistant response is recorded after the turn finishes.
 - Inaccessible subagent transcripts (e.g., restricted by sandbox permissions)
