@@ -178,6 +178,30 @@ class TestClaudeSecurityHardening(unittest.TestCase):
             with self.assertRaises(ValueError):
                 token_usage._read_transcript(outside, max_bytes=16)
 
+            # Oversized transcript in --all scan is skipped without aborting other sessions
+            good_sid = "33333333-3333-3333-3333-333333333333"
+            big_sid = "44444444-4444-4444-4444-444444444444"
+            _write_claude_transcript(
+                cfg,
+                "-proj",
+                good_sid,
+                [{"type": "assistant", "timestamp": "2026-12-23T10:00:00Z", "message": {"id": "m1", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 10, "output_tokens": 5}}}],
+            )
+            _write_claude_transcript(
+                cfg,
+                "-proj",
+                big_sid,
+                [{"type": "assistant", "timestamp": "2026-12-23T10:00:00Z", "message": {"id": f"m{i}", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 10, "output_tokens": 5}}} for i in range(40)],
+            )
+            with mock.patch.dict(os.environ, {"TOKEN_USAGE_MAX_TRANSCRIPT_BYTES": "500"}, clear=False):
+                all_rep2 = token_usage.analyze_all_conversations(
+                    window_spec="24",
+                    app_data_dir=str(cfg),
+                    include_quota=False,
+                    now=datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc),
+                )
+            self.assertEqual(all_rep2["conversation_count"], 1)
+
     def test_markdown_and_artifact_sanitization(self) -> None:
         evil = "bad | cell `tick` [link](https://evil.test) <script> $y$ ~strike~\nnext"
         evil_summary = "row1\n```\nBREAK\n```\nrow2"

@@ -547,6 +547,47 @@ class TestSecurityHardening(unittest.TestCase):
             with self.assertRaises(ValueError):
                 token_usage._read_jsonl_steps(tx, max_bytes=32)
 
+            # Oversized telemetry file returns empty list rather than unbounded read
+            tdir = Path(tmp) / "telemetry"
+            tdir.mkdir()
+            cid = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+            (tdir / f"{cid}.jsonl").write_text('{"event":"start","ts_ns":1}\n' * 20, encoding="utf-8")
+            self.assertEqual(
+                speed_telemetry.load_hook_telemetry(cid, env={"TOKEN_USAGE_TELEMETRY_DIR": str(tdir)}, max_bytes=32),
+                [],
+            )
+
+            # Oversized transcript in multi-session scan is skipped without aborting
+            app_dir = Path(tmp) / "app"
+            good_cid = "11111111-1111-1111-1111-111111111111"
+            big_cid = "22222222-2222-2222-2222-222222222222"
+            _write_transcript(
+                app_dir,
+                good_cid,
+                [{"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T10:00:00Z", "model": "gemini-2.5-pro", "input_tokens": 10, "output_tokens": 5}],
+            )
+            _write_transcript(
+                app_dir,
+                big_cid,
+                [{"step_index": i, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T10:00:00Z", "model": "gemini-2.5-pro", "input_tokens": 10, "output_tokens": 5} for i in range(50)],
+            )
+            with mock.patch.dict(os.environ, {"TOKEN_USAGE_MAX_TRANSCRIPT_BYTES": "500"}, clear=False):
+                all_rep = token_usage.analyze_all_conversations(
+                    window_spec="24h",
+                    app_data_dir=str(app_dir),
+                    include_quota=False,
+                    now=datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc),
+                )
+                self.assertEqual(all_rep["conversation_count"], 1)
+                lb_rep = token_usage.analyze_leaderboard(
+                    window_spec="all",
+                    app_data_dir=str(app_dir),
+                    include_quota=False,
+                    use_cache=False,
+                    now=datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc),
+                )
+                self.assertEqual(lb_rep["total_sessions"], 1)
+
     def test_markdown_and_artifact_sanitization(self) -> None:
         evil = "evil | col `code` [click](https://evil.test) <script> $x$\nnewline"
         evil_summary = "line1\n```\nINJECTED\n```\nline2"

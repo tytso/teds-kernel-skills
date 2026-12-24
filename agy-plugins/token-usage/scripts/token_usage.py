@@ -1476,7 +1476,7 @@ def _read_annotation_title(
     if ann_path is None:
         return None
     try:
-        if not ann_path.is_file():
+        if not ann_path.is_file() or ann_path.stat().st_size > 1 * 1024 * 1024:
             return None
         text = ann_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -2659,7 +2659,7 @@ def analyze_all_conversations(
     for meta in active_candidates:
         try:
             steps, malformed = _read_jsonl_steps(meta["tx_path"])
-        except OSError:
+        except (OSError, ValueError):
             continue
         step_cache[meta["tx_path"]] = (steps, malformed)
         refs = discover_subagents(
@@ -2706,7 +2706,7 @@ def analyze_all_conversations(
                 env=env,
                 now=now,
             )
-        except OSError:
+        except (OSError, ValueError):
             continue
 
         all_model_lists = [main["models"]] + [s["models"] for s in main["subagents"]]

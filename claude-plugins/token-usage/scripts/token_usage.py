@@ -1864,7 +1864,10 @@ def _summarize_transcript(
 def _subagent_role(meta_path: Path, fallback: Optional[str]) -> Tuple[Optional[str], int]:
     """Read a subagent's description, agent type and nesting depth."""
     try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta_path.stat().st_size > 1 * 1024 * 1024:
+            meta = {}
+        else:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         meta = {}
     if not isinstance(meta, Mapping):
@@ -2164,7 +2167,7 @@ def analyze_all_conversations(
                 env=env,
                 now=now,
             )
-        except OSError:
+        except (OSError, ValueError):
             continue
         if report["combined_totals"]["calls"] <= 0:
             continue

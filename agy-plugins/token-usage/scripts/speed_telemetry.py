@@ -35,6 +35,7 @@ MAX_DURATION_SECONDS = 600.0
 TRANSCRIPT_MIN_TOKENS_AT_1S = 20
 IN_FLIGHT_STALE_SECONDS = 300.0
 MAX_RECENT_STEPS = 20
+MAX_TELEMETRY_BYTES = 16 * 1024 * 1024  # 16 MiB defensive cap
 
 
 def _parse_iso_ts(raw: Any) -> Optional[datetime]:
@@ -72,6 +73,7 @@ def _sanitize_cid(cid: Optional[str]) -> Optional[str]:
 def load_hook_telemetry(
     conversation_id: Optional[str],
     env: Optional[Mapping[str, str]] = None,
+    max_bytes: int = MAX_TELEMETRY_BYTES,
 ) -> List[Dict[str, Any]]:
     """Load Tier 2 hook timing events for a conversation, sorted by ts_ns."""
     cid = _sanitize_cid(conversation_id)
@@ -85,6 +87,8 @@ def load_hook_telemetry(
         resolved_dir = telemetry_dir.resolve()
         resolved_path = path.resolve()
         if not resolved_path.is_relative_to(resolved_dir) or not resolved_path.is_file():
+            return []
+        if resolved_path.stat().st_size > max_bytes:
             return []
     except OSError:
         return []

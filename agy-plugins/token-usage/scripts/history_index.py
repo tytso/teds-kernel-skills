@@ -583,7 +583,7 @@ def analyze_leaderboard(
                         now=now,
                         since=None,
                     )
-                except OSError:
+                except (OSError, ValueError):
                     continue
                 if con is not None:
                     _store_cached_row(
@@ -616,7 +616,7 @@ def analyze_leaderboard(
                             now=now,
                             since=since_dt,
                         )
-                    except OSError:
+                    except (OSError, ValueError):
                         continue
                     if win_summary["totals"]["calls"] > 0:
                         window_summaries[cid_key] = win_summary
