@@ -8,7 +8,7 @@ description: >-
   remaining 5-hour and weekly rolling quota. Use when the user invokes
   /token-usage or asks how many tokens, how much it cost, which models, or how
   much quota remains for the current conversation or recent conversations.
-argument-hint: "[artifact | all [HOURS|5h|weekly]]"
+argument-hint: "[artifact | all [HOURS|Nd|5h|weekly|all]]"
 allowed-tools:
   - mcp__plugin_token-usage_token-usage-mcp__get_conversation_token_usage
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" *)
@@ -69,7 +69,8 @@ Only when the user asks for an artifact, dashboard, or side panel:
 ## Recent conversations (`all`)
 
 When the user asks about usage across conversations, run the script with the
-requested window: a number of hours (default 24), `5h`, or `weekly`.
+requested window: a number of hours (default 24), a number of days such as
+`30d`, `5h`, `weekly`, or `all` for all time.
 
 ```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --all 24

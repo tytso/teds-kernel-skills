@@ -410,5 +410,78 @@ class TestClaudeSecurityHardening(unittest.TestCase):
         self.assertNotIn('window.parent.postMessage(payload, "*")', content)
 
 
+
+def _assistant_line(msg_id: str, ts: str, output_tokens: int = 10, model: str = "claude-sonnet-4-5") -> dict:
+    return {
+        "type": "assistant",
+        "timestamp": ts,
+        "message": {
+            "id": msg_id,
+            "model": model,
+            "role": "assistant",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 5, "output_tokens": output_tokens},
+        },
+    }
+
+
+class TestTimeWindows(unittest.TestCase):
+    def test_parse_all_days_and_hour_suffix(self) -> None:
+        for raw in ("all", "ALL", "all-time", "ever"):
+            parsed = token_usage.parse_time_window_spec(raw)
+            self.assertEqual(parsed["mode"], "all")
+            self.assertIsNone(parsed["hours"])
+        parsed = token_usage.parse_time_window_spec("30d")
+        self.assertEqual((parsed["mode"], parsed["spec"], parsed["hours"]), ("hours", "30d", 720.0))
+        parsed = token_usage.parse_time_window_spec("48h")
+        self.assertEqual((parsed["spec"], parsed["hours"]), ("48h", 48.0))
+        # Bucket aliases still win over the generic '<N>h' suffix.
+        self.assertEqual(token_usage.parse_time_window_spec("5h")["mode"], "5h")
+        self.assertEqual(token_usage.parse_time_window_spec("12")["hours"], 12.0)
+
+    def test_parse_rejects_bad_specs(self) -> None:
+        for raw in ("0d", "-3d", "d", "xd", "nand", "infd", "0h", "abc", "", "  "):
+            with self.assertRaises(ValueError, msg=raw):
+                token_usage.parse_time_window_spec(raw)
+
+    def test_resolve_labels(self) -> None:
+        now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+        info, since, until = token_usage.resolve_time_window("all", now=now, no_quota=True)
+        self.assertEqual(info["label"], "All Time")
+        self.assertIsNone(info["since"])
+        self.assertEqual(since, token_usage.EPOCH_UTC)
+        self.assertEqual(until, now)
+        info, since, _ = token_usage.resolve_time_window("7d", now=now, no_quota=True)
+        self.assertEqual(info["label"], "Last 7 days")
+        self.assertEqual(since, datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc))
+        info, _, _ = token_usage.resolve_time_window("1d", now=now, no_quota=True)
+        self.assertEqual(info["label"], "Last 1 day")
+
+    def test_all_time_scan_includes_old_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / ".claude"
+            sid = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+            tx = _write_claude_transcript(
+                cfg, "-proj", sid, [_assistant_line("msg_old", "2020-01-01T00:00:00Z", 7)]
+            )
+            old = datetime(2020, 1, 1, tzinfo=timezone.utc).timestamp()
+            os.utime(tx, (old, old))
+            env = {"CLAUDE_CONFIG_DIR": str(cfg), "HOME": tmp}
+            with mock.patch.dict(os.environ, env, clear=False):
+                recent = token_usage.analyze_all_conversations(
+                    window_spec="30d", app_data_dir=str(cfg), include_quota=False, env=env
+                )
+                every = token_usage.analyze_all_conversations(
+                    window_spec="all", app_data_dir=str(cfg), include_quota=False, env=env
+                )
+            self.assertEqual(recent["conversation_count"], 0)
+            self.assertEqual(every["conversation_count"], 1)
+            self.assertEqual(every["combined_totals"]["output_tokens"], 7)
+            md = token_usage.format_all_markdown(every)
+            self.assertIn("All Time", md)
+            self.assertIn("beginning", md)
+            self.assertNotIn("None", md)
+
+
 if __name__ == "__main__":
     unittest.main()

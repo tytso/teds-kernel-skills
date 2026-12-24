@@ -129,7 +129,8 @@ Invoke `/token-usage` in chat, or ask naturally:
 - **Other hosts that render MCP Apps**: Shows the panel where the host places it.
 
 `/token-usage artifact` writes and publishes the dashboard; re-running it updates
-the same page. `/token-usage all 5h` (or a number of hours, or `weekly`) reports
+the same page. `/token-usage all 5h` (or a number of hours, a number of days such as `30d`,
+`weekly`, or `all` for all time) reports
 on every recent conversation.
 
 If another command already uses the short name, use `/token-usage:token-usage`.
@@ -192,6 +193,8 @@ python3 scripts/token_usage.py --all
 
 # Custom hour window, or current 5-hour / weekly rolling quota bucket
 python3 scripts/token_usage.py --all 48
+python3 scripts/token_usage.py --all 30d
+python3 scripts/token_usage.py --all all
 python3 scripts/token_usage.py --all 5h
 python3 scripts/token_usage.py --all weekly
 python3 scripts/token_usage.py --all --hours 5h --format text

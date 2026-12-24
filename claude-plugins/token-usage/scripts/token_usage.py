@@ -40,6 +40,9 @@ BUCKET_WINDOW_ALIASES: Dict[str, str] = {
     "weekly": "weekly",
     "week": "weekly",
 }
+ALL_TIME_ALIASES = frozenset({"all", "all-time", "alltime", "ever"})
+# Lower bound used for the unbounded 'all' window.
+EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 BUCKET_DURATIONS: Dict[str, timedelta] = {
     "5h": timedelta(hours=5),
     "weekly": timedelta(days=7),
@@ -664,34 +667,42 @@ def _parse_iso_timestamp(raw_ts: Any) -> Optional[datetime]:
     return dt
 
 
+_WINDOW_SPEC_HELP = "expected hours, '<N>h', '<N>d', '5h', 'weekly', or 'all'"
+
+
+def _positive_finite(text: str, raw: Any) -> float:
+    try:
+        val = float(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.")
+    return val
+
+
 def parse_time_window_spec(raw: Optional[str]) -> Dict[str, Any]:
-    """Parse a CLI time window spec (positive hours, '5h', or 'weekly')."""
+    """Parse a time window spec (hours, '<N>h', '<N>d', '5h', 'weekly', or 'all')."""
     if raw is None or raw == _ALL_DEFAULT_SENTINEL:
         return {"mode": "hours", "spec": "24", "hours": DEFAULT_ALL_HOURS}
     if not isinstance(raw, str):
-        raise ValueError(
-            f"Invalid time window {raw!r}: expected a positive number of hours, '5h', or 'weekly'."
-        )
+        raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.")
     text = raw.strip()
     if not text:
-        raise ValueError(
-            f"Invalid time window {raw!r}: expected a positive number of hours, '5h', or 'weekly'."
-        )
+        raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.")
     lowered = text.lower()
+    if lowered in ALL_TIME_ALIASES:
+        return {"mode": "all", "spec": "all", "hours": None}
     if lowered in BUCKET_WINDOW_ALIASES:
         canonical = BUCKET_WINDOW_ALIASES[lowered]
         hours = BUCKET_DURATIONS[canonical].total_seconds() / 3600.0
         return {"mode": canonical, "spec": canonical, "hours": hours}
-    try:
-        val = float(text)
-    except ValueError as exc:
-        raise ValueError(
-            f"Invalid time window {raw!r}: expected a positive number of hours, '5h', or 'weekly'."
-        ) from exc
-    if not math.isfinite(val) or val <= 0:
-        raise ValueError(
-            f"Invalid time window {raw!r}: expected a positive number of hours, '5h', or 'weekly'."
-        )
+    if len(lowered) > 1 and lowered.endswith("d"):
+        days = _positive_finite(lowered[:-1], raw)
+        return {"mode": "hours", "spec": f"{days:g}d", "hours": days * 24.0, "days": days}
+    if len(lowered) > 1 and lowered.endswith("h"):
+        hours = _positive_finite(lowered[:-1], raw)
+        return {"mode": "hours", "spec": f"{hours:g}h", "hours": hours}
+    val = _positive_finite(text, raw)
     return {"mode": "hours", "spec": f"{val:g}", "hours": val}
 
 
@@ -706,11 +717,31 @@ def resolve_time_window(
     parsed = parse_time_window_spec(spec)
     mode = parsed["mode"]
 
+    if mode == "all":
+        return (
+            {
+                "spec": "all",
+                "mode": "all",
+                "label": "All Time",
+                "hours": None,
+                "since": None,
+                "until": _format_utc_iso(until_dt),
+                "reset_time": None,
+                "bucket_groups": [],
+                "fallback_reason": None,
+            },
+            EPOCH_UTC,
+            until_dt,
+        )
+
     if mode == "hours":
         hours = float(parsed["hours"])
         since_dt = until_dt - timedelta(hours=hours)
-        unit = "hour" if hours == 1.0 else "hours"
-        label = f"Last {hours:g} {unit}"
+        if parsed.get("days") is not None:
+            days = float(parsed["days"])
+            label = f"Last {days:g} {'day' if days == 1.0 else 'days'}"
+        else:
+            label = f"Last {hours:g} {'hour' if hours == 1.0 else 'hours'}"
         return (
             {
                 "spec": parsed["spec"],
@@ -2162,7 +2193,7 @@ def analyze_all_conversations(
                 include_subagents=include_subagents,
                 seen=seen,
                 pricing_catalog=pricing_catalog,
-                since=since_dt,
+                since=None if window_info["mode"] == "all" else since_dt,
                 max_context_tokens=max_context_tokens,
                 env=env,
                 now=now,
@@ -2889,7 +2920,7 @@ def format_all_markdown(report: Mapping[str, Any]) -> str:
     lines: List[str] = [
         f"## Token Usage Summary ({_escape_markdown_cell(label)})",
         "",
-        f"- **Window**: {_md_code(window.get('since', '-'), in_table=False)} to {_md_code(window.get('until', '-'), in_table=False)}{reset_suffix}",
+        f"- **Window**: {_md_code((window.get('since') or 'beginning'), in_table=False)} to {_md_code((window.get('until') or '-'), in_table=False)}{reset_suffix}",
     ]
     if window.get("fallback_reason"):
         lines.append(f"- **Window Note**: {_escape_markdown_cell(window['fallback_reason'])}")
@@ -3070,7 +3101,7 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
         "",
         "| Metric | Value |",
         "| --- | --- |",
-        f"| **Window** | {_md_code(window.get('since', '-'))} to {_md_code(window.get('until', '-'))}{reset_suffix} |",
+        f"| **Window** | {_md_code((window.get('since') or 'beginning'))} to {_md_code((window.get('until') or '-'))}{reset_suffix} |",
     ]
     if window.get("fallback_reason"):
         lines.append(f"| **Window Note** | {_escape_markdown_cell(window['fallback_reason'])} |")
@@ -3215,7 +3246,7 @@ def format_all_text(report: Mapping[str, Any]) -> str:
 
     lines: List[str] = [
         f"Token Usage Summary ({label})",
-        f"Window          : {_strip_control_chars(window.get('since', '-'))} to {_strip_control_chars(window.get('until', '-'))}{reset_suffix}",
+        f"Window          : {_strip_control_chars((window.get('since') or 'beginning'))} to {_strip_control_chars((window.get('until') or '-'))}{reset_suffix}",
     ]
     if window.get("fallback_reason"):
         lines.append(f"Window Note     : {_strip_control_chars(window['fallback_reason'])}")
@@ -3526,18 +3557,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         nargs="?",
         const=_ALL_DEFAULT_SENTINEL,
         default=None,
-        metavar="HOURS|5h|weekly",
+        metavar="HOURS|Nd|5h|weekly|all",
         help=(
             "Display usage across all conversations active in the last N hours "
-            "(default: 24), or in the current rolling quota bucket ('5h' or 'weekly')."
+            "(default: 24), the last N days ('30d'), all time ('all'), or the "
+            "current rolling quota bucket ('5h' or 'weekly')."
         ),
     )
     parser.add_argument(
         "--hours",
-        metavar="HOURS|5h|weekly",
+        metavar="HOURS|Nd|5h|weekly|all",
         help=(
-            "Window for --all: positive number of hours, '5h' (current 5-hour "
-            "rolling bucket), or 'weekly' (current weekly rolling bucket). Implies --all."
+            "Window for --all: positive number of hours, '<N>d' days, 'all', "
+            "'5h' (current 5-hour rolling bucket), or 'weekly' (current weekly "
+            "rolling bucket). Implies --all."
         ),
     )
     parser.add_argument(
