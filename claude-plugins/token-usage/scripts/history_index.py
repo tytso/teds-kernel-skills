@@ -42,6 +42,9 @@ VALID_SORT_BY = frozenset({"tokens", "cost", "output", "calls", "cache_savings",
 DEFAULT_LEADERBOARD_LIMIT = 10
 MAX_LEADERBOARD_LIMIT = 100
 MAX_HEATMAP_DAYS = 366
+HEATMAP_15M_MAX_HOURS = 24.0
+HEATMAP_1H_MAX_HOURS = 168.0  # 7 days
+HEATMAP_6H_MAX_HOURS = 840.0  # 35 days
 DB_FILENAME = "history_index.sqlite3"
 
 _SUM_FIELDS: Tuple[str, ...] = (
@@ -385,10 +388,72 @@ def refresh_index(
     return {"hits": hits, "misses": misses}
 
 
+def _select_heatmap_granularity(
+    window_info: Mapping[str, Any],
+    since_dt: Optional[datetime] = None,
+    until_dt: Optional[datetime] = None,
+) -> str:
+    """Choose the heatmap bucket size ('15m', '1h', '6h' or '1d') for a window."""
+    mode = str(window_info.get("mode") or "all").strip().lower()
+    if mode == "all":
+        return "1d"
+    span_hours: Optional[float] = None
+    raw_hours = window_info.get("hours")
+    if isinstance(raw_hours, (int, float)) and not isinstance(raw_hours, bool) and raw_hours > 0:
+        span_hours = float(raw_hours)
+    elif since_dt is not None and until_dt is not None:
+        diff = (until_dt - since_dt).total_seconds() / 3600.0
+        if diff > 0:
+            span_hours = diff
+    if span_hours is None:
+        span_hours = {"5h": 5.0, "weekly": 168.0}.get(mode)
+    if span_hours is None:
+        return "1d"
+    if span_hours <= HEATMAP_15M_MAX_HOURS:
+        return "15m"
+    if span_hours <= HEATMAP_1H_MAX_HOURS:
+        return "1h"
+    if span_hours <= HEATMAP_6H_MAX_HOURS:
+        return "6h"
+    return "1d"
+
+
+def _format_bucket_iso(bkey: str, granularity: str) -> Optional[str]:
+    """Turn a UTC bucket key ('YYYY-MM-DDTHH' or 'YYYY-MM-DDTHH:MM') into UTC ISO."""
+    fmt = "%Y-%m-%dT%H:%M" if granularity == "15m" else "%Y-%m-%dT%H"
+    if granularity not in ("15m", "1h", "6h"):
+        return None
+    try:
+        dt = datetime.strptime(bkey, fmt)
+    except ValueError:
+        return None
+    return dt.strftime("%Y-%m-%dT%H:%M:00Z")
+
+
 def _compute_activity_metrics(
     daily_totals: Mapping[str, Mapping[str, Any]],
     today_utc: date,
+    granularity: str = "1d",
+    bucket_totals: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    bucket_series: List[Dict[str, Any]] = []
+    if bucket_totals and granularity in ("15m", "1h", "6h"):
+        for bkey in sorted(bucket_totals):
+            start = _format_bucket_iso(bkey, granularity)
+            if start is None:
+                continue
+            bval = bucket_totals[bkey]
+            bucket_series.append(
+                {
+                    "start": start,
+                    "tokens": int(bval["tokens"]),
+                    "output_tokens": int(bval["output_tokens"]),
+                    "calls": int(bval["calls"]),
+                    "sessions": int(bval["sessions"]),
+                    "cost_usd": round(float(bval["cost_usd"]), 6) if bval.get("has_priced") else None,
+                }
+            )
+
     series: List[Dict[str, Any]] = []
     peak_entry: Optional[Dict[str, Any]] = None
     parsed_dates: List[date] = []
@@ -429,6 +494,8 @@ def _compute_activity_metrics(
         "longest_streak_days": longest,
         "peak_day": peak_entry,
         "daily_series": series[-MAX_HEATMAP_DAYS:],
+        "granularity": granularity,
+        "bucket_series": bucket_series,
     }
 
 
@@ -525,6 +592,7 @@ def analyze_leaderboard(
         no_quota=(not include_quota and quota_data is None),
     )
     since_iso = "" if window_info.get("mode") == "all" else _iso_second(since_dt)
+    granularity = _select_heatmap_granularity(window_info, since_dt=since_dt, until_dt=until_dt)
 
     config_dirs = tu._config_dirs(app_data_dir=app_data_dir, env=env)
     db_path = get_index_db_path(env=env) if use_cache else None
@@ -580,6 +648,30 @@ def analyze_leaderboard(
                 "has_priced": int(row[5] or 0) > 0,
                 "sessions": int(row[6] or 0),
             }
+
+        buckets: Dict[str, Dict[str, Any]] = {}
+        if granularity != "1d":
+            if granularity == "15m":
+                key_expr = (
+                    "substr(r.ts, 1, 14) || "
+                    "printf('%02d', (CAST(substr(r.ts, 15, 2) AS INTEGER) / 15) * 15)"
+                )
+            else:
+                key_expr = "substr(r.ts, 1, 13)"
+            for row in con.execute(
+                f"SELECT {key_expr} AS bkey, SUM(r.total_tokens), SUM(r.output_tokens), COUNT(*), "
+                f"SUM(CASE WHEN r.priced = 1 THEN r.cost_usd ELSE 0 END), SUM(r.priced), "
+                f"COUNT(DISTINCT r.session_id) {frm} WHERE {where} GROUP BY bkey",
+                params,
+            ):
+                buckets[row[0]] = {
+                    "tokens": int(row[1] or 0),
+                    "output_tokens": int(row[2] or 0),
+                    "calls": int(row[3] or 0),
+                    "cost_usd": float(row[4] or 0.0),
+                    "has_priced": int(row[5] or 0) > 0,
+                    "sessions": int(row[6] or 0),
+                }
     finally:
         con.close()
 
@@ -638,7 +730,9 @@ def analyze_leaderboard(
         "cache_savings_usd": combined_totals["cache_savings_usd"],
         "combined_models": combined_models,
         "combined_totals": combined_totals,
-        "activity": _compute_activity_metrics(daily, until_dt.date()),
+        "activity": _compute_activity_metrics(
+            daily, until_dt.date(), granularity=granularity, bucket_totals=buckets
+        ),
         "leaderboard": top,
         "quota": resolved_quota,
     }

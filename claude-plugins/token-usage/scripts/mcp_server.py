@@ -19,7 +19,7 @@ import preferences  # noqa: E402
 import token_usage  # noqa: E402
 
 SERVER_NAME = "token-usage"
-SERVER_VERSION = "1.2.2"
+SERVER_VERSION = "1.3.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 TOOL_NAME = "get_conversation_token_usage"
 LEADERBOARD_TOOL_NAME = "get_token_usage_leaderboard"
@@ -142,7 +142,9 @@ LEADERBOARD_TOOL_DEFINITION: Dict[str, Any] = {
         "Rank the Claude Code sessions that ran on this computer over a time window "
         "(all time by default) by tokens, cost, output, calls, cache savings, "
         "generation speed, or recency, with combined totals, per-model usage, active "
-        "days / streak / peak day, and a daily activity series. Uses an incremental "
+        "days / streak / peak day, a daily activity series, and (for windows up to 35 "
+        "days) a finer activity series in 15-minute, hourly, or 6-hour buckets "
+        "(activity.granularity / activity.bucket_series). Uses an incremental "
         "local index, so repeated calls are fast. In hosts that render MCP Apps, this "
         "tool also shows the interactive Token Usage panel on its Leaderboard tab."
     ),

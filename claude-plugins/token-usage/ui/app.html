@@ -261,10 +261,18 @@
 
     .card-header {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
       margin-bottom: 10px;
+    }
+
+    .card-header-left {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
     }
 
     .card-title {
@@ -610,6 +618,7 @@
     }
     .back-bar {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
@@ -620,6 +629,11 @@
       font-size: 12px;
       color: var(--text-info);
     }
+    .back-bar-label {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .back-bar .btn { flex-shrink: 0; }
     .filter-bar {
       display: flex;
       flex-wrap: wrap;
@@ -653,10 +667,10 @@
     }
     .select-ctrl {
       border: 1px solid var(--border-primary);
-      background: var(--bg-secondary);
+      background: var(--bg-primary);
       color: var(--text-primary);
       border-radius: 6px;
-      padding: 4px 8px;
+      padding: 3px 8px;
       font-size: 12px;
       font-family: inherit;
     }
@@ -679,11 +693,40 @@
       gap: 3px;
       width: max-content;
     }
+    .heatmap-matrix {
+      display: grid;
+      gap: 3px;
+      align-items: center;
+      width: max-content;
+    }
+    .heatmap-col-label {
+      font-size: 9px;
+      line-height: 1.1;
+      color: var(--text-tertiary);
+      text-align: center;
+      white-space: nowrap;
+      overflow: visible;
+      user-select: none;
+    }
+    .heatmap-col-label.left { text-align: left; }
+    .heatmap-row-label {
+      font-size: 10px;
+      line-height: 1;
+      color: var(--text-tertiary);
+      text-align: right;
+      padding-right: 5px;
+      white-space: nowrap;
+      user-select: none;
+    }
     .heat-cell {
       width: 11px;
       height: 11px;
       border-radius: 2px;
       background: var(--heat-0);
+    }
+    .heat-cell.md {
+      width: 13px;
+      height: 13px;
     }
     .heat-cell.l1 { background: var(--heat-1); }
     .heat-cell.l2 { background: var(--heat-2); }
@@ -763,7 +806,7 @@
 
       var PROTOCOL_VERSION = "2026-01-26";
       var APP_NAME = "Token Usage";
-      var APP_VERSION = "1.2.2";
+      var APP_VERSION = "1.3.0";
       var TOOL_NAME = "get_conversation_token_usage";
       var TOOL_LEADERBOARD = "get_token_usage_leaderboard";
       var TOOL_GET_PREFS = "get_token_usage_preferences";
@@ -798,6 +841,8 @@
         lastLeaderboardReport: null,
         activeView: "session",
         drilldown: false,
+        drilldownSessionId: "",
+        drilldownSessionName: "",
         lbWindow: "all",
         lbSort: "tokens",
         lbLimit: 25,
@@ -1563,61 +1608,35 @@
         return card;
       }
 
-      function renderHeatmapCard(activity) {
-        var series = activity && Array.isArray(activity.daily_series) ? activity.daily_series : [];
-        if (series.length === 0) return null;
-        var byDate = {};
-        var maxTokens = 1;
-        for (var i = 0; i < series.length; i++) {
-          byDate[series[i].date] = series[i];
-          if (Number(series[i].tokens || 0) > maxTokens) maxTokens = Number(series[i].tokens || 0);
-        }
-        var weeks = (window.innerWidth || 0) >= 640 ? 26 : 12;
-        var totalDays = weeks * 7;
-        var today = new Date();
-        var endUtc = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
-        // Start on a Sunday so each column is one week.
-        var startUtc = endUtc - (totalDays - 1) * 86400000;
-        startUtc -= new Date(startUtc).getUTCDay() * 86400000;
+      function pad2(n) {
+        return (n < 10 ? "0" : "") + n;
+      }
 
-        var card = makeEl("div", "card");
-        var hdr = makeEl("div", "card-header");
-        hdr.appendChild(makeEl("h2", "card-title", "Daily Activity (UTC)"));
-        var noteParts = [fmtInt(activity.active_days || 0) + " active days"];
-        if (Number(activity.current_streak_days || 0) > 0 || Number(activity.longest_streak_days || 0) > 0) {
-          noteParts.push("streak " + (activity.current_streak_days || 0) + "d (best " + (activity.longest_streak_days || 0) + "d)");
-        }
-        hdr.appendChild(makeEl("span", "card-note", noteParts.join(" · ")));
-        card.appendChild(hdr);
+      var SHORT_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      var SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-        var wrap = makeEl("div", "heatmap-wrap");
-        var grid = makeEl("div", "heatmap-grid");
-        grid.setAttribute("role", "img");
-        grid.setAttribute("aria-label", "Tokens per day over the last " + weeks + " weeks");
-        for (var t = startUtc; t <= endUtc; t += 86400000) {
-          var iso = new Date(t).toISOString().slice(0, 10);
-          var rec = byDate[iso];
-          var cls = "heat-cell";
-          var tip = iso + " · 0 tokens";
-          if (rec && Number(rec.tokens || 0) > 0) {
-            var ratio = Number(rec.tokens) / maxTokens;
-            cls += ratio > 0.75 ? " l4" : (ratio > 0.45 ? " l3" : (ratio > 0.18 ? " l2" : " l1"));
-            tip = iso + " · " + fmtCompact(rec.tokens) + " tokens" +
-              (isFiniteNum(rec.cost_usd) ? " · " + fmtUsd(rec.cost_usd, false, "-") : "") +
-              " · " + fmtInt(rec.sessions || 0) + (Number(rec.sessions) === 1 ? " session" : " sessions");
-          }
-          var cell = makeEl("div", cls);
-          cell.setAttribute("title", tip);
-          grid.appendChild(cell);
-        }
-        wrap.appendChild(grid);
-        card.appendChild(wrap);
+      function fmtLocalDayKey(d) {
+        return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+      }
 
+      function fmtLocalDayShort(d) {
+        return SHORT_DAYS[d.getDay()] + " " + d.getDate();
+      }
+
+      function fmtLocalMonthDay(d) {
+        return SHORT_MONTHS[d.getMonth()] + " " + d.getDate();
+      }
+
+      function heatLevelClass(tokens, maxTokens, extraCls) {
+        var cls = extraCls ? "heat-cell " + extraCls : "heat-cell";
+        if (!tokens || tokens <= 0) return cls;
+        var ratio = tokens / (maxTokens > 0 ? maxTokens : 1);
+        return cls + (ratio > 0.75 ? " l4" : (ratio > 0.45 ? " l3" : (ratio > 0.18 ? " l2" : " l1")));
+      }
+
+      function buildHeatmapLegend(peakText) {
         var legend = makeEl("div", "heatmap-legend");
-        var peak = activity.peak_day;
-        legend.appendChild(
-          makeEl("span", "", peak && peak.date ? "Peak: " + peak.date + " (" + fmtCompact(peak.tokens) + " tokens)" : "")
-        );
+        legend.appendChild(makeEl("span", "", peakText || ""));
         var scale = makeEl("span", "legend-scale");
         scale.appendChild(makeEl("span", "", "Less"));
         ["", " l1", " l2", " l3", " l4"].forEach(function (lvl) {
@@ -1625,8 +1644,243 @@
         });
         scale.appendChild(makeEl("span", "", "More"));
         legend.appendChild(scale);
-        card.appendChild(legend);
+        return legend;
+      }
+
+      // Sum UTC bucket_series entries into local-time slots chosen by keyFn.
+      function groupBuckets(series, keyFn) {
+        var out = { slots: {}, max: 1, active: 0, peak: null };
+        for (var i = 0; i < series.length; i++) {
+          var b = series[i];
+          var dt = new Date(b.start);
+          if (isNaN(dt.getTime())) continue;
+          var k = keyFn(dt);
+          var slot = out.slots[k];
+          if (!slot) {
+            slot = { tokens: 0, calls: 0, sessions: 0, cost_usd: null, dt: dt };
+            out.slots[k] = slot;
+          }
+          slot.tokens += Number(b.tokens || 0);
+          slot.calls += Number(b.calls || 0);
+          // Exact when one UTC bucket fills one slot (15m, 1h). The 6h view sums
+          // hourly buckets, which would over-count sessions, so it omits them.
+          slot.sessions += Number(b.sessions || 0);
+          if (isFiniteNum(b.cost_usd)) slot.cost_usd = (slot.cost_usd || 0) + Number(b.cost_usd);
+        }
+        Object.keys(out.slots).forEach(function (k) {
+          var v = out.slots[k];
+          if (v.tokens > 0) {
+            out.active += 1;
+            if (v.tokens > out.max) out.max = v.tokens;
+            if (!out.peak || v.tokens > out.peak.tokens) out.peak = v;
+          }
+        });
+        return out;
+      }
+
+      function heatTip(range, rec, withSessions) {
+        if (!rec || !(rec.tokens > 0)) return range + " · 0 tokens";
+        return range + " · " + fmtCompact(rec.tokens) + " tokens" +
+          (isFiniteNum(rec.cost_usd) ? " · " + fmtUsd(rec.cost_usd, false, "-") : "") +
+          " · " + fmtInt(rec.calls) + (rec.calls === 1 ? " call" : " calls") +
+          (withSessions ? " · " + fmtInt(rec.sessions) + (rec.sessions === 1 ? " session" : " sessions") : "");
+      }
+
+      function heatCard(title, note, matrix, ariaLabel, peakText) {
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", title));
+        hdr.appendChild(makeEl("span", "card-note", note));
+        card.appendChild(hdr);
+        var wrap = makeEl("div", "heatmap-wrap");
+        matrix.setAttribute("role", "img");
+        matrix.setAttribute("aria-label", ariaLabel);
+        wrap.appendChild(matrix);
+        card.appendChild(wrap);
+        card.appendChild(buildHeatmapLegend(peakText));
         return card;
+      }
+
+      function renderHeatmapCard(activity, win) {
+        var dailySeries = activity && Array.isArray(activity.daily_series) ? activity.daily_series : [];
+        var bucketSeries = activity && Array.isArray(activity.bucket_series) ? activity.bucket_series : [];
+        if (dailySeries.length === 0 && bucketSeries.length === 0) return null;
+
+        var gran = activity && typeof activity.granularity === "string" ? activity.granularity : "1d";
+        var endDate = win && win.until ? new Date(win.until) : new Date();
+        if (isNaN(endDate.getTime())) endDate = new Date();
+        var winSpec = win && win.spec ? String(win.spec) : "";
+        var winHours = win && isFiniteNum(win.hours) && Number(win.hours) > 0 ? Number(win.hours) : 0;
+        if (!winHours && win && win.since) {
+          var sinceMs = new Date(win.since).getTime();
+          if (!isNaN(sinceMs) && endDate.getTime() > sinceMs) winHours = (endDate.getTime() - sinceMs) / 3600000;
+        }
+
+        // <= 24h: 4 quarter-hour rows x N local-hour columns.
+        if (gran === "15m" && bucketSeries.length > 0) {
+          var spanHours = Math.max(1, Math.min(24, winHours > 0 ? Math.ceil(winHours) : 24));
+          var endHour = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate(), endDate.getHours());
+          var g15 = groupBuckets(bucketSeries, function (dt) {
+            return fmtLocalDayKey(dt) + "T" + pad2(dt.getHours()) + ":" + pad2(Math.floor(dt.getMinutes() / 15) * 15);
+          });
+          var m15 = makeEl("div", "heatmap-matrix");
+          m15.style.gridTemplateColumns = "auto repeat(" + spanHours + ", 13px)";
+          m15.appendChild(makeEl("div", "heatmap-row-label", ""));
+          var step15 = spanHours <= 8 ? 1 : (spanHours <= 12 ? 2 : 3);
+          var cols15 = [];
+          for (var c = 0; c < spanHours; c++) {
+            var colH = new Date(endHour.getTime() - (spanHours - 1 - c) * 3600000);
+            cols15.push(colH);
+            var showLbl = c === 0 || c === spanHours - 1 || (c % step15 === 0 && spanHours - 1 - c >= 2);
+            m15.appendChild(makeEl("div", "heatmap-col-label", showLbl ? pad2(colH.getHours()) : ""));
+          }
+          [":00", ":15", ":30", ":45"].forEach(function (qLabel, r) {
+            var qm = r * 15;
+            m15.appendChild(makeEl("div", "heatmap-row-label", qLabel));
+            cols15.forEach(function (colHb) {
+              var rec = g15.slots[fmtLocalDayKey(colHb) + "T" + pad2(colHb.getHours()) + ":" + pad2(qm)];
+              var endMin = qm + 15;
+              var range = fmtLocalMonthDay(colHb) + ", " + pad2(colHb.getHours()) + ":" + pad2(qm) + "–" +
+                pad2((colHb.getHours() + (endMin === 60 ? 1 : 0)) % 24) + ":" + pad2(endMin % 60);
+              var cell = makeEl("div", heatLevelClass(rec ? rec.tokens : 0, g15.max, "md"));
+              cell.setAttribute("title", heatTip(range, rec, true));
+              m15.appendChild(cell);
+            });
+          });
+          var pk15 = g15.peak;
+          return heatCard(
+            "Activity (" + (winSpec || spanHours + "h") + " · 15 min)",
+            fmtInt(g15.active) + " active 15-min " + (g15.active === 1 ? "slot" : "slots"),
+            m15,
+            "Tokens per 15 minutes over the last " + spanHours + " hours",
+            pk15 ? "Peak: " + fmtLocalMonthDay(pk15.dt) + " " + pad2(pk15.dt.getHours()) + ":" +
+              pad2(Math.floor(pk15.dt.getMinutes() / 15) * 15) + " (" + fmtCompact(pk15.tokens) + " tokens)" : ""
+          );
+        }
+
+        // <= 7d: N local-day rows x 24 local-hour columns.
+        if (gran === "1h" && bucketSeries.length > 0) {
+          var spanDays = Math.max(1, Math.min(14, winHours > 0 ? Math.ceil(winHours / 24) : 7));
+          var endDay = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
+          var g1h = groupBuckets(bucketSeries, function (dt) {
+            return fmtLocalDayKey(dt) + "T" + pad2(dt.getHours());
+          });
+          var m1h = makeEl("div", "heatmap-matrix");
+          m1h.style.gridTemplateColumns = "auto repeat(24, 13px)";
+          m1h.appendChild(makeEl("div", "heatmap-row-label", ""));
+          for (var h = 0; h < 24; h++) {
+            m1h.appendChild(makeEl("div", "heatmap-col-label", h % 3 === 0 || h === 23 ? pad2(h) : ""));
+          }
+          for (var r7 = 0; r7 < spanDays; r7++) {
+            // Step by calendar day, not 24h, so DST changes keep rows aligned.
+            var rowD = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() - (spanDays - 1 - r7));
+            var dayK = fmtLocalDayKey(rowD);
+            m1h.appendChild(makeEl("div", "heatmap-row-label", fmtLocalDayShort(rowD)));
+            for (var hb = 0; hb < 24; hb++) {
+              var rec7 = g1h.slots[dayK + "T" + pad2(hb)];
+              var range7 = fmtLocalMonthDay(rowD) + ", " + pad2(hb) + ":00–" + pad2((hb + 1) % 24) + ":00";
+              var cell7 = makeEl("div", heatLevelClass(rec7 ? rec7.tokens : 0, g1h.max, "md"));
+              cell7.setAttribute("title", heatTip(range7, rec7, true));
+              m1h.appendChild(cell7);
+            }
+          }
+          var pk1h = g1h.peak;
+          return heatCard(
+            "Activity (" + (winSpec || spanDays + "d") + " · hourly)",
+            fmtInt(g1h.active) + " active " + (g1h.active === 1 ? "hour" : "hours") + " · " +
+              fmtInt(activity.active_days || 0) + " active days",
+            m1h,
+            "Tokens per hour over the last " + spanDays + " days",
+            pk1h ? "Peak: " + fmtLocalMonthDay(pk1h.dt) + " " + pad2(pk1h.dt.getHours()) + ":00 (" +
+              fmtCompact(pk1h.tokens) + " tokens)" : ""
+          );
+        }
+
+        // <= 35d: 4 local 6-hour rows x N local-day columns.
+        if (gran === "6h" && bucketSeries.length > 0) {
+          var spanDays30 = Math.max(7, Math.min(35, winHours > 0 ? Math.ceil(winHours / 24) : 30));
+          var endDay30 = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
+          var g6h = groupBuckets(bucketSeries, function (dt) {
+            return fmtLocalDayKey(dt) + "#" + Math.floor(dt.getHours() / 6);
+          });
+          var m6h = makeEl("div", "heatmap-matrix");
+          m6h.style.gridTemplateColumns = "auto repeat(" + spanDays30 + ", 11px)";
+          m6h.appendChild(makeEl("div", "heatmap-row-label", ""));
+          var cols30 = [];
+          for (var c30 = 0; c30 < spanDays30; c30++) {
+            var colD = new Date(endDay30.getFullYear(), endDay30.getMonth(), endDay30.getDate() - (spanDays30 - 1 - c30));
+            cols30.push(colD);
+            var showD = c30 === 0 || (c30 % 7 === 0 && spanDays30 - 1 - c30 >= 4) || c30 === spanDays30 - 1;
+            m6h.appendChild(makeEl("div", "heatmap-col-label left", showD ? (colD.getMonth() + 1) + "/" + colD.getDate() : ""));
+          }
+          var blockRanges = ["00:00–06:00", "06:00–12:00", "12:00–18:00", "18:00–24:00"];
+          ["00h", "06h", "12h", "18h"].forEach(function (blkLabel, blk) {
+            m6h.appendChild(makeEl("div", "heatmap-row-label", blkLabel));
+            cols30.forEach(function (colDb) {
+              var rec30 = g6h.slots[fmtLocalDayKey(colDb) + "#" + blk];
+              var cell30 = makeEl("div", heatLevelClass(rec30 ? rec30.tokens : 0, g6h.max));
+              cell30.setAttribute("title", heatTip(fmtLocalMonthDay(colDb) + ", " + blockRanges[blk], rec30, false));
+              m6h.appendChild(cell30);
+            });
+          });
+          var note30 = [fmtInt(activity.active_days || 0) + " active days"];
+          if (Number(activity.current_streak_days || 0) > 0 || Number(activity.longest_streak_days || 0) > 0) {
+            note30.push("streak " + (activity.current_streak_days || 0) + "d (best " + (activity.longest_streak_days || 0) + "d)");
+          }
+          var pk6h = g6h.peak;
+          var pkBlk = pk6h ? Math.floor(pk6h.dt.getHours() / 6) : 0;
+          return heatCard(
+            "Activity (" + (winSpec || spanDays30 + "d") + " · 6 hours)",
+            note30.join(" · "),
+            m6h,
+            "Tokens per 6-hour block over the last " + spanDays30 + " days",
+            pk6h ? "Peak: " + fmtLocalMonthDay(pk6h.dt) + " " + pad2(pkBlk * 6) + "–" + pad2((pkBlk + 1) * 6) +
+              "h (" + fmtCompact(pk6h.tokens) + " tokens)" : ""
+          );
+        }
+
+        // All Time (and longer windows): daily calendar, one column per week (UTC).
+        if (dailySeries.length === 0) return null;
+        var byDate = {};
+        var maxTokens = 1;
+        for (var i = 0; i < dailySeries.length; i++) {
+          byDate[dailySeries[i].date] = dailySeries[i];
+          if (Number(dailySeries[i].tokens || 0) > maxTokens) maxTokens = Number(dailySeries[i].tokens || 0);
+        }
+        var weeks = (window.innerWidth || 0) >= 640 ? 26 : 12;
+        var totalDays = weeks * 7;
+        var endUtc = Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), endDate.getUTCDate());
+        // Start on a Sunday so each column is one week.
+        var startUtc = endUtc - (totalDays - 1) * 86400000;
+        startUtc -= new Date(startUtc).getUTCDay() * 86400000;
+
+        var grid = makeEl("div", "heatmap-grid");
+        for (var t = startUtc; t <= endUtc; t += 86400000) {
+          var iso = new Date(t).toISOString().slice(0, 10);
+          var rec = byDate[iso];
+          var tok = rec ? Number(rec.tokens || 0) : 0;
+          var tip = iso + " · 0 tokens";
+          if (rec && tok > 0) {
+            tip = iso + " · " + fmtCompact(tok) + " tokens" +
+              (isFiniteNum(rec.cost_usd) ? " · " + fmtUsd(rec.cost_usd, false, "-") : "") +
+              " · " + fmtInt(rec.sessions || 0) + (Number(rec.sessions) === 1 ? " session" : " sessions");
+          }
+          var cell = makeEl("div", heatLevelClass(tok, maxTokens));
+          cell.setAttribute("title", tip);
+          grid.appendChild(cell);
+        }
+        var noteParts = [fmtInt(activity.active_days || 0) + " active days"];
+        if (Number(activity.current_streak_days || 0) > 0 || Number(activity.longest_streak_days || 0) > 0) {
+          noteParts.push("streak " + (activity.current_streak_days || 0) + "d (best " + (activity.longest_streak_days || 0) + "d)");
+        }
+        var peak = activity.peak_day;
+        return heatCard(
+          "Daily Activity (UTC)",
+          noteParts.join(" · "),
+          grid,
+          "Tokens per day over the last " + weeks + " weeks",
+          peak && peak.date ? "Peak: " + peak.date + " (" + fmtCompact(peak.tokens) + " tokens)" : ""
+        );
       }
 
       function renderLeaderboardFilters() {
@@ -1643,29 +1897,6 @@
           pills.appendChild(pill);
         });
         bar.appendChild(pills);
-        var sortSel = document.createElement("select");
-        sortSel.className = "select-ctrl";
-        sortSel.setAttribute("aria-label", "Rank sessions by");
-        [
-          ["tokens", "Sort: Tokens"],
-          ["cost", "Sort: Est. Cost"],
-          ["output", "Sort: Output"],
-          ["calls", "Sort: Calls"],
-          ["cache_savings", "Sort: Cache Saved"],
-          ["speed", "Sort: Speed"],
-          ["recent", "Sort: Recent"]
-        ].forEach(function (pair) {
-          var opt = document.createElement("option");
-          opt.value = pair[0];
-          opt.textContent = pair[1];
-          if (state.lbSort === pair[0]) opt.selected = true;
-          sortSel.appendChild(opt);
-        });
-        sortSel.addEventListener("change", function () {
-          state.lbSort = sortSel.value;
-          triggerLeaderboardRefresh();
-        });
-        bar.appendChild(sortSel);
         return bar;
       }
 
@@ -1714,15 +1945,41 @@
         grid.appendChild(c4);
         elContent.appendChild(grid);
 
-        var heat = renderHeatmapCard(activity);
+        var heat = renderHeatmapCard(activity, report.window);
         if (heat) elContent.appendChild(heat);
 
         var entries = Array.isArray(report.leaderboard) ? report.leaderboard : [];
         var card = makeEl("div", "card");
         var hdr = makeEl("div", "card-header");
-        hdr.appendChild(makeEl("h2", "card-title", "Top Sessions"));
-        var sortNote = "by " + (report.sort_by || "tokens");
-        hdr.appendChild(makeEl("span", "card-note", can ? sortNote + " · click a row to inspect" : sortNote));
+        var hdrLeft = makeEl("div", "card-header-left");
+        hdrLeft.appendChild(makeEl("h2", "card-title", "Top Sessions"));
+        if (can) {
+          var sortSel = document.createElement("select");
+          sortSel.className = "select-ctrl";
+          sortSel.setAttribute("aria-label", "Sort top sessions");
+          [
+            ["tokens", "Sort: Tokens"],
+            ["cost", "Sort: Est. Cost"],
+            ["output", "Sort: Output"],
+            ["calls", "Sort: Calls"],
+            ["cache_savings", "Sort: Cache Saved"],
+            ["speed", "Sort: Speed"],
+            ["recent", "Sort: Recent"]
+          ].forEach(function (pair) {
+            var opt = document.createElement("option");
+            opt.value = pair[0];
+            opt.textContent = pair[1];
+            if (state.lbSort === pair[0]) opt.selected = true;
+            sortSel.appendChild(opt);
+          });
+          sortSel.addEventListener("change", function () {
+            state.lbSort = sortSel.value;
+            triggerLeaderboardRefresh();
+          });
+          hdrLeft.appendChild(sortSel);
+        }
+        hdr.appendChild(hdrLeft);
+        hdr.appendChild(makeEl("span", "card-note", can ? "Click a row to inspect" : "by " + (report.sort_by || "tokens")));
         card.appendChild(hdr);
         if (entries.length === 0) {
           card.appendChild(makeEl("div", "muted-notice", "No conversations with model usage found in this window."));
@@ -1774,11 +2031,11 @@
             Array.prototype.forEach.call(tr.children, markSorted);
             if (clickable) {
               tr.tabIndex = 0;
-              tr.addEventListener("click", function () { drillIntoSession(item.conversation_id); });
+              tr.addEventListener("click", function () { drillIntoSession(item.conversation_id, item.conversation_name); });
               tr.addEventListener("keydown", function (ev) {
                 if (ev.key === "Enter" || ev.key === " ") {
                   ev.preventDefault();
-                  drillIntoSession(item.conversation_id);
+                  drillIntoSession(item.conversation_id, item.conversation_name);
                 }
               });
             }
@@ -1799,11 +2056,18 @@
         }
         if (state.drilldown) {
           var bar = makeEl("div", "back-bar");
-          bar.appendChild(makeEl("span", "", "Inspecting " + (report.conversation_name || report.conversation_id || "a past session")));
+          var cid = report.conversation_id || state.drilldownSessionId || "";
+          var cname = report.conversation_name || (cid && cid === state.drilldownSessionId ? state.drilldownSessionName : "") || "";
+          var label = cname && cid
+            ? 'Inspecting session "' + cname + '" (' + cid + ")"
+            : cname
+              ? 'Inspecting session "' + cname + '"'
+              : "Inspecting session " + (cid || "(unknown)");
+          bar.appendChild(makeEl("span", "back-bar-label", label));
           var backBtn = makeEl("button", "btn", "\u2190 Back to Leaderboard");
           backBtn.type = "button";
           backBtn.addEventListener("click", function () {
-            state.drilldown = false;
+            clearDrilldown();
             switchView("leaderboard");
           });
           bar.appendChild(backBtn);
@@ -1860,7 +2124,7 @@
         if (view !== "session" && view !== "leaderboard") return;
         if (view !== "session" && state.liveEnabled) stopLiveWatch();
         state.activeView = view;
-        if (view === "leaderboard") state.drilldown = false;
+        if (view === "leaderboard") clearDrilldown();
         showBanner("");
         renderActiveView();
         if (view === "leaderboard" && !state.lastLeaderboardReport) triggerLeaderboardRefresh();
@@ -1955,8 +2219,16 @@
         });
       }
 
-      function drillIntoSession(cid) {
+      function clearDrilldown() {
+        state.drilldown = false;
+        state.drilldownSessionId = "";
+        state.drilldownSessionName = "";
+      }
+
+      function drillIntoSession(cid, name) {
         state.drilldown = true;
+        state.drilldownSessionId = cid || "";
+        state.drilldownSessionName = name || "";
         state.activeView = "session";
         triggerRefresh(false, false, cid);
       }
@@ -2102,7 +2374,7 @@
         else triggerRefresh(true, true);
       });
       elTabSession.addEventListener("click", function () {
-        state.drilldown = false;
+        clearDrilldown();
         switchView("session");
       });
       elTabLeaderboard.addEventListener("click", function () { switchView("leaderboard"); });

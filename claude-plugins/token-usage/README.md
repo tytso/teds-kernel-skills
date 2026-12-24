@@ -17,8 +17,10 @@ see [Differences from the Antigravity plugin](#differences-from-the-antigravity-
   **Refresh** button, and an **Expand** button when the host supports full
   screen. When the host lets the panel call tools, it also shows:
   - **Session | Leaderboard** tabs. The leaderboard has window, sort and size
-    filters, Active Days / Streak / Peak Day cards and a daily activity heatmap.
-    Click a row to drill into that conversation.
+    filters, Active Days / Streak / Peak Day cards and an activity heatmap whose
+    grain follows the window: 15-minute slots for 24h, hourly for 7d, 6-hour
+    blocks for 30d, and daily for All Time. The sort menu sits on the Top
+    Sessions card; click a row to drill into that conversation.
   - a **Gen Speed** card with a sparkline of recent responses.
   - an opt-in **Live** toggle. It refreshes the session every 5 seconds without
     quota checks, and stops after 10 minutes or on the first error.
@@ -55,7 +57,9 @@ see [Differences from the Antigravity plugin](#differences-from-the-antigravity-
 - **Cross-session leaderboard**: Ranks local sessions over `all` time, `<N>d`
   (`7d`, `30d`), a number of hours, `5h`, or `weekly` by `tokens`, `cost`,
   `output`, `calls`, `cache_savings`, `speed`, or `recent`. It includes Active
-  Days / Streak / Peak Day figures and a daily series. An incremental SQLite index
+  Days / Streak / Peak Day figures, a daily series and, for windows up to 35 days,
+  a `bucket_series` in 15-minute, hourly or 6-hour buckets (`activity.granularity`
+  says which). An incremental SQLite index
   (`scripts/history_index.py`) keeps warm scans fast, so only sessions whose
   files changed are re-read. It also keeps the totals of sessions whose
   transcripts Claude Code has since deleted, so the all-time view keeps them.

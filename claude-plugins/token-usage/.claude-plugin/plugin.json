@@ -1,7 +1,7 @@
 {
   "name": "token-usage",
   "displayName": "Token Usage",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "description": "Displays conversation token totals, estimated API-equivalent USD cost (with cache savings), per-model breakdowns (including subagents), generation speed (tok/s), a cross-session leaderboard with an activity heatmap, and 5-hour/weekly rolling quota remaining, with an interactive panel in hosts that render MCP Apps, an optional HTML dashboard, and a one-step status line.",
   "author": {
     "name": "Theodore Ts'o",

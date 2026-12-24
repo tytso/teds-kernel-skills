@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -652,6 +652,69 @@ class TestLeaderboard(unittest.TestCase):
         self.assertIn("Top 2 of 2 sessions", token_usage.format_leaderboard_text(board))
         self.assertIn("## Top Sessions", token_usage.format_leaderboard_artifact(board))
 
+    def test_adaptive_heatmap_granularity(self) -> None:
+        self._write(
+            SID_A,
+            [
+                _assistant_line("m_a1", "2026-12-24T11:05:00Z", 100),
+                _assistant_line("m_a2", "2026-12-24T11:10:30Z", 200),
+                _assistant_line("m_a3", "2026-12-22T03:00:00Z", 50),
+            ],
+        )
+        self._write(
+            SID_B,
+            [
+                _assistant_line("m_b1", "2026-12-24T11:14:59Z", 300),
+                _assistant_line("m_b2", "2026-12-24T11:15:00Z", 1),
+                _assistant_line("m_b3", "2026-12-10T08:00:00Z", 7),
+            ],
+        )
+
+        day = self._board(window_spec="24h")["activity"]
+        self.assertEqual(day["granularity"], "15m")
+        self.assertEqual(
+            [(b["start"], b["calls"], b["sessions"]) for b in day["bucket_series"]],
+            [("2026-12-24T11:00:00Z", 3, 2), ("2026-12-24T11:15:00Z", 1, 1)],
+        )
+        first = day["bucket_series"][0]
+        self.assertEqual(first["output_tokens"], 600)
+        self.assertEqual(first["tokens"], 615)  # 3 calls x 5 input tokens
+        self.assertIsNotNone(first["cost_usd"])
+        # The daily series and streaks are still returned alongside.
+        self.assertEqual([d["date"] for d in day["daily_series"]], ["2026-12-24"])
+
+        week = self._board(window_spec="7d")["activity"]
+        self.assertEqual(week["granularity"], "1h")
+        self.assertEqual(
+            [(b["start"], b["calls"], b["sessions"]) for b in week["bucket_series"]],
+            [("2026-12-22T03:00:00Z", 1, 1), ("2026-12-24T11:00:00Z", 4, 2)],
+        )
+
+        month = self._board(window_spec="30d")["activity"]
+        self.assertEqual(month["granularity"], "6h")
+        self.assertEqual(
+            [b["start"] for b in month["bucket_series"]],
+            ["2026-12-10T08:00:00Z", "2026-12-22T03:00:00Z", "2026-12-24T11:00:00Z"],
+        )
+
+        every = self._board()["activity"]
+        self.assertEqual(every["granularity"], "1d")
+        self.assertEqual(every["bucket_series"], [])
+        self.assertEqual(len(every["daily_series"]), 3)
+
+    def test_select_heatmap_granularity(self) -> None:
+        sel = history_index._select_heatmap_granularity
+        self.assertEqual(sel({"mode": "all", "hours": None}), "1d")
+        self.assertEqual(sel({"mode": "hours", "hours": 24.0}), "15m")
+        self.assertEqual(sel({"mode": "hours", "hours": 48.0}), "1h")
+        self.assertEqual(sel({"mode": "hours", "hours": 840.0}), "6h")
+        self.assertEqual(sel({"mode": "hours", "hours": 1440.0}), "1d")
+        self.assertEqual(sel({"mode": "5h"}), "15m")
+        self.assertEqual(sel({"mode": "weekly"}), "1h")
+        since = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        self.assertEqual(sel({"mode": "weekly"}, since, since + timedelta(hours=100)), "1h")
+        self.assertEqual(sel({"mode": "5h"}, since, since + timedelta(hours=3)), "15m")
+
     def test_cache_hits_invalidation_and_pricing(self) -> None:
         tx = self._write(SID_A, [_assistant_line("m_a1", "2026-12-24T10:00:00Z", 100)])
         first = self._board()
@@ -921,6 +984,9 @@ class TestPanelUi(unittest.TestCase):
             mcp_server.GET_PREFS_TOOL_NAME,
             mcp_server.UPDATE_PREFS_TOOL_NAME,
             "renderHeatmapCard",
+            "heatmap-matrix",
+            "card-header-left",
+            "drilldownSessionName",
             "buildSpeedSparkline",
             "LIVE_LIMIT_MS",
             # Hardening carried over from the session-only panel.
