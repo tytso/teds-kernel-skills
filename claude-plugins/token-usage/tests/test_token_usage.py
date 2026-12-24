@@ -264,6 +264,78 @@ class TestClaudeSecurityHardening(unittest.TestCase):
         self.assertNotIn("[link](https://evil.test)", outside_unpriced)
         self.assertNotIn("$y$", outside_unpriced)
 
+    def test_text_and_statusline_sanitization(self) -> None:
+        evil = "evil\x1b]52;c;YQ==\x07\x1b[31mred\u202espoof\x9b2J"
+        totals = {
+            "calls": 1,
+            "input_tokens": 10,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "output_tokens": 5,
+            "thinking_tokens": 0,
+            "total_tokens": 15,
+            "cache_hit_rate": 0.0,
+            "cost_usd": None,
+            "cache_savings_usd": 0.0,
+            "unpriced_calls": 1,
+            "unpriced_models": [evil],
+        }
+        report = {
+            "conversation_id": evil,
+            "conversation_name": evil,
+            "source": evil,
+            "last_activity": "2026-12-23T10:00:00Z",
+            "combined_models": [
+                {
+                    "model": evil,
+                    "calls": 1,
+                    "input_tokens": 10,
+                    "cache_read_tokens": 0,
+                    "cache_creation_tokens": 0,
+                    "output_tokens": 5,
+                    "thinking_tokens": 0,
+                    "total_tokens": 15,
+                    "cache_hit_rate": 0.0,
+                    "cost_usd": None,
+                    "unpriced_calls": 1,
+                }
+            ],
+            "models": [],
+            "totals": totals,
+            "combined_totals": totals,
+            "subagents": [
+                {
+                    "conversation_id": evil,
+                    "role": evil,
+                    "models": [{"model": evil}],
+                    "totals": totals,
+                }
+            ],
+            "subagent_totals": totals,
+            "unreadable_subagents": [{"conversation_id": evil, "role": evil, "error": evil}],
+            "latest_context_tokens": 10,
+            "latest_model": evil,
+            "quota": {"available": False, "error": evil},
+        }
+        all_report = {
+            "window": {"label": evil, "since": "2026-12-23", "until": "2026-12-24", "fallback_reason": evil},
+            "conversation_count": 1,
+            "conversations": [report],
+            "combined_models": report["combined_models"],
+            "combined_totals": totals,
+            "quota": {"available": True, "groups": [], "summary_text": f"line1\n{evil}\nline2"},
+        }
+        outputs = [
+            token_usage.format_text(report),
+            token_usage.format_all_text(all_report),
+            token_usage.format_statusline(report, fallback_model=evil),
+            token_usage.format_statusline(None, fallback_model=evil),
+            token_usage.format_all_statusline(all_report),
+        ]
+        for out in outputs:
+            for bad in ("\x1b", "\x07", "\x9b", "\u202e"):
+                self.assertNotIn(bad, out)
+
     def test_app_html_postmessage_and_css_hardening(self) -> None:
         content = (SCRIPTS_DIR.parent / "ui" / "app.html").read_text(encoding="utf-8")
         self.assertIn("event.source !== window.parent", content)

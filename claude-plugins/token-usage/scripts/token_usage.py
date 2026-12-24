@@ -1575,7 +1575,7 @@ def _format_source_summary(conversations: List[Mapping[str, Any]]) -> str:
         source = str(conv.get("source") or "unknown")
         counts[source] = counts.get(source, 0) + 1
     ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-    return "; ".join(f"{name} ({n})" for name, n in ranked) or "none"
+    return "; ".join(f"{_strip_control_chars(name)} ({n})" for name, n in ranked) or "none"
 
 
 CLOUD_SESSIONS_NOTE = (
@@ -2379,11 +2379,11 @@ def _format_context_window_summary(
         if markdown:
             model_part = f", {_md_code(model, in_table=False)}" if model else ""
             return f"{used:,} / {max_ctx:,} tokens ({pct:.1f}% used{model_part})"
-        model_part = f", {model}" if model else ""
+        model_part = f", {_strip_control_chars(model)}" if model else ""
         return f"{used:,} / {max_ctx:,} tokens ({pct:.1f}% used{model_part})"
     if markdown:
         return f"{used:,} tokens" + (f" ({_md_code(model)})" if model else "")
-    return f"{used:,} tokens" + (f" ({model})" if model else "")
+    return f"{used:,} tokens" + (f" ({_strip_control_chars(model)})" if model else "")
 
 
 def _progress_bar(percent: float, width: int = 12) -> str:
@@ -2662,11 +2662,11 @@ def _format_window_reset_suffix(window: Mapping[str, Any], markdown: bool = True
         if markdown:
             parts = [f"{_escape_markdown_cell(g)}: {_md_code(rt)}" for g, rt in distinct_resets]
         else:
-            parts = [f"{g}: {rt}" for g, rt in distinct_resets]
+            parts = [f"{_strip_control_chars(g)}: {_strip_control_chars(rt)}" for g, rt in distinct_resets]
         return f" (resets: {', '.join(parts)})"
     reset_time = window.get("reset_time")
     if isinstance(reset_time, str) and reset_time:
-        return f" (resets {_md_code(reset_time)})" if markdown else f" (resets {reset_time})"
+        return f" (resets {_md_code(reset_time)})" if markdown else f" (resets {_strip_control_chars(reset_time)})"
     return ""
 
 
@@ -2681,7 +2681,8 @@ def _append_text_model_table(
         return
     show_cache_write = totals.get("cache_creation_tokens", 0) > 0
     show_thinking = totals.get("thinking_tokens", 0) > 0
-    headers, rows = _model_table_rows(models, totals, show_cache_write, show_thinking)
+    headers, raw_rows = _model_table_rows(models, totals, show_cache_write, show_thinking)
+    rows = [[_strip_control_chars(cell) for cell in r] for r in raw_rows]
     widths = [
         max(len(headers[i]), *(len(r[i]) for r in rows))
         for i in range(len(headers))
@@ -2705,7 +2706,7 @@ def _append_text_model_table(
     unpriced_calls = int(totals.get("unpriced_calls") or 0)
     if unpriced_calls > 0:
         unpriced_models = _unpriced_models_list(models, totals)
-        models_txt = ", ".join(unpriced_models) if unpriced_models else "unknown"
+        models_txt = ", ".join(_strip_control_chars(m) for m in unpriced_models) if unpriced_models else "unknown"
         noun = "call" if unpriced_calls == 1 else "calls"
         lines.append("")
         lines.append(
@@ -2742,8 +2743,8 @@ def _append_text_subagents(
             ]
         )
         for sub in subagents:
-            sub_models = ", ".join(m["model"] for m in sub["models"]) or "none"
-            role = f" [{sub['role']}]" if sub.get("role") else ""
+            sub_models = ", ".join(_strip_control_chars(m["model"]) for m in sub["models"]) or "none"
+            role = f" [{_strip_control_chars(sub['role'])}]" if sub.get("role") else ""
             s_totals = sub["totals"]
             s_cost = s_totals.get("cost_usd")
             s_cost_part = (
@@ -2752,7 +2753,7 @@ def _append_text_subagents(
                 else ""
             )
             lines.append(
-                f"  - {sub['conversation_id']}{role}: "
+                f"  - {_strip_control_chars(sub['conversation_id'])}{role}: "
                 f"{s_totals['total_tokens']:,} tokens{s_cost_part} ({sub_models})"
             )
 
@@ -2760,9 +2761,9 @@ def _append_text_subagents(
         lines.append("")
         lines.append("Inaccessible subagents:")
         for entry in unreadable:
-            role = f" [{entry['role']}]" if entry.get("role") else ""
+            role = f" [{_strip_control_chars(entry['role'])}]" if entry.get("role") else ""
             lines.append(
-                f"  - {entry['conversation_id']}{role}: {entry.get('error', 'unreadable')}"
+                f"  - {_strip_control_chars(entry['conversation_id'])}{role}: {_strip_control_chars(entry.get('error', 'unreadable'))}"
             )
 
 
@@ -2778,15 +2779,15 @@ def _append_text_quota(
         q_headers = ["Model Group", "Window", "Remaining", "Resets In", "Reset Time (UTC)"]
         q_rows: List[List[str]] = []
         for group in groups:
-            gname = group.get("name") or "Quota"
+            gname = _strip_control_chars(group.get("name") or "Quota")
             for bucket in group.get("buckets") or []:
                 q_rows.append(
                     [
                         gname,
-                        bucket.get("window_label") or bucket.get("name") or "Quota",
+                        _strip_control_chars(bucket.get("window_label") or bucket.get("name") or "Quota"),
                         f"{float(bucket.get('remaining_percent', 0.0)):.1f}%",
-                        bucket.get("resets_in") or "-",
-                        bucket.get("reset_time") or "-",
+                        _strip_control_chars(bucket.get("resets_in") or "-"),
+                        _strip_control_chars(bucket.get("reset_time") or "-"),
                     ]
                 )
         if q_rows:
@@ -2810,11 +2811,11 @@ def _append_text_quota(
             for row in q_rows:
                 lines.append(_fmt_q_row(row))
         elif quota.get("summary_text"):
-            lines.append(quota["summary_text"])
+            lines.append(_strip_control_chars(quota["summary_text"], preserve_newlines=True))
     elif quota.get("available") and quota.get("summary_text"):
-        lines.append(quota["summary_text"])
+        lines.append(_strip_control_chars(quota["summary_text"], preserve_newlines=True))
     else:
-        lines.append(f"Quota unavailable: {quota.get('error') or 'unavailable'}")
+        lines.append(f"Quota unavailable: {_strip_control_chars(quota.get('error') or 'unavailable')}")
 
 
 def format_markdown(report: Mapping[str, Any]) -> str:
@@ -3160,14 +3161,14 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
 
 def format_text(report: Mapping[str, Any]) -> str:
     """Render a conversation token usage report as aligned plain text."""
-    conv_id = report.get("conversation_id") or "unknown"
+    conv_id = _strip_control_chars(report.get("conversation_id") or "unknown")
     models = report.get("combined_models") or report.get("models") or []
     totals = report.get("combined_totals") or report.get("totals") or _totals_from_models([])
     main_totals = report.get("totals") or _totals_from_models([])
     subagents = report.get("subagents") or []
     unreadable = report.get("unreadable_subagents") or []
 
-    model_names = [m["model"] for m in models]
+    model_names = [_strip_control_chars(m["model"]) for m in models]
     lines: List[str] = [
         "Conversation Token Usage",
         f"Conversation ID : {conv_id}",
@@ -3202,19 +3203,19 @@ def format_text(report: Mapping[str, Any]) -> str:
 def format_all_text(report: Mapping[str, Any]) -> str:
     """Render a multi-conversation windowed token usage report as plain text."""
     window = report.get("window") or {}
-    label = window.get("label") or "Selected Window"
+    label = _strip_control_chars(window.get("label") or "Selected Window")
     conversations = report.get("conversations") or []
     combined_models = report.get("combined_models") or []
     combined_totals = report.get("combined_totals") or _totals_from_models([])
-    model_names = [m["model"] for m in combined_models]
+    model_names = [_strip_control_chars(m["model"]) for m in combined_models]
     reset_suffix = _format_window_reset_suffix(window, markdown=False)
 
     lines: List[str] = [
         f"Token Usage Summary ({label})",
-        f"Window          : {window.get('since', '-')} to {window.get('until', '-')}{reset_suffix}",
+        f"Window          : {_strip_control_chars(window.get('since', '-'))} to {_strip_control_chars(window.get('until', '-'))}{reset_suffix}",
     ]
     if window.get("fallback_reason"):
-        lines.append(f"Window Note     : {window['fallback_reason']}")
+        lines.append(f"Window Note     : {_strip_control_chars(window['fallback_reason'])}")
     lines.extend(
         [
             f"Conversations   : {report.get('conversation_count', len(conversations))}",
@@ -3234,20 +3235,20 @@ def format_all_text(report: Mapping[str, Any]) -> str:
     )
 
     for conv in conversations:
-        conv_id = conv.get("conversation_id") or "unknown"
-        conv_name = conv.get("conversation_name") or "(untitled)"
+        conv_id = _strip_control_chars(conv.get("conversation_id") or "unknown")
+        conv_name = _strip_control_chars(conv.get("conversation_name") or "(untitled)")
         conv_models = conv.get("combined_models") or conv.get("models") or []
         conv_totals = conv.get("combined_totals") or conv.get("totals") or _totals_from_models([])
         conv_main_totals = conv.get("totals") or _totals_from_models([])
-        conv_model_names = [m["model"] for m in conv_models]
+        conv_model_names = [_strip_control_chars(m["model"]) for m in conv_models]
         lines.extend(
             [
                 "",
                 "=" * 80,
                 f"Conversation    : {conv_name}",
                 f"Conversation ID : {conv_id}",
-                f"Source          : {conv.get('source') or 'unknown'}",
-                f"Last Activity   : {conv.get('last_activity') or '-'}",
+                f"Source          : {_strip_control_chars(conv.get('source') or 'unknown')}",
+                f"Last Activity   : {_strip_control_chars(conv.get('last_activity') or '-')}",
                 f"Grand Total     : {conv_totals['total_tokens']:,} tokens ({conv_totals['calls']:,} calls)",
                 f"Estimated Cost  : {_format_cost_summary(conv_totals, markdown=False)}",
                 f"Models Consumed : {', '.join(conv_model_names) if conv_model_names else 'none recorded'}",
@@ -3306,7 +3307,7 @@ def format_all_statusline(report: Mapping[str, Any]) -> str:
     in_str = format_compact_tokens(totals["input_tokens"])
     cache_str = format_compact_tokens(totals["cache_read_tokens"])
     out_str = format_compact_tokens(totals["output_tokens"])
-    model_names = [m["model"] for m in models]
+    model_names = [_strip_control_chars(m["model"]) for m in models]
     models_part = ", ".join(model_names) if model_names else "unknown"
     cost_val = totals.get("cost_usd")
     cost_part = (
@@ -3401,7 +3402,7 @@ def format_statusline(
         if rt_ctx_str:
             parts.append(f"Ctx: {rt_ctx_str}")
         if fallback_model:
-            parts.append(f"Model: {fallback_model}")
+            parts.append(f"Model: {_strip_control_chars(fallback_model)}")
         return " | ".join(parts)
 
     totals = report.get("combined_totals") or report.get("totals") or _totals_from_models([])
@@ -3413,7 +3414,7 @@ def format_statusline(
         if rt_ctx_str:
             parts.append(f"Ctx: {rt_ctx_str}")
         if fallback_model:
-            parts.append(f"Model: {fallback_model}")
+            parts.append(f"Model: {_strip_control_chars(fallback_model)}")
         return " | ".join(parts)
 
     total_str = format_compact_tokens(totals["total_tokens"])
@@ -3442,9 +3443,9 @@ def format_statusline(
         ctx_str = rt_ctx_str
     ctx_part = f" | Ctx: {ctx_str}" if ctx_str else ""
 
-    model_names = [m["model"] for m in models]
+    model_names = [_strip_control_chars(m["model"]) for m in models]
     if not model_names and fallback_model:
-        model_names = [fallback_model]
+        model_names = [_strip_control_chars(fallback_model)]
     models_part = ", ".join(model_names) if model_names else "unknown"
     return (
         f"Tokens: {total_str} (in {in_str} | cache {cache_str} | out {out_str})"
