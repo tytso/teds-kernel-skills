@@ -38,7 +38,7 @@ Arguments (may be empty): $ARGUMENTS
      - `format`: `"markdown"` (or `"artifact"` / `"json"` / `"text"` if requested)
    - **Fallback**: if the MCP tool is unavailable, run:
      ```bash
-     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --conversation-id ${CLAUDE_SESSION_ID}
+     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --conversation-id ${CLAUDE_SESSION_ID} --format markdown
      ```
      Add `--no-quota` when offline or sandboxed, and `--no-subagents` or
      `--format` as needed.
@@ -78,7 +78,7 @@ requested window: a number of hours (default 24), a number of days such as
 `30d`, `5h`, `weekly`, or `all` for all time.
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --all 24
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --all 24 --format markdown
 ```
 
 This covers terminal, desktop app, Cowork, and Remote Control sessions that ran on
@@ -103,7 +103,7 @@ fastest sessions, or all-time / 30-day / 7-day rankings:
    - `include_quota`: `true` only if the user asks about quota
 2. If the MCP tool is unavailable, run:
    ```bash
-   python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --leaderboard --all all --sort tokens --top 10
+   python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --leaderboard --all all --sort tokens --top 10 --format markdown
    ```
    Add `--no-quota` when offline or sandboxed.
 3. Present the report verbatim. Sessions marked `†` are ones whose transcript

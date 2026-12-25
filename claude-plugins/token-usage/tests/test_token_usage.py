@@ -1078,6 +1078,10 @@ class TestMcpLeaderboardAndPreferences(unittest.TestCase):
         for bad in ({}, {"statusline": "true"}, {"other": True}):
             self.assertTrue(_mcp_call(mcp_server.UPDATE_PREFS_TOOL_NAME, bad)["isError"], bad)
 
+    def test_cli_default_format_is_text(self) -> None:
+        args = token_usage._build_arg_parser().parse_args([])
+        self.assertEqual(args.format, "text")
+
 
 if __name__ == "__main__":
     unittest.main()

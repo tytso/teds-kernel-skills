@@ -1325,6 +1325,10 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertIn("background-color: var(--bg-primary);", content)
         self.assertNotIn('window.parent.postMessage(payload, "*")', content)
 
+    def test_cli_default_format_is_text(self) -> None:
+        args = token_usage._build_arg_parser().parse_args([])
+        self.assertEqual(args.format, "text")
+
 
 if __name__ == "__main__":
     unittest.main()

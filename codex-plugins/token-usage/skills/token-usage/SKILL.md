@@ -38,7 +38,7 @@ you need it.
      - `format`: `"markdown"` (or `"artifact"` / `"json"` / `"text"` if requested)
    - **Fallback**: if the MCP tool is unavailable, run:
      ```bash
-     python3 "<plugin>/scripts/token_usage.py"
+     python3 "<plugin>/scripts/token_usage.py" --format markdown
      ```
      It reads `CODEX_THREAD_ID` itself. Add `--no-quota`, `--no-subagents`, or
      `--format` as needed.
@@ -77,7 +77,7 @@ requested window: a number of hours (default 24), a number of days such as
 `30d`, `5h`, `weekly`, or `all` for all time.
 
 ```bash
-python3 "<plugin>/scripts/token_usage.py" --all 24
+python3 "<plugin>/scripts/token_usage.py" --all 24 --format markdown
 ```
 
 This covers CLI, IDE extension, desktop app and `codex exec` threads that ran
@@ -102,7 +102,7 @@ fastest threads, or all-time / 30-day / 7-day rankings:
    - `include_quota`: `true` only if the user asks about limits
 2. If the MCP tool is unavailable, run:
    ```bash
-   python3 "<plugin>/scripts/token_usage.py" --leaderboard --all all --sort tokens --top 10
+   python3 "<plugin>/scripts/token_usage.py" --leaderboard --all all --sort tokens --top 10 --format markdown
    ```
 3. Present the report verbatim. Threads marked `†` are ones whose rollout has
    since been deleted; their totals come from the plugin's history index.

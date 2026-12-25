@@ -171,9 +171,9 @@ Environment controls for the server:
 # Uses CODEX_THREAD_ID, else the newest thread started in this directory
 python3 scripts/token_usage.py
 
-# Markdown dashboard, plain text, JSON, one-line status, or an HTML page
+# Markdown, Markdown dashboard, JSON, one-line status, or an HTML page
+python3 scripts/token_usage.py --format markdown
 python3 scripts/token_usage.py --format artifact
-python3 scripts/token_usage.py --format text
 python3 scripts/token_usage.py --format json
 python3 scripts/token_usage.py --format statusline
 python3 scripts/token_usage.py --format html --output token_usage.html

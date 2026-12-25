@@ -244,9 +244,9 @@ place of the formatted text. It is always available in
 # Uses CLAUDE_CODE_SESSION_ID, else the most recent session (this project first)
 python3 scripts/token_usage.py
 
-# Markdown dashboard, plain text, JSON, or single-line status format
+# Markdown, Markdown dashboard, JSON, or single-line status format
+python3 scripts/token_usage.py --format markdown
 python3 scripts/token_usage.py --format artifact
-python3 scripts/token_usage.py --format text
 python3 scripts/token_usage.py --format json
 python3 scripts/token_usage.py --format statusline
 
@@ -275,12 +275,12 @@ python3 scripts/token_usage.py --all 30d
 python3 scripts/token_usage.py --all all
 python3 scripts/token_usage.py --all 5h
 python3 scripts/token_usage.py --all weekly
-python3 scripts/token_usage.py --all --hours 5h --format text
+python3 scripts/token_usage.py --all --hours 5h --format markdown
 
 # Cross-session leaderboard (all time by default, or any --all window)
 python3 scripts/token_usage.py --leaderboard
 python3 scripts/token_usage.py --leaderboard --top 20 --sort cost --all 30d
-python3 scripts/token_usage.py --leaderboard --format text --no-quota
+python3 scripts/token_usage.py --leaderboard --format markdown --no-quota
 ```
 
 `--session-id` and `--config-dir` are accepted as aliases for

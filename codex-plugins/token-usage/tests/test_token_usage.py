@@ -522,6 +522,10 @@ class TestTimeWindows(unittest.TestCase):
             with self.assertRaises(ValueError):
                 token_usage.parse_time_window_spec(raw)
 
+    def test_cli_default_format_is_text(self) -> None:
+        args = token_usage._build_arg_parser().parse_args([])
+        self.assertEqual(args.format, "text")
+
 
 if __name__ == "__main__":
     unittest.main()

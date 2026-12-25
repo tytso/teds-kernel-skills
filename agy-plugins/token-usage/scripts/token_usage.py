@@ -4506,8 +4506,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--format",
         choices=("markdown", "artifact", "text", "json", "statusline"),
-        default="markdown",
-        help="Output format (default: markdown).",
+        default="text",
+        help="Output format (default: text).",
     )
     parser.add_argument(
         "--no-subagents",
