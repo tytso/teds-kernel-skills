@@ -29,13 +29,16 @@ Because each plugin is distributed standalone via `git subtree split`, every plu
 
 The [Update Model Catalog](../.github/workflows/update-model-catalog.yaml) GitHub Action runs every Monday at 06:00 UTC (or on demand via **Actions → Update Model Catalog → Run workflow**).
 
+> [!IMPORTANT]
+> **One-time repository setting:** Because the workflow opens pull requests using the default `GITHUB_TOKEN`, **Settings → Actions → General → Workflow permissions → Allow GitHub Actions to create and approve pull requests** must be enabled on the repository (keep the default token permission set to **Read repository contents and packages permissions**).
+
 1. Wait for the scheduled PR (or trigger it manually via `workflow_dispatch`; check **add_new** if you also want newly published models from `models.dev` added).
 2. Review the PR description's **Model Catalog Update Report**:
    - **Pricing Changes / Context Window Changes**: Spot-check against the official vendor pricing/model links listed at the bottom of the report.
    - **Upstream Feed Discrepancies (`models.dev` vs LiteLLM)**: Resolve any flagged disagreement by checking the official vendor doc and adjusting `model-catalog/canonical_models.json` on the PR branch if needed.
    - **Curated Overlay Review Alerts**: If a model with an overlay in `overlays/antigravity.json`, `overlays/claude.json`, or `overlays/codex.json` changed upstream, decide whether the overlay should be updated to match (e.g., updating `usable_context_tokens` in `codex.json` or Google-billed rates in `antigravity.json`).
 3. If you made manual edits on the PR branch, re-run `python3 scripts/sync_model_catalog.py` and push.
-4. Confirm the [Check Model Catalog & Plugin Tests](../.github/workflows/check-model-catalog.yaml) CI check is green, then merge to `main`.
+4. Confirm tests are green before merging to `main`: [Update Model Catalog](../.github/workflows/update-model-catalog.yaml) already runs `sync_model_catalog.py --check` and all plugin unit tests prior to opening the PR (GitHub does not auto-trigger `on: pull_request` workflows for PRs created with `GITHUB_TOKEN`). If you pushed manual edits in step 3, confirm [Check Model Catalog & Plugin Tests](../.github/workflows/check-model-catalog.yaml) is green as well.
 5. Merging to `main` automatically triggers [Mirror token-usage Plugins](../.github/workflows/mirror-token-usage.yaml), which pushes each updated plugin subtree to its standalone GitHub repository.
 
 > [!TIP]
