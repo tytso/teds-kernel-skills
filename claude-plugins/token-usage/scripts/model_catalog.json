@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
-  "catalogVersion": "2026.12.24.1",
-  "updatedAt": "2026-12-24T00:00:00Z",
+  "catalogVersion": "2026.12.25.1",
+  "updatedAt": "2026-12-25T13:09:19Z",
   "channel": "anthropic_direct",
   "currency": "USD",
   "unit": "usd_per_1m_tokens",
@@ -12,6 +12,7 @@
   "models": {
     "claude-fable-5-2": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 8.0,
         "cache": 0.2,
@@ -23,6 +24,7 @@
     },
     "claude-mythos-5-2": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 8.0,
         "cache": 0.2,
@@ -34,6 +36,7 @@
     },
     "claude-fable-5-1": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 10.0,
         "cache": 0.25,
@@ -44,6 +47,7 @@
     },
     "claude-mythos-5-1": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 10.0,
         "cache": 0.25,
@@ -54,6 +58,7 @@
     },
     "claude-fable-5": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 10.0,
         "cache": 1.0,
@@ -64,6 +69,7 @@
     },
     "claude-mythos-5": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 10.0,
         "cache": 1.0,
@@ -74,6 +80,7 @@
     },
     "claude-opus-5-6": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 4.0,
         "cache": 0.2,
@@ -85,6 +92,7 @@
     },
     "claude-opus-5-5": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 4.0,
         "cache": 0.2,
@@ -96,6 +104,7 @@
     },
     "claude-opus-5": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 5.0,
         "cache": 0.5,
@@ -107,6 +116,7 @@
     },
     "claude-opus-4-8": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 5.0,
         "cache": 0.5,
@@ -117,6 +127,7 @@
     },
     "claude-opus-4-7": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 5.0,
         "cache": 0.5,
@@ -127,6 +138,7 @@
     },
     "claude-opus-4-6": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 5.0,
         "cache": 0.5,
@@ -137,6 +149,7 @@
     },
     "claude-opus-4-5": {
       "max_context_tokens": 200000,
+      "max_output_tokens": 64000,
       "pricing": {
         "input": 5.0,
         "cache": 0.5,
@@ -167,6 +180,7 @@
     },
     "claude-sonnet-5-6": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 2.0,
         "cache": 0.1,
@@ -177,6 +191,7 @@
     },
     "claude-sonnet-5-5": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 2.0,
         "cache": 0.1,
@@ -187,6 +202,7 @@
     },
     "claude-sonnet-5": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 2.0,
         "cache": 0.2,
@@ -197,6 +213,7 @@
     },
     "claude-sonnet-4-6": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 3.0,
         "cache": 0.3,
@@ -207,6 +224,7 @@
     },
     "claude-sonnet-4-5": {
       "max_context_tokens": 200000,
+      "max_output_tokens": 64000,
       "pricing": {
         "input": 3.0,
         "cache": 0.3,
@@ -227,6 +245,7 @@
     },
     "claude-haiku-5-5": {
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 0.1,
         "cache": 0.01,
@@ -247,6 +266,7 @@
     },
     "claude-haiku-4-5": {
       "max_context_tokens": 200000,
+      "max_output_tokens": 64000,
       "pricing": {
         "input": 1.0,
         "cache": 0.1,
@@ -287,6 +307,7 @@
     },
     "claude-3-5-sonnet": {
       "max_context_tokens": 200000,
+      "max_output_tokens": 8192,
       "pricing": {
         "input": 3.0,
         "cache": 0.3,
@@ -297,6 +318,7 @@
     },
     "claude-3-5-haiku": {
       "max_context_tokens": 200000,
+      "max_output_tokens": 8192,
       "pricing": {
         "input": 0.8,
         "cache": 0.08,

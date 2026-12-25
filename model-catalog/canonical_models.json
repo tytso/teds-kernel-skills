@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
-  "catalogVersion": "2026.12.24.1",
-  "updatedAt": "2026-12-24T00:00:00Z",
+  "catalogVersion": "2026.12.25.1",
+  "updatedAt": "2026-12-25T13:09:19Z",
   "currency": "USD",
   "unit": "usd_per_1m_tokens",
   "sources": {
@@ -25,7 +25,8 @@
         }
       },
       "max_context_tokens": 1000000,
-      "short": "fable-5.2"
+      "short": "fable-5.2",
+      "max_output_tokens": 128000
     },
     "claude-mythos-5-2": {
       "family": "Claude",
@@ -39,7 +40,8 @@
           "fast_multiplier": 2.0
         }
       },
-      "max_context_tokens": 1000000
+      "max_context_tokens": 1000000,
+      "max_output_tokens": 128000
     },
     "claude-fable-5-1": {
       "family": "Claude",
@@ -53,7 +55,8 @@
         }
       },
       "max_context_tokens": 1000000,
-      "short": "fable-5.1"
+      "short": "fable-5.1",
+      "max_output_tokens": 128000
     },
     "claude-mythos-5-1": {
       "family": "Claude",
@@ -66,7 +69,8 @@
           "output": 50.0
         }
       },
-      "max_context_tokens": 1000000
+      "max_context_tokens": 1000000,
+      "max_output_tokens": 128000
     },
     "claude-fable-5": {
       "family": "Claude",
@@ -80,7 +84,8 @@
         }
       },
       "max_context_tokens": 1000000,
-      "short": "fable-5"
+      "short": "fable-5",
+      "max_output_tokens": 128000
     },
     "claude-mythos-5": {
       "family": "Claude",
@@ -93,7 +98,8 @@
           "output": 50.0
         }
       },
-      "max_context_tokens": 1000000
+      "max_context_tokens": 1000000,
+      "max_output_tokens": 128000
     },
     "claude-opus-5-6": {
       "family": "Claude",
@@ -107,7 +113,8 @@
           "fast_multiplier": 2.0
         }
       },
-      "max_context_tokens": 1000000
+      "max_context_tokens": 1000000,
+      "max_output_tokens": 128000
     },
     "claude-opus-5-5": {
       "family": "Claude",
@@ -122,7 +129,8 @@
         }
       },
       "max_context_tokens": 1000000,
-      "short": "opus-5.5"
+      "short": "opus-5.5",
+      "max_output_tokens": 128000
     },
     "claude-opus-5": {
       "family": "Claude",
@@ -137,7 +145,8 @@
         }
       },
       "max_context_tokens": 1000000,
-      "short": "opus-5"
+      "short": "opus-5",
+      "max_output_tokens": 128000
     },
     "claude-opus-4-8": {
       "family": "Claude",
@@ -151,7 +160,8 @@
         }
       },
       "max_context_tokens": 1000000,
-      "short": "opus-4.8"
+      "short": "opus-4.8",
+      "max_output_tokens": 128000
     },
     "claude-opus-4-7": {
       "family": "Claude",
@@ -165,7 +175,8 @@
         }
       },
       "max_context_tokens": 1000000,
-      "short": "opus-4.7"
+      "short": "opus-4.7",
+      "max_output_tokens": 128000
     },
     "claude-opus-4-6": {
       "family": "Claude",
@@ -179,7 +190,8 @@
         }
       },
       "max_context_tokens": 1000000,
-      "short": "opus-4.6"
+      "short": "opus-4.6",
+      "max_output_tokens": 128000
     },
     "claude-opus-4-5": {
       "family": "Claude",
@@ -193,7 +205,8 @@
         }
       },
       "max_context_tokens": 200000,
-      "short": "opus-4.5"
+      "short": "opus-4.5",
+      "max_output_tokens": 64000
     },
     "claude-opus-4-1": {
       "family": "Claude",
@@ -234,7 +247,8 @@
           "output": 10.0
         }
       },
-      "max_context_tokens": 1000000
+      "max_context_tokens": 1000000,
+      "max_output_tokens": 128000
     },
     "claude-sonnet-5-5": {
       "family": "Claude",
@@ -248,7 +262,8 @@
         }
       },
       "max_context_tokens": 1000000,
-      "short": "sonnet-5.5"
+      "short": "sonnet-5.5",
+      "max_output_tokens": 128000
     },
     "claude-sonnet-5": {
       "family": "Claude",
@@ -262,7 +277,8 @@
         }
       },
       "max_context_tokens": 1000000,
-      "short": "sonnet-5"
+      "short": "sonnet-5",
+      "max_output_tokens": 128000
     },
     "claude-sonnet-4-6": {
       "family": "Claude",
@@ -276,7 +292,8 @@
         }
       },
       "max_context_tokens": 1000000,
-      "short": "sonnet"
+      "short": "sonnet",
+      "max_output_tokens": 128000
     },
     "claude-sonnet-4-5": {
       "family": "Claude",
@@ -290,7 +307,8 @@
         }
       },
       "max_context_tokens": 200000,
-      "short": "sonnet-4.5"
+      "short": "sonnet-4.5",
+      "max_output_tokens": 64000
     },
     "claude-sonnet-4": {
       "family": "Claude",
@@ -328,7 +346,8 @@
         }
       },
       "max_context_tokens": 1000000,
-      "short": "haiku-5.5"
+      "short": "haiku-5.5",
+      "max_output_tokens": 128000
     },
     "claude-haiku-4-5": {
       "family": "Claude",
@@ -342,7 +361,8 @@
         }
       },
       "max_context_tokens": 200000,
-      "short": "haiku-4.5"
+      "short": "haiku-4.5",
+      "max_output_tokens": 64000
     },
     "claude-opus-4-0": {
       "family": "Claude",
@@ -396,7 +416,8 @@
         }
       },
       "max_context_tokens": 200000,
-      "short": "sonnet-3.5"
+      "short": "sonnet-3.5",
+      "max_output_tokens": 8192
     },
     "claude-3-5-haiku": {
       "family": "Claude",
@@ -410,7 +431,8 @@
         }
       },
       "max_context_tokens": 200000,
-      "short": "haiku-3.5"
+      "short": "haiku-3.5",
+      "max_output_tokens": 8192
     },
     "gpt-6.3-astra": {
       "family": "GPT",
@@ -418,11 +440,13 @@
         "openai_direct": {
           "input": 8.0,
           "cache": 0.4,
-          "output": 40.0
+          "output": 40.0,
+          "cache_write": 10.0
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-6.3-astra"
+      "short": "gpt-6.3-astra",
+      "max_output_tokens": 128000
     },
     "gpt-6.2-astra": {
       "family": "GPT",
@@ -430,11 +454,13 @@
         "openai_direct": {
           "input": 8.0,
           "cache": 0.4,
-          "output": 40.0
+          "output": 40.0,
+          "cache_write": 10.0
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-6.2-astra"
+      "short": "gpt-6.2-astra",
+      "max_output_tokens": 128000
     },
     "gpt-6.2-sol": {
       "family": "GPT",
@@ -442,11 +468,13 @@
         "openai_direct": {
           "input": 2.0,
           "cache": 0.1,
-          "output": 10.0
+          "output": 10.0,
+          "cache_write": 2.5
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-6.2-sol"
+      "short": "gpt-6.2-sol",
+      "max_output_tokens": 128000
     },
     "gpt-6-astra": {
       "family": "GPT",
@@ -454,11 +482,13 @@
         "openai_direct": {
           "input": 10.0,
           "cache": 1.0,
-          "output": 50.0
+          "output": 50.0,
+          "cache_write": 12.5
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-6-astra"
+      "short": "gpt-6-astra",
+      "max_output_tokens": 128000
     },
     "gpt-6.1-sol": {
       "family": "GPT",
@@ -466,11 +496,13 @@
         "openai_direct": {
           "input": 2.0,
           "cache": 0.1,
-          "output": 10.0
+          "output": 10.0,
+          "cache_write": 2.5
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-6.1-sol"
+      "short": "gpt-6.1-sol",
+      "max_output_tokens": 128000
     },
     "gpt-6.1-terra": {
       "family": "GPT",
@@ -478,11 +510,13 @@
         "openai_direct": {
           "input": 1.0,
           "cache": 0.05,
-          "output": 5.0
+          "output": 5.0,
+          "cache_write": 1.25
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-6.1-terra"
+      "short": "gpt-6.1-terra",
+      "max_output_tokens": 128000
     },
     "gpt-6-sol": {
       "family": "GPT",
@@ -490,11 +524,13 @@
         "openai_direct": {
           "input": 2.0,
           "cache": 0.2,
-          "output": 10.0
+          "output": 10.0,
+          "cache_write": 2.5
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-6-sol"
+      "short": "gpt-6-sol",
+      "max_output_tokens": 128000
     },
     "gpt-6-luna": {
       "family": "GPT",
@@ -502,35 +538,41 @@
         "openai_direct": {
           "input": 0.1,
           "cache": 0.01,
-          "output": 0.5
+          "output": 0.5,
+          "cache_write": 0.125
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-6-luna"
+      "short": "gpt-6-luna",
+      "max_output_tokens": 128000
     },
     "gpt-5.6": {
       "family": "GPT",
       "channels": {
         "openai_direct": {
-          "input": 4.0,
-          "cache": 0.4,
-          "output": 20.0
+          "input": 5.0,
+          "cache": 0.5,
+          "output": 30.0,
+          "cache_write": 6.25
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-5.6"
+      "short": "gpt-5.6",
+      "max_output_tokens": 128000
     },
     "gpt-5.6-sol": {
       "family": "GPT",
       "channels": {
         "openai_direct": {
-          "input": 4.0,
-          "cache": 0.4,
-          "output": 20.0
+          "input": 5.0,
+          "cache": 0.5,
+          "output": 30.0,
+          "cache_write": 6.25
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-5.6-sol"
+      "short": "gpt-5.6-sol",
+      "max_output_tokens": 128000
     },
     "gpt-5.6-terra": {
       "family": "GPT",
@@ -538,11 +580,13 @@
         "openai_direct": {
           "input": 2.0,
           "cache": 0.2,
-          "output": 12.0
+          "output": 12.0,
+          "cache_write": 2.5
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-5.6-terra"
+      "short": "gpt-5.6-terra",
+      "max_output_tokens": 128000
     },
     "gpt-5.6-luna": {
       "family": "GPT",
@@ -550,11 +594,13 @@
         "openai_direct": {
           "input": 0.2,
           "cache": 0.02,
-          "output": 1.2
+          "output": 1.2,
+          "cache_write": 0.25
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-5.6-luna"
+      "short": "gpt-5.6-luna",
+      "max_output_tokens": 128000
     },
     "gpt-5.5": {
       "family": "GPT",
@@ -566,7 +612,8 @@
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-5.5"
+      "short": "gpt-5.5",
+      "max_output_tokens": 128000
     },
     "gpt-5.4": {
       "family": "GPT",
@@ -578,7 +625,8 @@
         }
       },
       "max_context_tokens": 1050000,
-      "short": "gpt-5.4"
+      "short": "gpt-5.4",
+      "max_output_tokens": 128000
     },
     "gpt-5.4-mini": {
       "family": "GPT",
@@ -590,7 +638,8 @@
         }
       },
       "max_context_tokens": 400000,
-      "short": "gpt-5.4-mini"
+      "short": "gpt-5.4-mini",
+      "max_output_tokens": 128000
     },
     "gpt-5.4-nano": {
       "family": "GPT",
@@ -602,7 +651,8 @@
         }
       },
       "max_context_tokens": 400000,
-      "short": "gpt-5.4-nano"
+      "short": "gpt-5.4-nano",
+      "max_output_tokens": 128000
     },
     "gpt-5.3-codex": {
       "family": "GPT",
@@ -614,7 +664,8 @@
         }
       },
       "max_context_tokens": 400000,
-      "short": "gpt-5.3-codex"
+      "short": "gpt-5.3-codex",
+      "max_output_tokens": 128000
     },
     "gpt-5.2": {
       "family": "GPT",
@@ -626,7 +677,8 @@
         }
       },
       "max_context_tokens": 400000,
-      "short": "gpt-5.2"
+      "short": "gpt-5.2",
+      "max_output_tokens": 128000
     },
     "gpt-5.1": {
       "family": "GPT",
@@ -638,7 +690,8 @@
         }
       },
       "max_context_tokens": 400000,
-      "short": "gpt-5.1"
+      "short": "gpt-5.1",
+      "max_output_tokens": 128000
     },
     "gpt-5": {
       "family": "GPT",
@@ -650,7 +703,8 @@
         }
       },
       "max_context_tokens": 400000,
-      "short": "gpt-5"
+      "short": "gpt-5",
+      "max_output_tokens": 128000
     },
     "gpt-5-mini": {
       "family": "GPT",
@@ -662,7 +716,8 @@
         }
       },
       "max_context_tokens": 400000,
-      "short": "gpt-5-mini"
+      "short": "gpt-5-mini",
+      "max_output_tokens": 128000
     },
     "gpt-5-nano": {
       "family": "GPT",
@@ -674,7 +729,8 @@
         }
       },
       "max_context_tokens": 400000,
-      "short": "gpt-5-nano"
+      "short": "gpt-5-nano",
+      "max_output_tokens": 128000
     },
     "gpt-4.1": {
       "family": "GPT",
@@ -686,7 +742,8 @@
         }
       },
       "max_context_tokens": 1047576,
-      "short": "gpt-4.1"
+      "short": "gpt-4.1",
+      "max_output_tokens": 32768
     },
     "gpt-4.1-mini": {
       "family": "GPT",
@@ -698,7 +755,8 @@
         }
       },
       "max_context_tokens": 1047576,
-      "short": "gpt-4.1-mini"
+      "short": "gpt-4.1-mini",
+      "max_output_tokens": 32768
     },
     "gpt-4o": {
       "family": "GPT",
@@ -710,7 +768,8 @@
         }
       },
       "max_context_tokens": 128000,
-      "short": "gpt-4o"
+      "short": "gpt-4o",
+      "max_output_tokens": 16384
     },
     "gpt-4o-mini": {
       "family": "GPT",
@@ -722,7 +781,8 @@
         }
       },
       "max_context_tokens": 128000,
-      "short": "gpt-4o-mini"
+      "short": "gpt-4o-mini",
+      "max_output_tokens": 16384
     },
     "o4-mini": {
       "family": "GPT",
@@ -734,7 +794,8 @@
         }
       },
       "max_context_tokens": 200000,
-      "short": "o4-mini"
+      "short": "o4-mini",
+      "max_output_tokens": 100000
     },
     "o3": {
       "family": "GPT",
@@ -746,7 +807,8 @@
         }
       },
       "max_context_tokens": 200000,
-      "short": "o3"
+      "short": "o3",
+      "max_output_tokens": 100000
     },
     "o3-mini": {
       "family": "GPT",
@@ -758,7 +820,8 @@
         }
       },
       "max_context_tokens": 200000,
-      "short": "o3-mini"
+      "short": "o3-mini",
+      "max_output_tokens": 100000
     },
     "gpt-oss-120b-medium": {
       "family": "GPT",
@@ -782,7 +845,8 @@
         }
       },
       "max_context_tokens": 200000,
-      "short": "o1"
+      "short": "o1",
+      "max_output_tokens": 100000
     },
     "o1-mini": {
       "family": "GPT",
@@ -806,7 +870,8 @@
         }
       },
       "max_context_tokens": 400000,
-      "short": "gpt-5-codex"
+      "short": "gpt-5-codex",
+      "max_output_tokens": 128000
     },
     "gemini-4-helix": {
       "family": "Gemini",
@@ -840,7 +905,8 @@
         }
       },
       "short": "pro-3.1",
-      "max_context_tokens": 1048576
+      "max_context_tokens": 1048576,
+      "max_output_tokens": 65536
     },
     "gemini-3.1-pro-preview-customtools": {
       "family": "Gemini",
@@ -852,7 +918,8 @@
         }
       },
       "short": "pro-3.1",
-      "max_context_tokens": 1048576
+      "max_context_tokens": 1048576,
+      "max_output_tokens": 65536
     },
     "gemini-3.1-pro": {
       "family": "Gemini",
@@ -893,36 +960,39 @@
       "channels": {
         "google_gemini": {
           "input": 2.0,
-          "cache": 0.2,
+          "cache": 2.0,
           "output": 12.0
         }
       },
       "short": "pro-3-img",
-      "max_context_tokens": 1048576
+      "max_context_tokens": 131072,
+      "max_output_tokens": 32768
     },
     "gemini-3-pro-image": {
       "family": "Gemini",
       "channels": {
         "google_gemini": {
           "input": 2.0,
-          "cache": 0.2,
+          "cache": 2.0,
           "output": 12.0
         }
       },
       "short": "pro-3-img",
-      "max_context_tokens": 1048576
+      "max_context_tokens": 65536,
+      "max_output_tokens": 32768
     },
     "gemini-2.5-pro": {
       "family": "Gemini",
       "channels": {
         "google_gemini": {
-          "input": 1.25,
-          "cache": 0.125,
-          "output": 10.0
+          "input": 1.5,
+          "cache": 0.15,
+          "output": 7.5
         }
       },
       "short": "pro-2.5",
-      "max_context_tokens": 1048576
+      "max_context_tokens": 1048576,
+      "max_output_tokens": 65536
     },
     "gemini-1.5-pro": {
       "family": "Gemini",
