@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
-  "catalogVersion": "2026.12.24.1",
-  "updatedAt": "2026-12-24T00:00:00Z",
+  "catalogVersion": "2026.12.25.1",
+  "updatedAt": "2026-12-25T13:09:19Z",
   "channel": "google_antigravity",
   "currency": "USD",
   "unit": "usd_per_1m_tokens",
@@ -17,6 +17,7 @@
       "short": "fable-5.2",
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 8.0,
         "cache": 0.2,
@@ -36,6 +37,7 @@
     "claude-mythos-5-2": {
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 8.0,
         "cache": 0.2,
@@ -49,6 +51,7 @@
       "short": "fable-5.1",
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 10.0,
         "cache": 0.25,
@@ -67,6 +70,7 @@
     "claude-mythos-5-1": {
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 10.0,
         "cache": 0.25,
@@ -79,6 +83,7 @@
       "short": "fable-5",
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 10.0,
         "cache": 1.0,
@@ -97,6 +102,7 @@
     "claude-mythos-5": {
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 10.0,
         "cache": 1.0,
@@ -108,6 +114,7 @@
     "claude-opus-5-6": {
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 4.0,
         "cache": 0.2,
@@ -121,6 +128,7 @@
       "short": "opus-5.5",
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 4.0,
         "cache": 0.2,
@@ -141,6 +149,7 @@
       "short": "opus-5",
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 5.0,
         "cache": 0.5,
@@ -161,6 +170,7 @@
       "short": "opus-4.8",
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 5.0,
         "cache": 0.5,
@@ -180,6 +190,7 @@
       "short": "opus-4.7",
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 5.0,
         "cache": 0.5,
@@ -199,6 +210,7 @@
       "short": "opus-4.6",
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 5.0,
         "cache": 0.5,
@@ -218,6 +230,7 @@
       "short": "opus-4.5",
       "family": "Claude",
       "max_context_tokens": 200000,
+      "max_output_tokens": 64000,
       "pricing": {
         "input": 5.0,
         "cache": 0.5,
@@ -276,6 +289,7 @@
     "claude-sonnet-5-6": {
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 2.0,
         "cache": 0.1,
@@ -288,6 +302,7 @@
       "short": "sonnet-5.5",
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 2.0,
         "cache": 0.1,
@@ -307,6 +322,7 @@
       "short": "sonnet-5",
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 2.0,
         "cache": 0.2,
@@ -326,6 +342,7 @@
       "short": "sonnet",
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 3.0,
         "cache": 0.3,
@@ -345,6 +362,7 @@
       "short": "sonnet-4.5",
       "family": "Claude",
       "max_context_tokens": 200000,
+      "max_output_tokens": 64000,
       "pricing": {
         "input": 3.0,
         "cache": 0.3,
@@ -384,6 +402,7 @@
       "short": "haiku-5.5",
       "family": "Claude",
       "max_context_tokens": 1000000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 0.1,
         "cache": 0.01,
@@ -413,6 +432,7 @@
       "short": "haiku-4.5",
       "family": "Claude",
       "max_context_tokens": 200000,
+      "max_output_tokens": 64000,
       "pricing": {
         "input": 1.0,
         "cache": 0.1,
@@ -474,6 +494,7 @@
       "short": "sonnet-3.5",
       "family": "Claude",
       "max_context_tokens": 200000,
+      "max_output_tokens": 8192,
       "pricing": {
         "input": 3.0,
         "cache": 0.3,
@@ -494,6 +515,7 @@
       "short": "haiku-3.5",
       "family": "Claude",
       "max_context_tokens": 200000,
+      "max_output_tokens": 8192,
       "pricing": {
         "input": 0.8,
         "cache": 0.08,
@@ -514,126 +536,151 @@
       "short": "gpt-6.3-astra",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 8.0,
         "cache": 0.4,
-        "output": 40.0
+        "output": 40.0,
+        "cache_write": 10.0
       }
     },
     "gpt-6.2-astra": {
       "short": "gpt-6.2-astra",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 8.0,
         "cache": 0.4,
-        "output": 40.0
+        "output": 40.0,
+        "cache_write": 10.0
       }
     },
     "gpt-6.2-sol": {
       "short": "gpt-6.2-sol",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 2.0,
         "cache": 0.1,
-        "output": 10.0
+        "output": 10.0,
+        "cache_write": 2.5
       }
     },
     "gpt-6-astra": {
       "short": "gpt-6-astra",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 10.0,
         "cache": 1.0,
-        "output": 50.0
+        "output": 50.0,
+        "cache_write": 12.5
       }
     },
     "gpt-6.1-sol": {
       "short": "gpt-6.1-sol",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 2.0,
         "cache": 0.1,
-        "output": 10.0
+        "output": 10.0,
+        "cache_write": 2.5
       }
     },
     "gpt-6.1-terra": {
       "short": "gpt-6.1-terra",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 1.0,
         "cache": 0.05,
-        "output": 5.0
+        "output": 5.0,
+        "cache_write": 1.25
       }
     },
     "gpt-6-sol": {
       "short": "gpt-6-sol",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 2.0,
         "cache": 0.2,
-        "output": 10.0
+        "output": 10.0,
+        "cache_write": 2.5
       }
     },
     "gpt-6-luna": {
       "short": "gpt-6-luna",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 0.1,
         "cache": 0.01,
-        "output": 0.5
+        "output": 0.5,
+        "cache_write": 0.125
       }
     },
     "gpt-5.6": {
       "short": "gpt-5.6",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
-        "input": 4.0,
-        "cache": 0.4,
-        "output": 20.0
+        "input": 5.0,
+        "cache": 0.5,
+        "output": 30.0,
+        "cache_write": 6.25
       }
     },
     "gpt-5.6-sol": {
       "short": "gpt-5.6-sol",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
-        "input": 4.0,
-        "cache": 0.4,
-        "output": 20.0
+        "input": 5.0,
+        "cache": 0.5,
+        "output": 30.0,
+        "cache_write": 6.25
       }
     },
     "gpt-5.6-terra": {
       "short": "gpt-5.6-terra",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 2.0,
         "cache": 0.2,
-        "output": 12.0
+        "output": 12.0,
+        "cache_write": 2.5
       }
     },
     "gpt-5.6-luna": {
       "short": "gpt-5.6-luna",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 0.2,
         "cache": 0.02,
-        "output": 1.2
+        "output": 1.2,
+        "cache_write": 0.25
       }
     },
     "gpt-5.5": {
       "short": "gpt-5.5",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 5.0,
         "cache": 0.5,
@@ -644,6 +691,7 @@
       "short": "gpt-5.4",
       "family": "GPT",
       "max_context_tokens": 1050000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 2.5,
         "cache": 0.25,
@@ -654,6 +702,7 @@
       "short": "gpt-5.4-mini",
       "family": "GPT",
       "max_context_tokens": 400000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 0.75,
         "cache": 0.075,
@@ -664,6 +713,7 @@
       "short": "gpt-5.4-nano",
       "family": "GPT",
       "max_context_tokens": 400000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 0.2,
         "cache": 0.02,
@@ -674,6 +724,7 @@
       "short": "gpt-5.3-codex",
       "family": "GPT",
       "max_context_tokens": 400000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 1.75,
         "cache": 0.175,
@@ -684,6 +735,7 @@
       "short": "gpt-5.2",
       "family": "GPT",
       "max_context_tokens": 400000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 1.75,
         "cache": 0.175,
@@ -694,6 +746,7 @@
       "short": "gpt-5.1",
       "family": "GPT",
       "max_context_tokens": 400000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 1.25,
         "cache": 0.125,
@@ -704,6 +757,7 @@
       "short": "gpt-5",
       "family": "GPT",
       "max_context_tokens": 400000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 1.25,
         "cache": 0.125,
@@ -714,6 +768,7 @@
       "short": "gpt-5-mini",
       "family": "GPT",
       "max_context_tokens": 400000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 0.25,
         "cache": 0.025,
@@ -724,6 +779,7 @@
       "short": "gpt-5-nano",
       "family": "GPT",
       "max_context_tokens": 400000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 0.05,
         "cache": 0.005,
@@ -734,6 +790,7 @@
       "short": "gpt-4.1",
       "family": "GPT",
       "max_context_tokens": 1047576,
+      "max_output_tokens": 32768,
       "pricing": {
         "input": 2.0,
         "cache": 0.5,
@@ -744,6 +801,7 @@
       "short": "gpt-4.1-mini",
       "family": "GPT",
       "max_context_tokens": 1047576,
+      "max_output_tokens": 32768,
       "pricing": {
         "input": 0.4,
         "cache": 0.1,
@@ -754,6 +812,7 @@
       "short": "gpt-4o",
       "family": "GPT",
       "max_context_tokens": 128000,
+      "max_output_tokens": 16384,
       "pricing": {
         "input": 2.5,
         "cache": 1.25,
@@ -764,6 +823,7 @@
       "short": "gpt-4o-mini",
       "family": "GPT",
       "max_context_tokens": 128000,
+      "max_output_tokens": 16384,
       "pricing": {
         "input": 0.15,
         "cache": 0.075,
@@ -774,6 +834,7 @@
       "short": "o4-mini",
       "family": "GPT",
       "max_context_tokens": 200000,
+      "max_output_tokens": 100000,
       "pricing": {
         "input": 1.1,
         "cache": 0.275,
@@ -784,6 +845,7 @@
       "short": "o3",
       "family": "GPT",
       "max_context_tokens": 200000,
+      "max_output_tokens": 100000,
       "pricing": {
         "input": 2.0,
         "cache": 0.5,
@@ -794,6 +856,7 @@
       "short": "o3-mini",
       "family": "GPT",
       "max_context_tokens": 200000,
+      "max_output_tokens": 100000,
       "pricing": {
         "input": 1.1,
         "cache": 0.55,
@@ -814,6 +877,7 @@
       "short": "o1",
       "family": "GPT",
       "max_context_tokens": 200000,
+      "max_output_tokens": 100000,
       "pricing": {
         "input": 15.0,
         "cache": 7.5,
@@ -834,6 +898,7 @@
       "short": "gpt-5-codex",
       "family": "GPT",
       "max_context_tokens": 400000,
+      "max_output_tokens": 128000,
       "pricing": {
         "input": 1.25,
         "cache": 0.125,
@@ -862,6 +927,7 @@
       "short": "pro-3.1",
       "family": "Gemini",
       "max_context_tokens": 1048576,
+      "max_output_tokens": 65536,
       "pricing": {
         "input": 2.0,
         "cache": 0.2,
@@ -872,6 +938,7 @@
       "short": "pro-3.1",
       "family": "Gemini",
       "max_context_tokens": 1048576,
+      "max_output_tokens": 65536,
       "pricing": {
         "input": 2.0,
         "cache": 0.2,
@@ -909,20 +976,22 @@
     "gemini-3-pro-image-preview": {
       "short": "pro-3-img",
       "family": "Gemini",
-      "max_context_tokens": 1048576,
+      "max_context_tokens": 131072,
+      "max_output_tokens": 32768,
       "pricing": {
         "input": 2.0,
-        "cache": 0.2,
+        "cache": 2.0,
         "output": 12.0
       }
     },
     "gemini-3-pro-image": {
       "short": "pro-3-img",
       "family": "Gemini",
-      "max_context_tokens": 1048576,
+      "max_context_tokens": 65536,
+      "max_output_tokens": 32768,
       "pricing": {
         "input": 2.0,
-        "cache": 0.2,
+        "cache": 2.0,
         "output": 12.0
       }
     },
@@ -930,10 +999,11 @@
       "short": "pro-2.5",
       "family": "Gemini",
       "max_context_tokens": 1048576,
+      "max_output_tokens": 65536,
       "pricing": {
-        "input": 1.25,
-        "cache": 0.125,
-        "output": 10.0
+        "input": 1.5,
+        "cache": 0.15,
+        "output": 7.5
       }
     },
     "gemini-1.5-pro": {
