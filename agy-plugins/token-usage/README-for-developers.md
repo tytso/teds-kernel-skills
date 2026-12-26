@@ -96,7 +96,7 @@ packages required).
 
 ## MCP Server Reference (`token-usage-mcp`)
 
-The local stdio server exposes four tools and one UI resource:
+The local stdio server exposes six tools and one UI resource:
 
 ### Tools
 
@@ -130,6 +130,31 @@ The local stdio server exposes four tools and one UI resource:
   - Available to both chat/agent callers and the App UI for reading and
     updating `show_sidebar_entrypoint`, `precision_speed_hooks`, and
     `agy_statusline`.
+
+- **`check_token_usage_plugin_update`** *(read-only, network)*
+  - Fetches `plugin.json` from `raw.githubusercontent.com/tytso/agy-token-usage/main`
+    and compares its `version` with the installed one (cached for 15 minutes;
+    `force: true` bypasses the cache). Also reports `can_update` /
+    `cannot_update_reason` and `last_update`, the status of the latest update run.
+  - Publish an update by bumping `version` in `plugin.json` (and
+    `SERVER_VERSION` in `scripts/mcp_server.py`): only a higher version is
+    offered as an update.
+
+- **`update_token_usage_plugin`** *(destructive; hidden when
+  `TOKEN_USAGE_DISABLE_SELF_UPDATE=1`)*
+  - Starts a detached helper (a private copy of `scripts/self_update.py`) that
+    downloads the `main` tarball from `codeload.github.com`, extracts it while
+    rejecting links and `..` paths, runs `agy plugin validate --strict`, backs
+    up the installed copy, then runs `agy plugin uninstall token-usage` and
+    `agy plugin install <new copy>`. If the install fails it reinstalls the
+    backup. It refuses to run unless the server is running from the copy that
+    `agy plugin list --json` reports, so a workspace-discovered development
+    checkout is never touched.
+  - Progress is in `~/.gemini/config/token-usage-update/status.json`; output in
+    `update.log` there. If `ANTIGRAVITY_CSRF_TOKEN` is in the environment, the
+    helper asks the local language server to reload the MCP server afterwards.
+  - `scripts/self_update.py` is written to be shared unchanged by the Claude
+    Code and Codex variants: everything host-specific is in its `HOSTS` table.
 
 ### UI Resource
 
@@ -200,6 +225,13 @@ testing from a workspace checkout, point to your checkout's `scripts/statusline.
   index (falls back to `~/.gemini/config/`).
 - `TOKEN_USAGE_HIDE_SIDEBAR=1`: Hides the `global` left-sidebar leaderboard
   entrypoint (equivalent to `show_sidebar_entrypoint=false`).
+- `TOKEN_USAGE_DISABLE_SELF_UPDATE=1`: Hides `update_token_usage_plugin` and the
+  Update button (the version check still works).
+- `TOKEN_USAGE_UPDATE_REPO` / `TOKEN_USAGE_UPDATE_REF`: Update from another
+  GitHub repository (`owner/name`) or branch/tag instead of
+  `tytso/agy-token-usage` / `main`, e.g. to test a release before publishing it.
+- `TOKEN_USAGE_UPDATE_STATE_DIR`: Where the update status and log are kept
+  (default `~/.gemini/config/token-usage-update`).
 - `TOKEN_USAGE_APP_HTML`: Path to an alternate HTML file served for
   `ui://token-usage/app.html` during UI development.
 - `TOKEN_USAGE_MODEL_CONTEXT_LIMITS`: JSON object mapping model IDs or prefixes

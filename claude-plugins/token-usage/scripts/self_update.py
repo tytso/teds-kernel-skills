@@ -1,0 +1,929 @@
+#!/usr/bin/env python3
+"""Check GitHub for a newer token-usage plugin release and update in place.
+
+This module is shared, byte-for-byte, by the Antigravity (agy), Claude Code
+and Codex variants of the plugin.  Each MCP server passes its ``host`` name;
+everything host-specific lives in ``HOSTS`` below.
+
+Two entry points are used by the MCP servers:
+
+* :func:`check_for_update` fetches the published plugin manifest from the
+  host's mirror repository and compares its ``version`` with the installed one.
+  Only a strictly higher version is offered, so a release must bump it.
+* :func:`start_update` launches a detached helper process (this same file,
+  run with ``--run-helper``) that performs the update using the host's own
+  plugin CLI, writing progress to a JSON status file the UI polls.
+
+The helper is detached because, for agy, updating means uninstalling the
+plugin directory the MCP server is running from; the host may also restart
+the MCP server part-way through.
+
+How each host is updated:
+
+* agy has no ``plugin update`` command, so the helper downloads the source
+  tarball itself, validates it with ``agy plugin validate --strict``, backs up
+  the installed copy, then uninstalls and reinstalls; a failed install puts
+  the backup back.
+* Claude Code and Codex install from a marketplace, so the helper refreshes
+  the marketplace and lets the host CLI fetch the new version
+  (``claude plugin update`` / ``codex plugin add``).
+
+Updating is refused unless the running copy is the one the host installed
+(see :func:`managed_install`): updating a development checkout would replace
+the published copy or delete the user's work.
+
+Zero dependencies: standard library only (Python 3.9+).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
+PLUGIN_NAME = "token-usage"
+DEFAULT_REF = "main"
+CHECK_CACHE_TTL_SECONDS = 15 * 60
+HTTP_TIMEOUT_SECONDS = 15
+MAX_MANIFEST_BYTES = 256 * 1024
+MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_LOG_BYTES = 1024 * 1024
+COMMAND_TIMEOUT_SECONDS = 300
+STALE_RUNNING_SECONDS = 30 * 60
+STARTUP_GRACE_SECONDS = 60
+
+_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+HOSTS: Dict[str, Dict[str, Any]] = {
+    "agy": {
+        "display": "Antigravity",
+        "repo": "tytso/agy-token-usage",
+        "manifest": "plugin.json",
+        "cli": "agy",
+        "cli_env": ("AGY_BIN",),
+        "data_subdir": (".gemini", "config", "token-usage-update"),
+        "restart_hint": "Restart token-usage_token-usage-mcp (or Antigravity) when it finishes.",
+    },
+    "claude": {
+        "display": "Claude Code",
+        "repo": "tytso/claude-token-usage",
+        "manifest": ".claude-plugin/plugin.json",
+        "cli": "claude",
+        "cli_env": ("TOKEN_USAGE_CLAUDE_BIN", "CLAUDE_BIN", "CLAUDE_CODE_EXECPATH"),
+        "marketplace": "teds-token-usage",
+        "data_env": ("CLAUDE_PLUGIN_DATA",),
+        "data_subdir": (".claude", "plugins", "data", "token-usage-teds-token-usage", "update"),
+        "restart_hint": "Restart Claude Code when it finishes.",
+    },
+    "codex": {
+        "display": "Codex",
+        "repo": "tytso/codex-token-usage",
+        "manifest": ".codex-plugin/plugin.json",
+        "cli": "codex",
+        "cli_env": ("TOKEN_USAGE_CODEX_BIN", "CODEX_BIN"),
+        "marketplace": "teds-token-usage",
+        "data_env": ("TOKEN_USAGE_PLUGIN_DATA", "PLUGIN_DATA"),
+        "data_subdir": (".codex", "plugins", "data", "token-usage", "update"),
+        "restart_hint": "Start a new Codex session when it finishes.",
+    },
+}
+
+_check_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+Fetcher = Callable[[str, int], bytes]
+Runner = Callable[..., "subprocess.CompletedProcess[str]"]
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def clear_check_cache() -> None:
+    """Forget cached update checks (useful in tests)."""
+    _check_cache.clear()
+
+
+def _host_config(host: str) -> Dict[str, Any]:
+    try:
+        return HOSTS[host]
+    except KeyError:
+        raise ValueError(f"Unknown host {host!r}; expected one of {sorted(HOSTS)}") from None
+
+
+def _env(env: Optional[Mapping[str, str]]) -> Mapping[str, str]:
+    return env if env is not None else os.environ
+
+
+def _env_str(env: Mapping[str, str], key: str) -> Optional[str]:
+    raw = env.get(key)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _home(env: Mapping[str, str]) -> Path:
+    for key in ("HOME", "USERPROFILE"):
+        val = _env_str(env, key)
+        if val:
+            return Path(val)
+    return Path.home()
+
+
+def self_update_disabled(env: Optional[Mapping[str, str]] = None) -> bool:
+    raw = _env_str(_env(env), "TOKEN_USAGE_DISABLE_SELF_UPDATE")
+    return bool(raw) and raw.lower() not in ("0", "false", "no", "off")
+
+
+def normalize_repo(raw: str) -> str:
+    """Normalize and validate a GitHub 'owner/repo' string."""
+    repo = raw.strip()
+    for prefix in ("https://github.com/", "http://github.com/"):
+        if repo.lower().startswith(prefix):
+            repo = repo[len(prefix) :]
+            break
+    repo = repo.strip("/")
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    parts = repo.split("/")
+    if (
+        len(parts) != 2
+        or not all(_REPO_SEGMENT_RE.match(p) and p not in (".", "..") for p in parts)
+    ):
+        raise ValueError(f"Invalid GitHub repository {raw!r}; expected 'owner/repo'.")
+    return f"{parts[0]}/{parts[1]}"
+
+
+def update_source(host: str, env: Optional[Mapping[str, str]] = None) -> Tuple[str, str]:
+    """Return (owner/repo, git ref) to update from, honouring env overrides."""
+    environ = _env(env)
+    cfg = _host_config(host)
+    raw_repo = _env_str(environ, "TOKEN_USAGE_UPDATE_REPO") or cfg["repo"]
+    repo = normalize_repo(raw_repo)
+    ref = _env_str(environ, "TOKEN_USAGE_UPDATE_REF") or DEFAULT_REF
+    return repo, ref
+
+
+def state_dir(host: str, env: Optional[Mapping[str, str]] = None) -> Path:
+    environ = _env(env)
+    explicit = _env_str(environ, "TOKEN_USAGE_UPDATE_STATE_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    cfg = _host_config(host)
+    for key in cfg.get("data_env", ()):
+        val = _env_str(environ, key)
+        # An unexpanded "${PLUGIN_DATA}" means the host did not substitute it.
+        if val and "${" not in val:
+            return Path(val).expanduser() / "update"
+    return _home(environ).joinpath(*cfg["data_subdir"])
+
+
+def status_path(host: str, env: Optional[Mapping[str, str]] = None) -> Path:
+    return state_dir(host, env) / "status.json"
+
+
+def find_cli(host: str, env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Locate the host's plugin CLI (agy / claude / codex)."""
+    environ = _env(env)
+    cfg = _host_config(host)
+    for key in cfg["cli_env"]:
+        explicit = _env_str(environ, key)
+        if explicit:
+            return explicit
+    found = shutil.which(cfg["cli"], path=environ.get("PATH"))
+    if found:
+        return found
+    home = _home(environ)
+    for candidate in (
+        home / ".local" / "bin" / cfg["cli"],
+        home / f".{cfg['cli']}" / "local" / cfg["cli"],
+        Path("/opt/homebrew/bin") / cfg["cli"],
+        Path("/usr/local/bin") / cfg["cli"],
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def parse_version(value: Any) -> Optional[Tuple[Tuple[int, ...], int]]:
+    """Parse '1.4.0' / 'v1.4.0' / '1.4.0-beta.1' into a comparable tuple.
+
+    Returns ``((major, minor, patch, ...), release_rank)`` where ``release_rank``
+    is ``0`` for pre-release versions (containing ``-``) and ``1`` for final
+    releases, so ``1.5.0-beta.1 < 1.5.0``.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lstrip("vV")
+    text = text.split("+", 1)[0]
+    is_prerelease = "-" in text
+    text = text.split("-", 1)[0]
+    parts = text.split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    nums = [int(p) for p in parts]
+    while len(nums) < 3:
+        nums.append(0)
+    return (tuple(nums), 0 if is_prerelease else 1)
+
+
+def read_local_manifest(host: str, plugin_root: Path) -> Dict[str, Any]:
+    manifest = Path(plugin_root) / _host_config(host)["manifest"]
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{manifest} does not contain a JSON object")
+    return data
+
+
+def _default_fetch(url: str, max_bytes: int) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "token-usage-plugin-updater", "Accept": "*/*"},
+    )
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:  # noqa: S310
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Response from {url} exceeds {max_bytes} bytes")
+    return data
+
+
+def manifest_url(repo: str, ref: str, manifest: str) -> str:
+    return f"https://raw.githubusercontent.com/{repo}/{ref}/{manifest}"
+
+
+def archive_url(repo: str, ref: str) -> str:
+    return f"https://codeload.github.com/{repo}/tar.gz/{ref}"
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _pid_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def read_status(host: str, env: Optional[Mapping[str, str]] = None) -> Optional[Dict[str, Any]]:
+    path = status_path(host, env)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("state") == "running":
+        started = data.get("started_epoch")
+        age = time.time() - started if isinstance(started, (int, float)) else 0.0
+        pid = data.get("pid")
+        # The helper records its own pid as soon as it starts; allow a short
+        # grace period before treating a missing pid as a dead helper.
+        dead = (not _pid_alive(pid)) if isinstance(pid, int) else age > STARTUP_GRACE_SECONDS
+        if age > STALE_RUNNING_SECONDS or dead:
+            data["state"] = "failed"
+            data["message"] = "The update helper stopped before it finished."
+    return data
+
+
+def _write_status(path: Path, data: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(dict(data), indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _rotate_log_if_needed(log_path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
+    try:
+        if log_path.is_file() and log_path.stat().st_size > max_bytes:
+            os.replace(log_path, log_path.with_name(log_path.name + ".old"))
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _start_lock(sdir: Path) -> Iterator[None]:
+    sdir.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
+    lock_path = sdir / ".update.lock"
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+# ---------------------------------------------------------------------------
+# Install-location checks (refuse to clobber a development checkout)
+# ---------------------------------------------------------------------------
+
+
+def _run(cmd: Sequence[str], runner: Optional[Runner] = None, timeout: int = 60) -> "subprocess.CompletedProcess[str]":
+    run = runner or subprocess.run
+    return run(
+        list(cmd),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _same_path(a: Any, b: Path) -> bool:
+    if not isinstance(a, str) or not a:
+        return False
+    try:
+        return Path(a).expanduser().resolve() == Path(b).resolve()
+    except OSError:
+        return False
+
+
+def managed_install(
+    host: str,
+    plugin_root: Path,
+    env: Optional[Mapping[str, str]] = None,
+    runner: Optional[Runner] = None,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Return (ok, reason, details): is plugin_root the host-managed install?
+
+    Updating a plugin that was loaded from a source checkout (workspace
+    discovery, --plugin-dir, a local marketplace) would replace the
+    published copy instead, or delete the user's work, so it is refused.
+    """
+    environ = _env(env)
+    cfg = _host_config(host)
+    cli = find_cli(host, environ)
+    if not cli:
+        return False, f"The `{cfg['cli']}` CLI was not found on PATH (set {cfg['cli_env'][0]}).", {}
+    root = Path(plugin_root).resolve()
+
+    if host == "codex":
+        codex_home = Path(_env_str(environ, "CODEX_HOME") or (_home(environ) / ".codex")).expanduser()
+        cache = (codex_home / "plugins" / "cache").resolve()
+        try:
+            rel = root.relative_to(cache)
+        except ValueError:
+            return False, f"This copy ({root}) is not under {cache}; it looks like a development checkout.", {"cli": cli}
+        parts = rel.parts
+        if len(parts) < 2 or parts[1] != PLUGIN_NAME:
+            return False, f"Unexpected Codex plugin cache path {root}.", {"cli": cli}
+        return True, "", {"cli": cli, "marketplace": parts[0], "plugin_id": f"{PLUGIN_NAME}@{parts[0]}"}
+
+    args = [cli, "plugin", "list", "--json"]
+    try:
+        proc = _run(args, runner=runner)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"Could not run `{' '.join(args[1:])}`: {exc}", {"cli": cli}
+    if proc.returncode != 0:
+        return False, f"`{cfg['cli']} plugin list --json` failed: {(proc.stderr or proc.stdout).strip()[:300]}", {"cli": cli}
+    try:
+        listed = json.loads(proc.stdout)
+    except ValueError:
+        return False, f"`{cfg['cli']} plugin list --json` did not return JSON.", {"cli": cli}
+    if isinstance(listed, dict):
+        listed = listed.get("plugins") or listed.get("installed") or []
+    if not isinstance(listed, list):
+        listed = []
+
+    for entry in listed:
+        if not isinstance(entry, dict):
+            continue
+        if host == "agy":
+            if entry.get("name") == PLUGIN_NAME and _same_path(entry.get("path"), root):
+                return True, "", {"cli": cli, "plugin_id": PLUGIN_NAME}
+        elif host == "claude":
+            pid = entry.get("id")
+            if isinstance(pid, str) and pid.split("@", 1)[0] == PLUGIN_NAME and _same_path(entry.get("installPath"), root):
+                marketplace = pid.split("@", 1)[1] if "@" in pid else cfg.get("marketplace", "")
+                return True, "", {
+                    "cli": cli,
+                    "plugin_id": pid,
+                    "marketplace": marketplace,
+                    "scope": entry.get("scope"),
+                }
+    return (
+        False,
+        f"This copy ({root}) is not the {cfg['display']}-installed plugin; it looks like a development "
+        "checkout, so it is not updated automatically.",
+        {"cli": cli},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Checking for updates
+# ---------------------------------------------------------------------------
+
+
+def check_for_update(
+    host: str,
+    plugin_root: Path,
+    force: bool = False,
+    env: Optional[Mapping[str, str]] = None,
+    fetch: Optional[Fetcher] = None,
+    runner: Optional[Runner] = None,
+    running_version: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compare the installed version with the one published on GitHub."""
+    environ = _env(env)
+    cfg = _host_config(host)
+    root = Path(plugin_root).resolve()
+    try:
+        repo, ref = update_source(host, environ)
+    except ValueError as exc:
+        repo = cfg["repo"]
+        ref = DEFAULT_REF
+        source_error: Optional[str] = str(exc)
+    else:
+        source_error = None
+    cache_key = f"{host}|{root}|{repo}|{ref}"
+    result: Dict[str, Any] = {
+        "host": host,
+        "repo": repo,
+        "ref": ref,
+        "repo_url": f"https://github.com/{repo}",
+        "plugin_root": str(root),
+    }
+    if running_version:
+        result["running_version"] = running_version
+
+    try:
+        local = read_local_manifest(host, root)
+        result["installed_version"] = local.get("version")
+    except (OSError, ValueError) as exc:
+        result["installed_version"] = None
+        result["error"] = f"Could not read the installed manifest: {exc}"
+
+    if source_error:
+        remote_part: Dict[str, Any] = {
+            "checked_at": _now_iso(),
+            "latest_version": None,
+            "check_error": source_error,
+        }
+    else:
+        cached = _check_cache.get(cache_key)
+        if not force and cached is not None and time.monotonic() - cached[0] < CHECK_CACHE_TTL_SECONDS:
+            remote_part = dict(cached[1])
+        else:
+            remote_part = {"checked_at": _now_iso()}
+            url = manifest_url(repo, ref, cfg["manifest"])
+            try:
+                raw = (fetch or _default_fetch)(url, MAX_MANIFEST_BYTES)
+                remote = json.loads(raw.decode("utf-8"))
+                if not isinstance(remote, dict):
+                    raise ValueError("manifest is not a JSON object")
+                if remote.get("name") != PLUGIN_NAME:
+                    raise ValueError(f"manifest names plugin {remote.get('name')!r}, not {PLUGIN_NAME!r}")
+                remote_part["latest_version"] = remote.get("version")
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                remote_part["latest_version"] = None
+                remote_part["check_error"] = f"Could not fetch {url}: {exc}"
+            if "check_error" not in remote_part:
+                _check_cache[cache_key] = (time.monotonic(), remote_part)
+    result.update(remote_part)
+
+    installed_v = parse_version(result.get("installed_version"))
+    latest_v = parse_version(result.get("latest_version"))
+    running_v = parse_version(running_version) if running_version else None
+    result["update_available"] = bool(installed_v and latest_v and latest_v > installed_v)
+
+    if self_update_disabled(environ):
+        result["can_update"] = False
+        result["cannot_update_reason"] = "Self-update is disabled by TOKEN_USAGE_DISABLE_SELF_UPDATE."
+    else:
+        ok, reason, _details = managed_install(host, root, environ, runner=runner)
+        result["can_update"] = ok
+        if not ok:
+            result["cannot_update_reason"] = reason
+
+    last = read_status(host, environ)
+    if last:
+        result["last_update"] = last
+    result["update_running"] = bool(last and last.get("state") == "running")
+    restart_needed = bool(running_v and installed_v and installed_v > running_v)
+    if not restart_needed and last and last.get("state") == "succeeded" and last.get("restart_required"):
+        to_v = parse_version(last.get("to_version"))
+        if running_v is None or (to_v is not None and to_v > running_v):
+            restart_needed = True
+    result["restart_required"] = restart_needed
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Starting an update
+# ---------------------------------------------------------------------------
+
+
+def start_update(
+    host: str,
+    plugin_root: Path,
+    env: Optional[Mapping[str, str]] = None,
+    runner: Optional[Runner] = None,
+    popen: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Launch the detached update helper.  Returns immediately."""
+    environ = _env(env)
+    cfg = _host_config(host)
+    root = Path(plugin_root).resolve()
+    if self_update_disabled(environ):
+        return {"started": False, "error": "Self-update is disabled by TOKEN_USAGE_DISABLE_SELF_UPDATE."}
+
+    try:
+        repo, ref = update_source(host, environ)
+    except ValueError as exc:
+        return {"started": False, "error": str(exc)}
+
+    sdir = state_dir(host, environ)
+    with _start_lock(sdir):
+        last = read_status(host, environ)
+        if last and last.get("state") == "running":
+            return {"started": False, "error": "An update is already running.", "status": last}
+
+        ok, reason, details = managed_install(host, root, environ, runner=runner)
+        if not ok:
+            return {"started": False, "error": reason}
+
+        spath = sdir / "status.json"
+        log_path = sdir / "update.log"
+        _rotate_log_if_needed(log_path)
+        work_dir = Path(tempfile.mkdtemp(prefix="update-", dir=str(sdir)))
+
+        # Run a private copy of this file so the helper does not depend on the
+        # plugin directory it is about to replace.
+        helper = work_dir / "self_update_helper.py"
+        shutil.copy2(Path(__file__).resolve(), helper)
+
+        try:
+            installed_version = read_local_manifest(host, root).get("version")
+        except (OSError, ValueError):
+            installed_version = None
+
+        initial_status: Dict[str, Any] = {
+            "state": "running",
+            "stage": "starting",
+            "host": host,
+            "repo": repo,
+            "ref": ref,
+            "from_version": installed_version,
+            "started_at": _now_iso(),
+            "started_epoch": time.time(),
+            "pid": None,
+            "message": "Starting update...",
+            "log": str(log_path),
+        }
+        _write_status(spath, initial_status)
+
+        cmd = [
+            sys.executable or "python3",
+            "-I",
+            str(helper),
+            "--run-helper",
+            "--host", host,
+            "--plugin-root", str(root),
+            "--cli", str(details.get("cli")),
+            "--plugin-id", str(details.get("plugin_id") or PLUGIN_NAME),
+            "--repo", repo,
+            "--ref", ref,
+            "--work-dir", str(work_dir),
+            "--status-file", str(spath),
+            # Claude Code project/local-scope installs are resolved relative to
+        # the project directory, which is the MCP server's working directory.
+        "--cli-cwd", os.getcwd(),
+        ]
+        if details.get("marketplace"):
+            cmd += ["--marketplace", str(details["marketplace"])]
+        if details.get("scope"):
+            cmd += ["--scope", str(details["scope"])]
+
+        child_env = dict(environ)
+        log_fh = open(log_path, "a", encoding="utf-8")  # noqa: SIM115 - handed to the child
+        try:
+            log_fh.write(f"\n=== {_now_iso()} update {host} from {repo}@{ref} ===\n")
+            log_fh.flush()
+            kwargs: Dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": log_fh,
+                "stderr": subprocess.STDOUT,
+                "env": child_env,
+                "cwd": str(sdir),
+                "close_fds": True,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+                )
+            else:
+                kwargs["start_new_session"] = True
+            proc = (popen or subprocess.Popen)(cmd, **kwargs)
+        except OSError as exc:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            _write_status(
+                spath,
+                {
+                    "state": "failed",
+                    "stage": "starting",
+                    "host": host,
+                    "message": f"Could not start the update helper: {exc}",
+                    "finished_at": _now_iso(),
+                },
+            )
+            return {"started": False, "error": f"Could not start the update helper: {exc}"}
+        finally:
+            log_fh.close()
+
+        child_pid = getattr(proc, "pid", None)
+        status = read_status(host, environ) or dict(initial_status)
+        if status.get("state") == "running" and status.get("pid") is None and isinstance(child_pid, int):
+            status["pid"] = child_pid
+            _write_status(spath, status)
+
+    return {
+        "started": True,
+        "status": status,
+        "status_file": str(spath),
+        "log": str(log_path),
+        "message": f"Update started. {cfg['restart_hint']}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# The detached helper
+# ---------------------------------------------------------------------------
+
+
+class UpdateError(Exception):
+    pass
+
+
+def safe_extract(archive: bytes, dest: Path) -> Path:
+    """Extract a GitHub tarball safely; return its single top-level directory.
+
+    Only regular files and directories are extracted: links, devices and
+    paths that are absolute or contain '..' are rejected.
+    """
+    dest = Path(dest).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    tops = set()
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        for member in tar.getmembers():
+            name = member.name
+            parts = Path(name).parts
+            if name.startswith(("/", "\\")) or ".." in parts or (parts and ":" in parts[0]):
+                raise UpdateError(f"Refusing unsafe path in archive: {name!r}")
+            if member.issym() or member.islnk():
+                raise UpdateError(f"Refusing link in archive: {name!r}")
+            if not (member.isfile() or member.isdir()):
+                if member.type in (tarfile.XGLTYPE, tarfile.XHDTYPE) or name == "pax_global_header":
+                    continue
+                raise UpdateError(f"Refusing special file in archive: {name!r}")
+            if not parts:
+                continue
+            tops.add(parts[0])
+            target = (dest / name).resolve()
+            if dest != target and dest not in target.parents:
+                raise UpdateError(f"Refusing path outside destination: {name!r}")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src = tar.extractfile(member)
+            if src is None:
+                raise UpdateError(f"Could not read {name!r} from archive")
+            with src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+            mode = member.mode & 0o755
+            os.chmod(target, mode | 0o600)
+    if len(tops) != 1:
+        raise UpdateError(f"Expected one top-level directory in archive, found {sorted(tops)}")
+    return dest / tops.pop()
+
+
+class _Helper:
+    def __init__(self, args: argparse.Namespace, fetch: Optional[Fetcher] = None, runner: Optional[Runner] = None):
+        self.args = args
+        self.status_file = Path(args.status_file)
+        self.fetch = fetch or _default_fetch
+        self.runner = runner or subprocess.run
+        try:
+            self.status: Dict[str, Any] = json.loads(self.status_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.status = {}
+        self.status.update({"state": "running", "pid": os.getpid(), "host": args.host})
+
+    def stage(self, stage: str, message: str) -> None:
+        print(f"[{_now_iso()}] {stage}: {message}", flush=True)
+        self.status.update({"stage": stage, "message": message})
+        _write_status(self.status_file, self.status)
+
+    def finish(self, state: str, message: str, **extra: Any) -> None:
+        print(f"[{_now_iso()}] {state}: {message}", flush=True)
+        self.status.update({"state": state, "message": message, "finished_at": _now_iso()}, **extra)
+        _write_status(self.status_file, self.status)
+
+    def cli(self, *cli_args: str, check: bool = True) -> "subprocess.CompletedProcess[str]":
+        cmd = [self.args.cli, *cli_args]
+        print("$ " + " ".join(cmd), flush=True)
+        proc = self.runner(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=COMMAND_TIMEOUT_SECONDS,
+            cwd=getattr(self.args, "cli_cwd", "") or None,
+        )
+        if proc.stdout:
+            print(proc.stdout.rstrip(), flush=True)
+        if proc.stderr:
+            print(proc.stderr.rstrip(), flush=True)
+        if check and proc.returncode != 0:
+            raise UpdateError(
+                f"`{' '.join(cmd[1:])}` exited with status {proc.returncode}: "
+                f"{(proc.stderr or proc.stdout).strip()[:400]}"
+            )
+        return proc
+
+    # -- agy ---------------------------------------------------------------
+
+    def run_agy(self) -> None:
+        args = self.args
+        work = Path(args.work_dir)
+        root = Path(args.plugin_root)
+        installed = parse_version(read_local_manifest("agy", root).get("version"))
+
+        self.stage("downloading", f"Downloading {args.repo}@{args.ref} from GitHub...")
+        archive = self.fetch(archive_url(args.repo, args.ref), MAX_ARCHIVE_BYTES)
+        new_root = safe_extract(archive, work / "new")
+        new_manifest = read_local_manifest("agy", new_root)
+        if new_manifest.get("name") != PLUGIN_NAME:
+            raise UpdateError(f"Downloaded plugin is named {new_manifest.get('name')!r}, not {PLUGIN_NAME!r}")
+        new_version = new_manifest.get("version")
+        parsed_new = parse_version(new_version)
+        if not parsed_new or (installed and parsed_new <= installed):
+            raise UpdateError(f"Downloaded version {new_version!r} is not newer than the installed one.")
+        self.status["to_version"] = new_version
+
+        self.stage("validating", f"Validating token-usage {new_version}...")
+        self.cli("plugin", "validate", "--strict", str(new_root))
+
+        self.stage("backing_up", "Backing up the installed copy...")
+        backup = work / "backup"
+        shutil.copytree(root, backup, symlinks=True)
+
+        self.stage("uninstalling", "Uninstalling the old version...")
+        self.cli("plugin", "uninstall", PLUGIN_NAME)
+
+        self.stage("installing", f"Installing token-usage {new_version}...")
+        try:
+            self.cli("plugin", "install", str(new_root))
+        except UpdateError as exc:
+            self.stage("rolling_back", "Install failed; restoring the previous version...")
+            try:
+                self.cli("plugin", "install", str(backup))
+            except UpdateError as exc2:
+                raise UpdateError(
+                    f"{exc}; restoring the previous version also failed ({exc2}). "
+                    f"A backup is kept at {backup}; reinstall it with `agy plugin install {backup}`."
+                ) from None
+            raise UpdateError(f"{exc}; the previous version was restored.") from None
+
+        refreshed = self._refresh_agy_mcp()
+        shutil.rmtree(work / "new", ignore_errors=True)
+        shutil.rmtree(backup, ignore_errors=True)
+        self.finish(
+            "succeeded",
+            f"Updated token-usage to {new_version}. "
+            + (
+                "The MCP server was reloaded."
+                if refreshed
+                else "Restart token-usage_token-usage-mcp under MCP Servers settings (or restart Antigravity) to load it."
+            ),
+            to_version=new_version,
+            restart_required=not refreshed,
+        )
+
+    def _refresh_agy_mcp(self) -> bool:
+        token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+        address = os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "localhost:5387"
+        host_part = address.rsplit(":", 1)[0]
+        if not token or host_part not in ("localhost", "127.0.0.1", "[::1]"):
+            return False
+        url = f"http://{address}/exa.language_server_pb.LanguageServerService/RefreshMcpServers"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"serverName": "token-usage_token-usage-mcp"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "x-codeium-csrf-token": token},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10):  # noqa: S310 - localhost only
+                return True
+        except (urllib.error.URLError, OSError):
+            return False
+
+    # -- Claude Code -------------------------------------------------------
+
+    def run_claude(self) -> None:
+        args = self.args
+        if args.marketplace:
+            self.stage("refreshing", f"Refreshing the {args.marketplace} marketplace...")
+            self.cli("plugin", "marketplace", "update", args.marketplace)
+        self.stage("installing", f"Updating {args.plugin_id}...")
+        cmd = ["plugin", "update", args.plugin_id]
+        if args.scope:
+            cmd += ["--scope", args.scope]
+        self.cli(*cmd)
+        self.finish(
+            "succeeded",
+            f"Updated {args.plugin_id}. Restart Claude Code to load it.",
+            restart_required=True,
+        )
+
+    # -- Codex -------------------------------------------------------------
+
+    def run_codex(self) -> None:
+        args = self.args
+        if args.marketplace:
+            self.stage("refreshing", f"Refreshing the {args.marketplace} marketplace...")
+            self.cli("plugin", "marketplace", "upgrade", args.marketplace)
+        self.stage("installing", f"Installing the latest {args.plugin_id}...")
+        self.cli("plugin", "add", args.plugin_id)
+        self.finish(
+            "succeeded",
+            f"Updated {args.plugin_id}. Start a new Codex session to load it.",
+            restart_required=True,
+        )
+
+    def run(self) -> int:
+        try:
+            {"agy": self.run_agy, "claude": self.run_claude, "codex": self.run_codex}[self.args.host]()
+            return 0
+        except (UpdateError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError, urllib.error.URLError) as exc:
+            self.finish("failed", str(exc))
+            return 1
+        finally:
+            helper = Path(__file__).resolve()
+            if helper.name == "self_update_helper.py":
+                try:
+                    helper.unlink()
+                except OSError:
+                    pass
+            work = Path(self.args.work_dir)
+            shutil.rmtree(work / "new", ignore_errors=True)
+            try:
+                work.rmdir()
+            except OSError:
+                pass
+
+
+def _parse_helper_args(argv: Sequence[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--run-helper", action="store_true", required=True)
+    p.add_argument("--host", choices=sorted(HOSTS), required=True)
+    p.add_argument("--plugin-root", required=True)
+    p.add_argument("--cli", required=True)
+    p.add_argument("--plugin-id", default=PLUGIN_NAME)
+    p.add_argument("--marketplace", default="")
+    p.add_argument("--scope", default="")
+    p.add_argument("--repo", required=True)
+    p.add_argument("--ref", default=DEFAULT_REF)
+    p.add_argument("--work-dir", required=True)
+    p.add_argument("--status-file", required=True)
+    p.add_argument("--cli-cwd", default="")
+    return p.parse_args(list(argv))
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = _parse_helper_args(sys.argv[1:] if argv is None else argv)
+    return _Helper(args).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

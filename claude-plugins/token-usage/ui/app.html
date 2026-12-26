@@ -599,6 +599,13 @@
       border-radius: 6px;
     }
     .settings-info { min-width: 0; }
+    .settings-actions {
+      display: flex;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 6px;
+    }
     .settings-name {
       font-size: 12.5px;
       font-weight: 600;
@@ -811,6 +818,9 @@
       var TOOL_LEADERBOARD = "get_token_usage_leaderboard";
       var TOOL_GET_PREFS = "get_token_usage_preferences";
       var TOOL_UPDATE_PREFS = "update_token_usage_preferences";
+      var TOOL_CHECK_UPDATE = "check_token_usage_plugin_update";
+      var TOOL_SELF_UPDATE = "update_token_usage_plugin";
+      var UPDATE_POLL_MS = 2000;
       var LIVE_POLL_MS = 5000;
       var LIVE_LIMIT_MS = 10 * 60 * 1000;
       var SESSION_FOOTER = "Completed responses only; the in-flight response is recorded after the turn finishes.";
@@ -852,6 +862,13 @@
         prefs: null,
         prefsOpen: false,
         prefsMessage: "",
+        update: null,
+        updateBusy: false,
+        updateConfirm: false,
+        updateMessage: "",
+        updatePollTimer: 0,
+        updatePollErrors: 0,
+        updateWatching: false,
         loading: false,
         nextId: 1,
         initRequestId: null,
@@ -1137,10 +1154,204 @@
         row.appendChild(info);
         row.appendChild(cb);
         elSettingsPanel.appendChild(row);
+        elSettingsPanel.appendChild(buildUpdateRow());
+
         if (state.prefsMessage) {
           elSettingsPanel.appendChild(makeEl("div", "settings-status", state.prefsMessage));
         }
+        if (state.updateMessage) {
+          elSettingsPanel.appendChild(makeEl("div", "settings-status", state.updateMessage));
+        }
         notifySizeChanged();
+      }
+
+      function versionLabel(v) {
+        return v ? "v" + String(v).replace(/^v/i, "") : "unknown";
+      }
+
+      function buildUpdateRow() {
+        var u = state.update;
+        var last = u && u.last_update;
+        var running = Boolean(u && u.update_running);
+        var row = makeEl("div", "settings-row");
+        var info = makeEl("div", "settings-info");
+        info.appendChild(makeEl("div", "settings-name", "Plugin Updates"));
+
+        var desc;
+        if (!u) {
+          desc = state.updateBusy ? "Checking GitHub for a newer version..." : "Check whether a newer version is published on GitHub.";
+        } else if (running) {
+          desc = (last && last.message) || "Update in progress...";
+        } else if (u.check_error) {
+          desc = "Installed " + versionLabel(u.installed_version) + ". Could not reach GitHub to check for updates.";
+        } else if (u.update_available) {
+          desc = versionLabel(u.latest_version) + " is available (installed " + versionLabel(u.installed_version) + ").";
+          if (!u.can_update && u.cannot_update_reason) desc += " " + u.cannot_update_reason;
+        } else if (u.restart_required && u.running_version && u.running_version !== u.installed_version) {
+          desc =
+            "Installed " + versionLabel(u.installed_version) + " on disk (still running " +
+            versionLabel(u.running_version) + "). Restart Claude Code to load it.";
+        } else {
+          desc = "Installed " + versionLabel(u.installed_version) + " is the latest version.";
+        }
+        info.appendChild(makeEl("div", "settings-desc", desc));
+        if (u && u.repo) {
+          info.appendChild(makeEl("div", "settings-desc", "Source: github.com/" + u.repo + " (" + (u.ref || "main") + ")"));
+        }
+        row.appendChild(info);
+
+        var actions = makeEl("div", "settings-actions");
+        if (state.updateConfirm) {
+          var confirmBtn = makeEl("button", "btn", "Confirm update");
+          confirmBtn.type = "button";
+          confirmBtn.disabled = state.updateBusy;
+          confirmBtn.addEventListener("click", runPluginUpdate);
+          var cancelBtn = makeEl("button", "btn", "Cancel");
+          cancelBtn.type = "button";
+          cancelBtn.addEventListener("click", function () {
+            state.updateConfirm = false;
+            state.updateMessage = "";
+            renderSettingsPanel();
+          });
+          actions.appendChild(confirmBtn);
+          actions.appendChild(cancelBtn);
+        } else {
+          var checkBtn = makeEl("button", "btn", "Check");
+          checkBtn.type = "button";
+          checkBtn.title = "Check GitHub for a newer version";
+          checkBtn.disabled = state.updateBusy || running;
+          checkBtn.addEventListener("click", function () {
+            state.updateMessage = "";
+            checkForPluginUpdate(true);
+          });
+          actions.appendChild(checkBtn);
+          if (u && u.update_available && u.can_update && !running) {
+            var updBtn = makeEl("button", "btn", "Update to " + versionLabel(u.latest_version));
+            updBtn.type = "button";
+            updBtn.disabled = state.updateBusy;
+            updBtn.addEventListener("click", function () {
+              state.updateConfirm = true;
+              state.updateMessage =
+                "This runs `claude plugin marketplace update` and `claude plugin update` in the background. " +
+                "Restart Claude Code afterwards to load " + versionLabel(u.latest_version) + ".";
+              renderSettingsPanel();
+            });
+            actions.appendChild(updBtn);
+          }
+        }
+        row.appendChild(actions);
+        return row;
+      }
+
+      function applyUpdateReport(report) {
+        state.update = report;
+        var last = report && report.last_update;
+        if (report && report.update_running) {
+          scheduleUpdatePoll();
+          return;
+        }
+        stopUpdatePoll();
+        if (!state.updateWatching) {
+          if (last && last.state === "failed" && !state.updateMessage) {
+            state.updateMessage =
+              "Last update failed: " + (last.message || "see the update log") + (last.log ? " (log: " + last.log + ")" : "");
+          }
+          return;
+        }
+        state.updateWatching = false;
+        if (last && last.state === "succeeded") {
+          state.updateMessage = last.message || "Update finished.";
+        } else if (last && last.state === "failed") {
+          state.updateMessage =
+            "Update failed: " + (last.message || "see the update log") + (last.log ? " (log: " + last.log + ")" : "");
+        }
+      }
+
+      function checkForPluginUpdate(force) {
+        if (!canCallTools()) return Promise.resolve();
+        state.updateBusy = true;
+        renderSettingsPanel();
+        return sendRequest("tools/call", { name: TOOL_CHECK_UPDATE, arguments: { force: Boolean(force) } }).then(function (res) {
+          state.updateBusy = false;
+          var unwrapped = unwrapToolResult(res);
+          if (unwrapped && !unwrapped.isError && unwrapped.structuredContent) {
+            state.updatePollErrors = 0;
+            applyUpdateReport(unwrapped.structuredContent);
+          } else if (state.updateWatching) {
+            state.updatePollErrors += 1;
+            if (state.updatePollErrors < 3) {
+              scheduleUpdatePoll();
+            } else {
+              stopUpdatePoll();
+              state.updateWatching = false;
+              state.updateMessage = "Update check failed while polling status.";
+            }
+          } else {
+            state.updateMessage = "Update check failed.";
+          }
+          renderSettingsPanel();
+        }).catch(function (err) {
+          state.updateBusy = false;
+          if (state.updateWatching) {
+            state.updatePollErrors += 1;
+            if (state.updatePollErrors < 3) {
+              scheduleUpdatePoll();
+            } else {
+              stopUpdatePoll();
+              state.updateWatching = false;
+              state.updateMessage =
+                "Lost contact with the MCP server. Restart Claude Code, then reopen Preferences to confirm the new version.";
+            }
+          } else {
+            state.updateMessage = "Update check error: " + (err && err.message ? err.message : String(err));
+          }
+          renderSettingsPanel();
+        });
+      }
+
+      function scheduleUpdatePoll() {
+        if (state.updatePollTimer) return;
+        state.updateWatching = true;
+        state.updatePollTimer = setTimeout(function () {
+          state.updatePollTimer = 0;
+          checkForPluginUpdate(false);
+        }, UPDATE_POLL_MS);
+      }
+
+      function stopUpdatePoll() {
+        if (state.updatePollTimer) clearTimeout(state.updatePollTimer);
+        state.updatePollTimer = 0;
+      }
+
+      function runPluginUpdate() {
+        if (!canCallTools()) return;
+        state.updateBusy = true;
+        state.updateMessage = "Starting update...";
+        renderSettingsPanel();
+        sendRequest("tools/call", { name: TOOL_SELF_UPDATE, arguments: {} }).then(function (res) {
+          state.updateBusy = false;
+          state.updateConfirm = false;
+          var unwrapped = unwrapToolResult(res);
+          var sc = (unwrapped && unwrapped.structuredContent) || {};
+          if (!unwrapped || unwrapped.isError || !sc.started) {
+            state.updateMessage = "Update not started: " + (sc.error || "unknown error");
+            renderSettingsPanel();
+            return;
+          }
+          state.updateMessage = "";
+          state.updateWatching = true;
+          if (state.update) {
+            state.update.update_running = true;
+            state.update.last_update = sc.status || { state: "running", message: "Update in progress..." };
+          }
+          renderSettingsPanel();
+          scheduleUpdatePoll();
+        }).catch(function (err) {
+          state.updateBusy = false;
+          state.updateConfirm = false;
+          state.updateMessage = "Update error: " + (err && err.message ? err.message : String(err));
+          renderSettingsPanel();
+        });
       }
 
       function prefsFromResult(res) {
@@ -2382,8 +2593,13 @@
       elSettingsBtn.addEventListener("click", function () {
         state.prefsOpen = !state.prefsOpen;
         state.prefsMessage = "";
+        if (state.updateConfirm) {
+          state.updateConfirm = false;
+          state.updateMessage = "";
+        }
         renderSettingsPanel();
         if (state.prefsOpen) loadPreferences();
+        if (state.prefsOpen && !state.update && !state.updateBusy) checkForPluginUpdate(false);
       });
 
       elExpandBtn.addEventListener("click", function () {

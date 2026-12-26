@@ -118,6 +118,27 @@ entry in `config.toml`.
   (`_meta["openai/ui"].entrypoints`), whose resource is
   `ui://token-usage/statusline`.
 
+- **`check_token_usage_plugin_update`** *(read-only, network)*
+  - Fetches `.codex-plugin/plugin.json` from `raw.githubusercontent.com/tytso/codex-token-usage/main`
+    and compares its `version` with the installed one (cached for 15 minutes;
+    `force: true` bypasses the cache). Also reports `can_update` /
+    `cannot_update_reason` and `last_update`, the status of the latest update run.
+  - Publish an update by bumping `version` in `.codex-plugin/plugin.json` (and
+    `SERVER_VERSION` in `scripts/mcp_server.py`): only a higher version is
+    offered as an update.
+
+- **`update_token_usage_plugin`** *(destructive)*
+  - Starts a detached helper (a private copy of `scripts/self_update.py`) that runs
+    `codex plugin marketplace upgrade <marketplace>` and then
+    `codex plugin add token-usage@<marketplace>`. It refuses to run unless the
+    server is running from `$CODEX_HOME/plugins/cache/<marketplace>/token-usage/…`,
+    so a local checkout is never touched. `.mcp.json` passes `PATH` through so
+    the server can find `codex`. A new Codex session loads the new version.
+  - Progress is in `$TOKEN_USAGE_PLUGIN_DATA/update/status.json`; command output in `update.log` there.
+  - `scripts/self_update.py` is shared unchanged with the Antigravity and other
+    variants (`tests/test_self_update.py` checks this in the monorepo); everything
+    host-specific is in its `HOSTS` table.
+
 ### UI Resources
 
 - `ui://token-usage/app-<version>.html` — The MCP Apps panel, served with both
@@ -133,6 +154,14 @@ entry in `config.toml`.
 - `TOKEN_USAGE_CURRENT_SESSION_ONLY=1` limits the conversation tool to the
   thread in `CODEX_THREAD_ID` and hides the leaderboard.
 - `TOKEN_USAGE_DISABLE_PREFS_WRITE=1` hides the update tool and blocks writes.
+- `TOKEN_USAGE_DISABLE_SELF_UPDATE=1` hides `update_token_usage_plugin` and the
+  panel's Update button (the version check still works).
+- `TOKEN_USAGE_UPDATE_REPO` / `TOKEN_USAGE_UPDATE_REF` change the GitHub
+  repository (`owner/name`) and branch the version check reads (default
+  `tytso/codex-token-usage` / `main`). The update itself always comes from the
+  marketplace you installed from.
+- `TOKEN_USAGE_UPDATE_STATE_DIR` moves the update status and log.
+- `TOKEN_USAGE_CODEX_BIN` points the updater at a specific CLI binary.
 - `TOKEN_USAGE_STATUSLINE_SERVER` overrides the server name written into
   `config.toml` (default `token-usage-mcp`).
 

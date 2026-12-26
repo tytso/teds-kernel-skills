@@ -8,7 +8,16 @@
         "TOKEN_USAGE_PLUGIN_ROOT": "${PLUGIN_ROOT}",
         "TOKEN_USAGE_PLUGIN_DATA": "${PLUGIN_DATA}"
       },
-      "env_vars": ["CODEX_HOME", "HOME"]
+      "env_vars": [
+        "CODEX_HOME",
+        "HOME",
+        "PATH",
+        "TOKEN_USAGE_DISABLE_SELF_UPDATE",
+        "TOKEN_USAGE_UPDATE_REPO",
+        "TOKEN_USAGE_UPDATE_REF",
+        "TOKEN_USAGE_UPDATE_STATE_DIR",
+        "TOKEN_USAGE_CODEX_BIN"
+      ]
     }
   }
 }

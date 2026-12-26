@@ -1,0 +1,811 @@
+#!/usr/bin/env python3
+"""Tests for scripts/self_update.py (plugin self-update from GitHub)."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+import urllib.error
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import mcp_server  # noqa: E402
+import self_update  # noqa: E402
+
+# The module tests drive the agy flow (the most involved one) in every variant
+# of the plugin; self_update.py is identical across variants.
+HOST = "agy"
+MANIFEST = self_update.HOSTS[HOST]["manifest"]
+
+
+def _call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """Call mcp_server._handle_tool_call, which returns a tuple in some variants."""
+    result = mcp_server._handle_tool_call({"name": name, "arguments": arguments})
+    return result[0] if isinstance(result, tuple) else result
+
+
+def _completed(cmd: List[str], rc: int = 0, out: str = "", err: str = "") -> "subprocess.CompletedProcess[str]":
+    return subprocess.CompletedProcess(cmd, rc, out, err)
+
+
+def _tarball(files: Dict[str, str], top: str = "agy-token-usage-main", extra=None) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        d = tarfile.TarInfo(top)
+        d.type = tarfile.DIRTYPE
+        d.mode = 0o755
+        tar.addfile(d)
+        for name, text in files.items():
+            data = text.encode("utf-8")
+            info = tarfile.TarInfo(f"{top}/{name}")
+            info.size = len(data)
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(data))
+        for info in extra or []:
+            tar.addfile(info, io.BytesIO(b""))
+    return buf.getvalue()
+
+
+class FakeRunner:
+    """Records CLI invocations and answers `plugin list --json`."""
+
+    def __init__(self, listed: Any = None, fail_on: Optional[List[str]] = None):
+        self.listed = listed if listed is not None else []
+        self.fail_on = list(fail_on or [])
+        self.calls: List[List[str]] = []
+
+    def __call__(self, cmd, **kwargs):
+        cmd = list(cmd)
+        self.calls.append(cmd)
+        joined = " ".join(cmd[1:])
+        if joined == "plugin list --json":
+            return _completed(cmd, out=json.dumps(self.listed))
+        for i, pattern in enumerate(self.fail_on):
+            if joined.startswith(pattern):
+                del self.fail_on[i]
+                return _completed(cmd, rc=1, err=f"boom: {pattern}")
+        return _completed(cmd)
+
+    def subcommands(self) -> List[str]:
+        return [" ".join(c[1:]) for c in self.calls if c[1:3] != ["plugin", "list"]]
+
+
+class SelfUpdateTestBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self_update.clear_check_cache()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.home = base / "home"
+        self.home.mkdir()
+        self.root = self.home / ".gemini" / "config" / "plugins" / "token-usage"
+        (self.root / Path(MANIFEST).parent).mkdir(parents=True, exist_ok=True)
+        (self.root / MANIFEST).write_text(json.dumps({"name": "token-usage", "version": "1.4.0"}))
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts" / "mcp_server.py").write_text("# old\n")
+        fake_cli = base / "agy"
+        fake_cli.write_text("#!/bin/sh\n")
+        fake_cli.chmod(0o755)
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": "/nonexistent",
+            "AGY_BIN": str(fake_cli),
+            "TOKEN_USAGE_UPDATE_STATE_DIR": str(base / "state"),
+        }
+        self.listed = [{"name": "token-usage", "version": "1.4.0", "path": str(self.root)}]
+
+    def fetch_manifest(self, version: str = "1.5.0", name: str = "token-usage"):
+        def fetch(url: str, max_bytes: int) -> bytes:
+            self.assertIn("raw.githubusercontent.com/tytso/agy-token-usage/main/", url)
+            return json.dumps({"name": name, "version": version}).encode()
+
+        return fetch
+
+
+class TestVersionParsing(unittest.TestCase):
+    def test_parse_version(self) -> None:
+        self.assertEqual(self_update.parse_version("1.4.0"), ((1, 4, 0), 1))
+        self.assertEqual(self_update.parse_version("v1.5"), ((1, 5, 0), 1))
+        self.assertEqual(self_update.parse_version("2.0.0-beta.1"), ((2, 0, 0), 0))
+        self.assertIsNone(self_update.parse_version("latest"))
+        self.assertIsNone(self_update.parse_version(None))
+        self.assertGreater(self_update.parse_version("1.10.0"), self_update.parse_version("1.9.9"))
+        self.assertLess(self_update.parse_version("1.5.0-beta.1"), self_update.parse_version("1.5.0"))
+
+    def test_normalize_repo(self) -> None:
+        self.assertEqual(self_update.normalize_repo("tytso/agy-token-usage"), "tytso/agy-token-usage")
+        self.assertEqual(
+            self_update.normalize_repo("https://github.com/tytso/agy-token-usage.git/"),
+            "tytso/agy-token-usage",
+        )
+        for bad in ("justone", "a/b/c", "../evil", "owner/repo with space", ""):
+            with self.assertRaises(ValueError):
+                self_update.normalize_repo(bad)
+
+
+class TestCheckForUpdate(SelfUpdateTestBase):
+    def test_update_available_and_managed(self) -> None:
+        runner = FakeRunner(self.listed)
+        report = self_update.check_for_update(HOST, self.root, env=self.env, fetch=self.fetch_manifest(), runner=runner)
+        self.assertEqual(report["installed_version"], "1.4.0")
+        self.assertEqual(report["latest_version"], "1.5.0")
+        self.assertTrue(report["update_available"])
+        self.assertTrue(report["can_update"])
+        self.assertFalse(report["update_running"])
+
+    def test_up_to_date(self) -> None:
+        report = self_update.check_for_update(
+            HOST, self.root, env=self.env, fetch=self.fetch_manifest("1.4.0"), runner=FakeRunner(self.listed)
+        )
+        self.assertFalse(report["update_available"])
+
+    def test_dev_checkout_cannot_update(self) -> None:
+        other = [{"name": "token-usage", "path": str(self.home / "elsewhere")}]
+        report = self_update.check_for_update(
+            HOST, self.root, env=self.env, fetch=self.fetch_manifest(), runner=FakeRunner(other)
+        )
+        self.assertTrue(report["update_available"])
+        self.assertFalse(report["can_update"])
+        self.assertIn("development checkout", report["cannot_update_reason"])
+
+    def test_fetch_error_reported_and_not_cached(self) -> None:
+        def broken(url: str, max_bytes: int) -> bytes:
+            raise OSError("offline")
+
+        report = self_update.check_for_update(HOST, self.root, env=self.env, fetch=broken, runner=FakeRunner(self.listed))
+        self.assertIn("offline", report["check_error"])
+        self.assertFalse(report["update_available"])
+        report = self_update.check_for_update(
+            HOST, self.root, env=self.env, fetch=self.fetch_manifest(), runner=FakeRunner(self.listed)
+        )
+        self.assertTrue(report["update_available"])
+
+    def test_wrong_plugin_name_rejected(self) -> None:
+        report = self_update.check_for_update(
+            HOST, self.root, env=self.env, fetch=self.fetch_manifest(name="evil"), runner=FakeRunner(self.listed)
+        )
+        self.assertIn("check_error", report)
+        self.assertFalse(report["update_available"])
+
+    def test_result_cached_unless_forced(self) -> None:
+        calls = []
+
+        def counting(url: str, max_bytes: int) -> bytes:
+            calls.append(url)
+            return json.dumps({"name": "token-usage", "version": "1.5.0"}).encode()
+
+        for force in (False, False, True):
+            self_update.check_for_update(HOST, self.root, force=force, env=self.env, fetch=counting, runner=FakeRunner(self.listed))
+        self.assertEqual(len(calls), 2)
+
+    def test_disabled_by_env(self) -> None:
+        env = dict(self.env, TOKEN_USAGE_DISABLE_SELF_UPDATE="1")
+        report = self_update.check_for_update(HOST, self.root, env=env, fetch=self.fetch_manifest(), runner=FakeRunner(self.listed))
+        self.assertFalse(report["can_update"])
+        result = self_update.start_update(HOST, self.root, env=env, runner=FakeRunner(self.listed))
+        self.assertFalse(result["started"])
+
+    def test_missing_cli(self) -> None:
+        env = dict(self.env)
+        env.pop("AGY_BIN")
+        env["HOME"] = str(self.home)
+        with mock.patch.object(self_update.Path, "is_file", return_value=False):
+            ok, reason, _ = self_update.managed_install(HOST, self.root, env=env, runner=FakeRunner(self.listed))
+        self.assertFalse(ok)
+        self.assertIn("not found", reason)
+
+    def test_invalid_repo_env_reported_cleanly(self) -> None:
+        env = dict(self.env, TOKEN_USAGE_UPDATE_REPO="not/a/valid/repo")
+        report = self_update.check_for_update(HOST, self.root, env=env, fetch=self.fetch_manifest(), runner=FakeRunner(self.listed))
+        self.assertIn("Invalid GitHub repository", report["check_error"])
+        result = self_update.start_update(HOST, self.root, env=env, runner=FakeRunner(self.listed))
+        self.assertFalse(result["started"])
+        self.assertIn("Invalid GitHub repository", result["error"])
+
+    def test_running_version_behind_installed_marks_restart_required(self) -> None:
+        report = self_update.check_for_update(
+            HOST,
+            self.root,
+            env=self.env,
+            fetch=self.fetch_manifest("1.4.0"),
+            runner=FakeRunner(self.listed),
+            running_version="1.3.0",
+        )
+        self.assertFalse(report["update_available"])
+        self.assertEqual(report["running_version"], "1.3.0")
+        self.assertTrue(report["restart_required"])
+
+
+class TestCodexManagedPath(unittest.TestCase):
+    def test_codex_cache_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_home = Path(tmp) / ".codex"
+            root = codex_home / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.0.0"
+            root.mkdir(parents=True)
+            env = {"HOME": tmp, "CODEX_HOME": str(codex_home), "CODEX_BIN": "/bin/echo", "PATH": "/nonexistent"}
+            ok, _, details = self_update.managed_install("codex", root, env=env)
+            self.assertTrue(ok)
+            self.assertEqual(details["plugin_id"], "token-usage@teds-token-usage")
+            ok, reason, _ = self_update.managed_install("codex", Path(tmp) / "checkout", env=env)
+            self.assertFalse(ok)
+            self.assertIn("development checkout", reason)
+            wrong_name = codex_home / "plugins" / "cache" / "teds-token-usage" / "other-plugin" / "1.0.0"
+            wrong_name.mkdir(parents=True)
+            ok, reason, _ = self_update.managed_install("codex", wrong_name, env=env)
+            self.assertFalse(ok)
+            self.assertIn("Unexpected Codex plugin cache path", reason)
+            shallow = codex_home / "plugins" / "cache" / "teds-token-usage"
+            ok, _, _ = self_update.managed_install("codex", shallow, env=env)
+            self.assertFalse(ok)
+
+
+class TestClaudeManagedPath(unittest.TestCase):
+    def test_claude_install_path_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".claude" / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.3.0"
+            root.mkdir(parents=True)
+            listed = [
+                {"id": "other@x", "installPath": str(root)},
+                {"id": "token-usage@teds-token-usage", "scope": "user", "installPath": str(root)},
+            ]
+            env = {"HOME": tmp, "CLAUDE_BIN": "/bin/echo", "PATH": "/nonexistent"}
+            ok, _, details = self_update.managed_install("claude", root, env=env, runner=FakeRunner(listed))
+            self.assertTrue(ok)
+            self.assertEqual(details["plugin_id"], "token-usage@teds-token-usage")
+            self.assertEqual(details["marketplace"], "teds-token-usage")
+            self.assertEqual(details["scope"], "user")
+            # Dict wrapper {"plugins": [...]} is also accepted.
+            ok, _, _ = self_update.managed_install("claude", root, env=env, runner=FakeRunner({"plugins": listed}))
+            self.assertTrue(ok)
+            ok, _, _ = self_update.managed_install("claude", Path(tmp) / "checkout", env=env, runner=FakeRunner(listed))
+            self.assertFalse(ok)
+
+    def test_claude_list_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "p"
+            root.mkdir()
+            env = {"HOME": tmp, "CLAUDE_BIN": "/bin/echo", "PATH": "/nonexistent"}
+
+            def bad_json(cmd, **kwargs):
+                return _completed(list(cmd), out="not json")
+
+            ok, reason, _ = self_update.managed_install("claude", root, env=env, runner=bad_json)
+            self.assertFalse(ok)
+            self.assertIn("did not return JSON", reason)
+
+            def failed_cmd(cmd, **kwargs):
+                return _completed(list(cmd), rc=2, err="cli error")
+
+            ok, reason, _ = self_update.managed_install("claude", root, env=env, runner=failed_cmd)
+            self.assertFalse(ok)
+            self.assertIn("cli error", reason)
+
+    def test_state_dir_uses_plugin_data(self) -> None:
+        env = {"HOME": "/h", "CLAUDE_PLUGIN_DATA": "/data/tu"}
+        self.assertEqual(self_update.state_dir("claude", env), Path("/data/tu/update"))
+        env = {"HOME": "/h", "TOKEN_USAGE_PLUGIN_DATA": "${PLUGIN_DATA}"}
+        self.assertEqual(self_update.state_dir("codex", env), Path("/h/.codex/plugins/data/token-usage/update"))
+
+
+class TestSafeExtract(unittest.TestCase):
+    def test_extracts_single_top_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            top = self_update.safe_extract(_tarball({"plugin.json": "{}", "scripts/a.py": "x"}), Path(tmp))
+            self.assertEqual(top.name, "agy-token-usage-main")
+            self.assertEqual((top / "scripts" / "a.py").read_text(), "x")
+
+    def test_rejects_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(self_update.UpdateError):
+                self_update.safe_extract(_tarball({"../../escape.txt": "x"}), Path(tmp))
+            self.assertFalse((Path(tmp).parent / "escape.txt").exists())
+
+    def test_rejects_symlink(self) -> None:
+        link = tarfile.TarInfo("agy-token-usage-main/link")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "/etc/passwd"
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(self_update.UpdateError):
+                self_update.safe_extract(_tarball({"plugin.json": "{}"}, extra=[link]), Path(tmp))
+
+    def test_rejects_hardlink_special_drive_multi_top_and_empty(self) -> None:
+        hardlink = tarfile.TarInfo("agy-token-usage-main/hard")
+        hardlink.type = tarfile.LNKTYPE
+        hardlink.linkname = "agy-token-usage-main/plugin.json"
+        fifo = tarfile.TarInfo("agy-token-usage-main/pipe")
+        fifo.type = tarfile.FIFOTYPE
+        drive = tarfile.TarInfo("C:/evil.txt")
+        drive.type = tarfile.REGTYPE
+        second_top = tarfile.TarInfo("other-top/file.txt")
+        second_top.type = tarfile.REGTYPE
+        with tempfile.TemporaryDirectory() as tmp:
+            for extra in ([hardlink], [fifo], [drive], [second_top]):
+                with self.assertRaises(self_update.UpdateError):
+                    self_update.safe_extract(_tarball({"plugin.json": "{}"}, extra=extra), Path(tmp))
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz"):
+                pass
+            with self.assertRaises(self_update.UpdateError):
+                self_update.safe_extract(buf.getvalue(), Path(tmp))
+
+    def test_ignores_pax_global_header(self) -> None:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT, pax_headers={"comment": "deadbeef"}) as tar:
+            data = b"{}"
+            info = tarfile.TarInfo("agy-token-usage-main/plugin.json")
+            info.size = len(data)
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(data))
+        with tempfile.TemporaryDirectory() as tmp:
+            top = self_update.safe_extract(buf.getvalue(), Path(tmp))
+            self.assertTrue((top / "plugin.json").is_file())
+
+
+class TestHelper(SelfUpdateTestBase):
+    def make_helper(self, host: str, runner: FakeRunner, archive: bytes = b"", **overrides: str):
+        work = Path(self.tmp.name) / "work"
+        work.mkdir(exist_ok=True)
+        status = Path(self.tmp.name) / "status.json"
+        status.write_text(json.dumps({"state": "running"}))
+        ns = argparse.Namespace(
+            run_helper=True,
+            host=host,
+            plugin_root=str(self.root),
+            cli="/usr/bin/fakecli",
+            plugin_id=overrides.get("plugin_id", "token-usage"),
+            marketplace=overrides.get("marketplace", ""),
+            scope=overrides.get("scope", ""),
+            repo="tytso/agy-token-usage",
+            ref="main",
+            work_dir=str(work),
+            status_file=str(status),
+        )
+
+        def fetch(url: str, max_bytes: int) -> bytes:
+            self.assertEqual(url, "https://codeload.github.com/tytso/agy-token-usage/tar.gz/main")
+            return archive
+
+        return self_update._Helper(ns, fetch=fetch, runner=runner), status, work
+
+    def new_archive(self, version: str = "1.5.0") -> bytes:
+        return _tarball({MANIFEST: json.dumps({"name": "token-usage", "version": version}), "scripts/mcp_server.py": "# new\n"})
+
+    def test_agy_success(self) -> None:
+        runner = FakeRunner()
+        helper, status, work = self.make_helper("agy", runner, self.new_archive())
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": ""}):
+            self.assertEqual(helper.run(), 0)
+        new_root = (work / "new" / "agy-token-usage-main").resolve()
+        self.assertEqual(
+            runner.subcommands(),
+            [
+                f"plugin validate --strict {new_root}",
+                "plugin uninstall token-usage",
+                f"plugin install {new_root}",
+            ],
+        )
+        data = json.loads(status.read_text())
+        self.assertEqual(data["state"], "succeeded")
+        self.assertEqual(data["to_version"], "1.5.0")
+        self.assertTrue(data["restart_required"])
+        self.assertFalse((work / "backup").exists())
+        self.assertFalse(work.exists())
+
+    def test_agy_refresh_mcp_localhost_only(self) -> None:
+        runner = FakeRunner()
+        helper, status, _ = self.make_helper("agy", runner, self.new_archive())
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with mock.patch.dict(
+            os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "[::1]:5387"}
+        ), mock.patch.object(self_update.urllib.request, "urlopen", return_value=FakeResp()) as m_open:
+            self.assertEqual(helper.run(), 0)
+            self.assertEqual(m_open.call_count, 1)
+        self.assertFalse(json.loads(status.read_text())["restart_required"])
+
+        # Non-localhost address must never be contacted.
+        helper2, _, _ = self.make_helper("agy", FakeRunner(), self.new_archive())
+        with mock.patch.dict(
+            os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "evil.example.com:5387"}
+        ), mock.patch.object(self_update.urllib.request, "urlopen") as m_open:
+            self.assertFalse(helper2._refresh_agy_mcp())
+            m_open.assert_not_called()
+
+        # URLError returns False cleanly.
+        with mock.patch.dict(
+            os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:5387"}
+        ), mock.patch.object(
+            self_update.urllib.request, "urlopen", side_effect=urllib.error.URLError("down")
+        ):
+            self.assertFalse(helper2._refresh_agy_mcp())
+
+    def test_agy_rollback_double_failure_preserves_backup(self) -> None:
+        runner = FakeRunner(fail_on=["plugin install", "plugin install"])
+        helper, status, work = self.make_helper("agy", runner, self.new_archive())
+        self.assertEqual(helper.run(), 1)
+        data = json.loads(status.read_text())
+        self.assertEqual(data["state"], "failed")
+        self.assertIn("restoring the previous version also failed", data["message"])
+        self.assertIn(f"agy plugin install {work / 'backup'}", data["message"])
+        self.assertTrue((work / "backup" / "scripts" / "mcp_server.py").is_file())
+
+    def test_agy_refuses_downgrade(self) -> None:
+        runner = FakeRunner()
+        helper, status, _ = self.make_helper("agy", runner, self.new_archive("1.4.0"))
+        self.assertEqual(helper.run(), 1)
+        self.assertEqual(runner.subcommands(), [])
+        self.assertEqual(json.loads(status.read_text())["state"], "failed")
+
+    def test_agy_validation_failure_leaves_install_alone(self) -> None:
+        runner = FakeRunner(fail_on=["plugin validate"])
+        helper, status, _ = self.make_helper("agy", runner, self.new_archive())
+        self.assertEqual(helper.run(), 1)
+        self.assertEqual(len(runner.subcommands()), 1)
+        self.assertIn("validate", json.loads(status.read_text())["message"])
+
+    def test_agy_install_failure_rolls_back(self) -> None:
+        runner = FakeRunner(fail_on=["plugin install"])
+        helper, status, work = self.make_helper("agy", runner, self.new_archive())
+        self.assertEqual(helper.run(), 1)
+        cmds = runner.subcommands()
+        self.assertEqual(cmds[-1], f"plugin install {work / 'backup'}")
+        self.assertEqual((work / "backup" / "scripts" / "mcp_server.py").read_text(), "# old\n")
+        data = json.loads(status.read_text())
+        self.assertEqual(data["state"], "failed")
+        self.assertIn("previous version was restored", data["message"])
+
+    def test_claude_commands(self) -> None:
+        runner = FakeRunner()
+        helper, status, work = self.make_helper(
+            "claude", runner, plugin_id="token-usage@teds-token-usage", marketplace="teds-token-usage", scope="user"
+        )
+        self.assertEqual(helper.run(), 0)
+        self.assertEqual(
+            runner.subcommands(),
+            [
+                "plugin marketplace update teds-token-usage",
+                "plugin update token-usage@teds-token-usage --scope user",
+            ],
+        )
+        self.assertEqual(json.loads(status.read_text())["state"], "succeeded")
+        self.assertFalse(work.exists())
+
+    def test_claude_without_scope_or_marketplace_and_failure(self) -> None:
+        runner = FakeRunner()
+        helper, _, _ = self.make_helper("claude", runner, plugin_id="token-usage", marketplace="", scope="")
+        self.assertEqual(helper.run(), 0)
+        self.assertEqual(runner.subcommands(), ["plugin update token-usage"])
+
+        fail_runner = FakeRunner(fail_on=["plugin marketplace update"])
+        helper2, status2, _ = self.make_helper(
+            "claude", fail_runner, plugin_id="token-usage@teds-token-usage", marketplace="teds-token-usage"
+        )
+        self.assertEqual(helper2.run(), 1)
+        self.assertEqual(json.loads(status2.read_text())["state"], "failed")
+
+    def test_codex_commands(self) -> None:
+        runner = FakeRunner()
+        helper, _, work = self.make_helper(
+            "codex", runner, plugin_id="token-usage@teds-token-usage", marketplace="teds-token-usage"
+        )
+        self.assertEqual(helper.run(), 0)
+        self.assertEqual(
+            runner.subcommands(),
+            ["plugin marketplace upgrade teds-token-usage", "plugin add token-usage@teds-token-usage"],
+        )
+        self.assertFalse(work.exists())
+
+    def test_codex_failure(self) -> None:
+        runner = FakeRunner(fail_on=["plugin add"])
+        helper, status, _ = self.make_helper(
+            "codex", runner, plugin_id="token-usage@teds-token-usage", marketplace="teds-token-usage"
+        )
+        self.assertEqual(helper.run(), 1)
+        self.assertEqual(json.loads(status.read_text())["state"], "failed")
+
+    def test_subprocess_helper_main_roundtrip(self) -> None:
+        base = Path(self.tmp.name)
+        work = base / "subwork"
+        work.mkdir()
+        status = base / "substatus.json"
+        status.write_text(json.dumps({"state": "running"}))
+        recorded = base / "recorded.txt"
+        cli = base / "fake_codex.sh"
+        cli.write_text(f"#!/bin/sh\npwd >> {recorded}\necho \"$@\" >> {recorded}\n")
+        cli.chmod(0o755)
+        cli_cwd = base / "cli_cwd"
+        cli_cwd.mkdir()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(SCRIPTS_DIR / "self_update.py"),
+                "--run-helper",
+                "--host",
+                "codex",
+                "--plugin-root",
+                str(self.root),
+                "--cli",
+                str(cli),
+                "--plugin-id",
+                "token-usage@teds-token-usage",
+                "--marketplace",
+                "teds-token-usage",
+                "--repo",
+                "tytso/codex-token-usage",
+                "--ref",
+                "main",
+                "--work-dir",
+                str(work),
+                "--status-file",
+                str(status),
+                "--cli-cwd",
+                str(cli_cwd),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = recorded.read_text().splitlines()
+        self.assertEqual(Path(lines[0]).resolve(), cli_cwd.resolve())
+        self.assertEqual(lines[1], "plugin marketplace upgrade teds-token-usage")
+        self.assertEqual(lines[3], "plugin add token-usage@teds-token-usage")
+        self.assertEqual(json.loads(status.read_text())["state"], "succeeded")
+        self.assertFalse(work.exists())
+
+
+class TestStartUpdate(SelfUpdateTestBase):
+    def test_start_launches_detached_helper(self) -> None:
+        launched: List[Dict[str, Any]] = []
+
+        class FakeProc:
+            pid = os.getpid()
+
+        def popen(cmd, **kwargs):
+            launched.append({"cmd": cmd, "kwargs": kwargs})
+            return FakeProc()
+
+        result = self_update.start_update(HOST, self.root, env=self.env, runner=FakeRunner(self.listed), popen=popen)
+        self.assertTrue(result["started"], result)
+        cmd = launched[0]["cmd"]
+        self.assertIn("-I", cmd)
+        self.assertTrue(cmd[2].endswith("self_update_helper.py"))
+        self.assertTrue(Path(cmd[2]).is_file())
+        self.assertIn("--run-helper", cmd)
+        if os.name != "nt":
+            self.assertTrue(launched[0]["kwargs"]["start_new_session"])
+        status = self_update.read_status(HOST, self.env)
+        self.assertEqual(status["state"], "running")
+        self.assertEqual(status["from_version"], "1.4.0")
+        # Child PID is persisted to status.json immediately; a second start is refused.
+        self.assertEqual(status["pid"], os.getpid())
+        again = self_update.start_update(HOST, self.root, env=self.env, runner=FakeRunner(self.listed), popen=popen)
+        self.assertFalse(again["started"])
+        self.assertIn("already running", again["error"])
+
+    def test_dead_helper_and_stale_status_reported_as_failed(self) -> None:
+        path = self_update.status_path(HOST, self.env)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"state": "running", "pid": 2 ** 22 + 12345, "started_epoch": time.time()}))
+        self.assertEqual(self_update.read_status(HOST, self.env)["state"], "failed")
+        # Missing PID past startup grace window is also treated as failed.
+        path.write_text(
+            json.dumps({"state": "running", "pid": None, "started_epoch": time.time() - self_update.STARTUP_GRACE_SECONDS - 5})
+        )
+        self.assertEqual(self_update.read_status(HOST, self.env)["state"], "failed")
+        # Live PID past STALE_RUNNING_SECONDS is treated as failed.
+        path.write_text(
+            json.dumps({"state": "running", "pid": os.getpid(), "started_epoch": time.time() - self_update.STALE_RUNNING_SECONDS - 5})
+        )
+        self.assertEqual(self_update.read_status(HOST, self.env)["state"], "failed")
+
+    def test_popen_oserror_marks_failed_and_cleans_work_dir(self) -> None:
+        def boom(cmd, **kwargs):
+            raise OSError("spawn failed")
+
+        result = self_update.start_update(HOST, self.root, env=self.env, runner=FakeRunner(self.listed), popen=boom)
+        self.assertFalse(result["started"])
+        self.assertIn("spawn failed", result["error"])
+        sdir = self_update.state_dir(HOST, self.env)
+        self.assertEqual(list(sdir.glob("update-*")), [])
+        self.assertEqual(self_update.read_status(HOST, self.env)["state"], "failed")
+
+    def test_log_rotation_when_oversized(self) -> None:
+        sdir = self_update.state_dir(HOST, self.env)
+        sdir.mkdir(parents=True, exist_ok=True)
+        log = sdir / "update.log"
+        log.write_bytes(b"x" * (self_update.MAX_LOG_BYTES + 16))
+        self_update._rotate_log_if_needed(log)
+        self.assertFalse(log.exists())
+        self.assertTrue((sdir / "update.log.old").is_file())
+
+    def test_start_refuses_dev_checkout(self) -> None:
+        result = self_update.start_update(HOST, self.root, env=self.env, runner=FakeRunner([]))
+        self.assertFalse(result["started"])
+        self.assertIn("development checkout", result["error"])
+
+
+class TestMcpTools(unittest.TestCase):
+    def test_tools_listed(self) -> None:
+        names = [t["name"] for t in mcp_server._build_tools_list()]
+        self.assertIn(mcp_server.CHECK_UPDATE_TOOL_NAME, names)
+        self.assertIn(mcp_server.SELF_UPDATE_TOOL_NAME, names)
+        update_def = next(t for t in mcp_server._build_tools_list() if t["name"] == mcp_server.SELF_UPDATE_TOOL_NAME)
+        self.assertTrue(update_def["annotations"]["destructiveHint"])
+
+    def test_update_tool_hidden_when_disabled(self) -> None:
+        with mock.patch.dict(os.environ, {"TOKEN_USAGE_DISABLE_SELF_UPDATE": "1"}):
+            names = [t["name"] for t in mcp_server._build_tools_list()]
+            refused = _call_tool(mcp_server.SELF_UPDATE_TOOL_NAME, {})
+        self.assertIn(mcp_server.CHECK_UPDATE_TOOL_NAME, names)
+        self.assertNotIn(mcp_server.SELF_UPDATE_TOOL_NAME, names)
+        self.assertTrue(refused["isError"])
+
+    def test_check_tool_rejects_bad_args(self) -> None:
+        result = _call_tool(mcp_server.CHECK_UPDATE_TOOL_NAME, {"bogus": 1})
+        self.assertTrue(result["isError"])
+        result = _call_tool(mcp_server.CHECK_UPDATE_TOOL_NAME, {"force": "yes"})
+        self.assertTrue(result["isError"])
+
+    def test_check_tool_summaries(self) -> None:
+        cases = [
+            (
+                {"installed_version": "1.4.0", "latest_version": "1.5.0", "update_available": True, "can_update": True},
+                "1.5.0 is available",
+            ),
+            (
+                {
+                    "installed_version": "1.4.0",
+                    "latest_version": "1.5.0",
+                    "update_available": True,
+                    "can_update": False,
+                    "cannot_update_reason": "dev checkout",
+                },
+                "Automatic update unavailable: dev checkout",
+            ),
+            (
+                {"installed_version": "1.4.0", "check_error": "offline", "update_available": False},
+                "could not check GitHub: offline",
+            ),
+            (
+                {
+                    "installed_version": "1.5.0",
+                    "running_version": "1.4.0",
+                    "latest_version": "1.5.0",
+                    "update_available": False,
+                    "restart_required": True,
+                },
+                "still running 1.4.0",
+            ),
+            (
+                {
+                    "installed_version": "1.4.0",
+                    "latest_version": "1.4.0",
+                    "update_available": False,
+                    "last_update": {"state": "failed", "message": "boom"},
+                },
+                "Last update (failed): boom",
+            ),
+        ]
+        for fake, expected in cases:
+            with mock.patch.object(self_update, "check_for_update", return_value=fake):
+                result = _call_tool(mcp_server.CHECK_UPDATE_TOOL_NAME, {})
+            self.assertFalse(result["isError"])
+            self.assertIn(expected, result["content"][0]["text"])
+
+    def test_update_tool_success_bad_args_and_refusal(self) -> None:
+        bad = _call_tool(mcp_server.SELF_UPDATE_TOOL_NAME, {"extra": 1})
+        self.assertTrue(bad["isError"])
+        with mock.patch.object(self_update, "start_update", return_value={"started": False, "error": "nope"}):
+            result = _call_tool(mcp_server.SELF_UPDATE_TOOL_NAME, {})
+        self.assertTrue(result["isError"])
+        self.assertIn("nope", result["content"][0]["text"])
+        with mock.patch.object(
+            self_update,
+            "start_update",
+            return_value={"started": True, "message": "Update started.", "log": "/tmp/update.log"},
+        ):
+            ok = _call_tool(mcp_server.SELF_UPDATE_TOOL_NAME, {})
+        self.assertFalse(ok["isError"])
+        self.assertIn("Update started.", ok["content"][0]["text"])
+
+    def test_server_host_is_known(self) -> None:
+        self.assertIn(mcp_server.SELF_UPDATE_HOST, self_update.HOSTS)
+        manifest = Path(__file__).resolve().parent.parent / self_update.HOSTS[mcp_server.SELF_UPDATE_HOST]["manifest"]
+        self.assertTrue(manifest.is_file(), manifest)
+
+    def test_codex_mcp_json_forwards_update_env_vars(self) -> None:
+        if mcp_server.SELF_UPDATE_HOST != "codex":
+            return
+        cfg = json.loads((SCRIPTS_DIR.parent / ".mcp.json").read_text(encoding="utf-8"))
+        env_vars = set(cfg["mcpServers"]["token-usage-mcp"]["env_vars"])
+        for var in (
+            "PATH",
+            "TOKEN_USAGE_DISABLE_SELF_UPDATE",
+            "TOKEN_USAGE_UPDATE_REPO",
+            "TOKEN_USAGE_UPDATE_REF",
+            "TOKEN_USAGE_UPDATE_STATE_DIR",
+            "TOKEN_USAGE_CODEX_BIN",
+        ):
+            self.assertIn(var, env_vars)
+
+
+class TestUiAppHtml(unittest.TestCase):
+    def test_update_functions_defined_and_host_copy_matches(self) -> None:
+        html = (SCRIPTS_DIR.parent / "ui" / "app.html").read_text(encoding="utf-8")
+        for fn in (
+            "buildUpdateRow",
+            "applyUpdateReport",
+            "checkForPluginUpdate",
+            "scheduleUpdatePoll",
+            "stopUpdatePoll",
+            "runPluginUpdate",
+        ):
+            self.assertRegex(html, rf"\bfunction\s+{fn}\s*\(", f"ui/app.html is missing function {fn}")
+        if mcp_server.SELF_UPDATE_HOST == "claude":
+            self.assertIn("claude plugin marketplace update", html)
+            self.assertNotIn("validates it, and reinstalls", html)
+        elif mcp_server.SELF_UPDATE_HOST == "codex":
+            self.assertIn("codex plugin marketplace upgrade", html)
+            self.assertNotIn("validates it, and reinstalls", html)
+
+    def test_app_html_js_syntax(self) -> None:
+        html = (SCRIPTS_DIR.parent / "ui" / "app.html").read_text(encoding="utf-8")
+        scripts = "\n".join(re.findall(r"<script>(.*?)</script>", html, re.S))
+        node = shutil.which("node")
+        if node:
+            proc = subprocess.run([node, "--check"], input=scripts, text=True, capture_output=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return
+        jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+        if jsc.is_file():
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8") as fh:
+                fh.write(scripts)
+                fh.flush()
+                proc = subprocess.run(
+                    [str(jsc), "-e", f"new Function(readFile({fh.name!r}))"],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return
+        self.skipTest("neither node nor jsc is available")
+
+
+class TestSharedModule(unittest.TestCase):
+    def test_variants_share_self_update(self) -> None:
+        """In the monorepo, every plugin variant must carry the same self_update.py."""
+        here = SCRIPTS_DIR / "self_update.py"
+        repo = SCRIPTS_DIR.parent.parent.parent
+        copies = [repo / f"{h}-plugins" / "token-usage" / "scripts" / "self_update.py" for h in ("agy", "claude", "codex")]
+        if not all(c.is_file() for c in copies):
+            self.skipTest("not running inside the teds-kernel-skills monorepo")
+        for copy in copies:
+            self.assertEqual(copy.read_bytes(), here.read_bytes(), f"{copy} differs from {here}")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,8 +13,8 @@ description: >-
   preferences. Use when the user invokes /token-usage or asks how many tokens,
   how much it cost, how fast the model is generating (tok/s), which
   conversations used the most tokens, which models were used, how much quota
-  remains, or to enable/disable the token-usage status line or plugin
-  preferences.
+  remains, to enable/disable the token-usage status line or plugin
+  preferences, or to check for or install a token-usage plugin update.
 ---
 
 # Token Usage
@@ -68,6 +68,18 @@ the **Artifacts** side pane.
        was updated and, if they are already in an open `agy` TUI session, to run
        `/statusline on` or restart `agy` to pick up the change (no `token_usage.md`
        artifact needs to be written for preference-only requests).
+   - **Check for or install a plugin update** (when the user asks whether a newer
+     token-usage version exists, or asks to update / upgrade the plugin):
+     - Call `check_token_usage_plugin_update` (pass `force: true` if they want a
+       fresh check) and report the installed and latest versions.
+     - Only when the user has asked to update, call `update_token_usage_plugin`.
+       It starts a background reinstall; poll `check_token_usage_plugin_update`
+       until `update_running` is false, then report `last_update.message` and tell
+       the user to restart `token-usage_token-usage-mcp` (or Antigravity) if
+       `restart_required` is true.
+     - If `can_update` is false, relay `cannot_update_reason` and give the manual
+       commands from the README (`agy plugin uninstall token-usage`, then
+       `agy plugin install https://github.com/tytso/agy-token-usage`).
    - **Fallback**: If the MCP tool is unavailable, run
      [token_usage.py](../../scripts/token_usage.py) directly:
      ```bash

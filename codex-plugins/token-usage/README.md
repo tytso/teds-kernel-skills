@@ -55,7 +55,15 @@ Start a new Codex session to load it. `codex plugin list` shows the plugin and
 
 ### Updating
 
-Refresh the marketplace and reinstall the plugin:
+In the panel, open **⚙** Preferences: the **Plugin Updates** row shows your
+installed version and checks GitHub for a newer one. Click
+**Update to vX.Y.Z**, then **Confirm update**. You can also ask in chat:
+
+> Check whether there is a newer version of the token-usage plugin, and update it.
+
+Either way the plugin runs the two commands below for you in the background,
+writing their output to `~/.codex/plugins/data/token-usage/update/update.log`.
+To run them yourself, refresh the marketplace and reinstall the plugin:
 
 ```bash
 codex plugin marketplace upgrade teds-token-usage

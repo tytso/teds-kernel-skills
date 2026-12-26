@@ -21,6 +21,7 @@ if SCRIPT_DIR not in sys.path:
 
 import history_index  # noqa: E402
 import preferences  # noqa: E402
+import self_update  # noqa: E402
 import statusline  # noqa: E402
 import token_usage  # noqa: E402
 
@@ -31,6 +32,9 @@ TOOL_NAME = "get_conversation_token_usage"
 LEADERBOARD_TOOL_NAME = "get_token_usage_leaderboard"
 GET_PREFS_TOOL_NAME = "get_token_usage_preferences"
 UPDATE_PREFS_TOOL_NAME = "update_token_usage_preferences"
+CHECK_UPDATE_TOOL_NAME = "check_token_usage_plugin_update"
+SELF_UPDATE_TOOL_NAME = "update_token_usage_plugin"
+SELF_UPDATE_HOST = "codex"
 STATUSLINE_TOOL_NAME = preferences.STATUSLINE_TOOL
 STATUSLINE_URI = "ui://token-usage/statusline"
 STATUSLINE_STATE_META = "com.openai/codex-statusline-state"
@@ -307,6 +311,63 @@ def _leaderboard_disabled_reason() -> Optional[str]:
     return None
 
 
+CHECK_UPDATE_TOOL_DEFINITION: Dict[str, Any] = {
+    "name": CHECK_UPDATE_TOOL_NAME,
+    "description": (
+        "Check GitHub (tytso/codex-token-usage) for a newer version of the token-usage "
+        "plugin. Returns the installed and latest versions, whether an update is "
+        "available, whether this copy can be updated automatically, and the status "
+        "of the most recent update run. Results are cached for 15 minutes unless "
+        "force is true."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "force": {
+                "type": "boolean",
+                "description": "Bypass the 15-minute cache and query GitHub again (default: false).",
+                "default": False,
+            },
+        },
+        "additionalProperties": False,
+    },
+    "annotations": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "_meta": {
+        "ui": {"visibility": ["model", "app"]},
+    },
+}
+
+SELF_UPDATE_TOOL_DEFINITION: Dict[str, Any] = {
+    "name": SELF_UPDATE_TOOL_NAME,
+    "description": (
+        "Update the installed token-usage plugin to the latest version published on "
+        "GitHub (tytso/codex-token-usage) by running `codex plugin marketplace upgrade` / `codex plugin add` "
+        "in a background process. Only call this when the user asks to update the "
+        "plugin. Poll check_token_usage_plugin_update for progress; "
+        "a new Codex session is needed afterwards to load the new version."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    },
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "_meta": {
+        "ui": {"visibility": ["model", "app"]},
+    },
+}
+
+
 def _build_tools_list() -> List[Dict[str, Any]]:
     tools: List[Dict[str, Any]] = [TOOL_DEFINITION]
     if _leaderboard_disabled_reason() is None:
@@ -315,6 +376,9 @@ def _build_tools_list() -> List[Dict[str, Any]]:
     tools.append(STATUSLINE_TOOL_DEFINITION)
     if not preferences.env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE"):
         tools.append(UPDATE_PREFS_TOOL_DEFINITION)
+    tools.append(CHECK_UPDATE_TOOL_DEFINITION)
+    if not self_update.self_update_disabled():
+        tools.append(SELF_UPDATE_TOOL_DEFINITION)
     return tools
 
 
@@ -412,6 +476,71 @@ def _report_result(params: Mapping[str, Any], rendered: str, report: Mapping[str
     return result
 
 
+def _handle_check_update_tool(params: Mapping[str, Any], arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    unknown = sorted(set(arguments.keys()) - {"force"})
+    if unknown:
+        return _tool_error(f"Unknown argument(s): {', '.join(unknown)}")
+    force = arguments.get("force", False)
+    if not isinstance(force, bool):
+        return _tool_error("force must be a boolean.")
+    report = self_update.check_for_update(
+        SELF_UPDATE_HOST, preferences.get_plugin_root(), force=force, running_version=SERVER_VERSION
+    )
+    installed = report.get("installed_version") or "unknown"
+    latest = report.get("latest_version") or "unknown"
+    if report.get("check_error"):
+        summary = f"Installed token-usage {installed}; could not check GitHub: {report['check_error']}"
+    elif report.get("update_available"):
+        summary = f"token-usage {latest} is available (installed: {installed})."
+        if not report.get("can_update"):
+            summary += f" Automatic update unavailable: {report.get('cannot_update_reason')}"
+    elif report.get("restart_required") and report.get("running_version") and report.get("running_version") != installed:
+        summary = (
+            f"token-usage {installed} is installed on disk, but the MCP server is still "
+            f"running {report['running_version']}. Start a new Codex session to load it."
+        )
+    else:
+        summary = f"token-usage {installed} is up to date (latest published: {latest})."
+    last = report.get("last_update")
+    if isinstance(last, dict) and last.get("message"):
+        summary += f"\nLast update ({last.get('state')}): {last.get('message')}"
+    return {
+        "content": [{"type": "text", "text": summary}],
+        "structuredContent": report,
+        "isError": False,
+    }
+
+
+def _handle_self_update_tool(params: Mapping[str, Any], arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    if arguments:
+        return _tool_error(f"Unknown argument(s): {', '.join(sorted(arguments.keys()))}")
+    if self_update.self_update_disabled():
+        return _tool_error("Self-update is disabled by TOKEN_USAGE_DISABLE_SELF_UPDATE.")
+    try:
+        result = self_update.start_update(SELF_UPDATE_HOST, preferences.get_plugin_root())
+    except OSError as exc:
+        return _tool_error(f"Could not start the update: {exc}")
+    if not result.get("started"):
+        return {
+            "content": [{"type": "text", "text": f"Update not started: {result.get('error')}"}],
+            "structuredContent": result,
+            "isError": True,
+        }
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": (
+                    f"{result.get('message')} Progress: check_token_usage_plugin_update; "
+                    f"log: {result.get('log')}"
+                ),
+            }
+        ],
+        "structuredContent": result,
+        "isError": False,
+    }
+
+
 def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
     name = params.get("name")
     arguments = params.get("arguments")
@@ -427,6 +556,10 @@ def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
         return _handle_get_prefs_tool(params, arguments)
     if name == UPDATE_PREFS_TOOL_NAME:
         return _handle_update_prefs_tool(params, arguments)
+    if name == CHECK_UPDATE_TOOL_NAME:
+        return _handle_check_update_tool(params, arguments)
+    if name == SELF_UPDATE_TOOL_NAME:
+        return _handle_self_update_tool(params, arguments)
     if name == STATUSLINE_TOOL_NAME:
         return {
             "content": [

@@ -79,6 +79,18 @@ Run `claude plugin list` to check the installation.
 
 ### Updating
 
+In hosts that show the interactive panel, open **⚙** Preferences: the
+**Plugin Updates** row shows your installed version and checks GitHub for a
+newer one. Click **Update to vX.Y.Z**, then **Confirm update**. You can also
+ask in chat:
+
+> Check whether there is a newer version of the token-usage plugin, and update it.
+
+Either way the plugin runs the two commands below for you in the background,
+writing their output to
+`~/.claude/plugins/data/token-usage-teds-token-usage/update/update.log`. To
+run them yourself:
+
 ```bash
 claude plugin marketplace update teds-token-usage
 ```

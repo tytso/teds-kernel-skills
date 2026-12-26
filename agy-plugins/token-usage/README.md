@@ -58,7 +58,18 @@ agy plugin install https://github.com/tytso/agy-token-usage
 
 ### Updating
 
-If you already have an older version installed, uninstall it first and reinstall:
+Open the **⚙** Preferences popover in the side panel. The **Plugin Updates** row
+shows your installed version and checks GitHub for a newer one; click
+**Update to vX.Y.Z**, then **Confirm update**. You can also ask in chat:
+
+> Check whether there is a newer version of the token-usage plugin, and update it.
+
+The update downloads the new version from GitHub, checks it with
+`agy plugin validate --strict`, then reinstalls the plugin. If the install
+fails, the previous version is put back. Your preferences are kept. Progress
+and errors are written to `~/.gemini/config/token-usage-update/update.log`.
+
+To update by hand instead, uninstall the old version and reinstall:
 
 ```bash
 agy plugin uninstall token-usage
@@ -90,7 +101,7 @@ Run `/token-usage` in chat, or ask in plain language:
 ### 2. Preferences
 
 Open the **⚙** Preferences popover in the side panel — or simply ask the agent
-in chat — to configure:
+in chat — to check for plugin updates (see [Updating](#updating)) or configure:
 
 - **Sidebar leaderboard icon**: Hide the left-sidebar icon on narrow or mobile
   PWA screens while keeping the **Leaderboard** tab accessible in the side
