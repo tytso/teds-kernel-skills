@@ -1,0 +1,409 @@
+# Token Usage Plugin for Claude Code — Developer Guide
+
+Technical reference, architecture overview, MCP tool schemas, environment
+variables, and local development workflows for the Claude Code **Token Usage**
+plugin. For end-user installation and usage instructions, see
+[README.md](README.md).
+
+This is the Claude counterpart of
+[`agy-plugins/token-usage`](https://github.com/tytso/agy-token-usage); see
+[Differences from the Antigravity plugin](#differences-from-the-antigravity-plugin).
+
+## Repositories & Distribution
+
+- **Primary development repository**:
+  [https://github.com/tytso/teds-kernel-skills](https://github.com/tytso/teds-kernel-skills)
+  (under `claude-plugins/token-usage/`).
+- **Published standalone mirror**:
+  [https://github.com/tytso/claude-token-usage](https://github.com/tytso/claude-token-usage),
+  kept in sync via `git subtree split` (`.github/workflows/mirror-token-usage.yaml`).
+  The mirror contains only this plugin and doubles as its marketplace
+  (`.claude-plugin/marketplace.json`, marketplace name `teds-token-usage`), so
+  users can install with `/plugin marketplace add` and `/plugin install`.
+
+## Architecture & File Layout
+
+Zero external runtime dependencies: pure Python 3 standard library (Python
+3.9+) and a single-file vanilla HTML/CSS/JS MCP App (no `npm` or `pip`
+packages required).
+
+- `.claude-plugin/plugin.json` — Plugin manifest and metadata.
+- `.claude-plugin/marketplace.json` — One-plugin marketplace definition.
+- `skills/token-usage/SKILL.md` — `/token-usage` skill instructions and host
+  routing (desktop panel vs. Markdown in chat vs. published artifact).
+- `ui/app.html` — Self-contained HTML/CSS/JS MCP App served as
+  `ui://token-usage/app-<version>.html` (`text/html;profile=mcp-app`). Includes
+  a **Subagents** toggle, an on-demand **Refresh** button, and an **Expand**
+  button when the host supports full screen. When the host lets the panel call
+  tools, it also shows:
+  - **Session | Leaderboard** tabs. The leaderboard has window, sort and size
+    filters, Active Days / Streak / Peak Day cards and an activity heatmap
+    whose grain follows the window: 15-minute slots for 24h, hourly for 7d,
+    6-hour blocks for 30d, and daily for All Time. The sort menu sits on the
+    Top Sessions card; click a row to drill into that conversation.
+  - a **Gen Speed** card with a sparkline of recent responses.
+  - an opt-in **Live** toggle. It refreshes the session every 5 seconds
+    without quota checks, and stops after 10 minutes or on the first error.
+  - a **⚙** popover that turns the plugin's status line on or off.
+- `scripts/mcp_server.py` — Local stdio MCP server (no network calls). Reads
+  local transcripts, caches quota results in memory for 30 seconds, serves the
+  MCP App resource, and exposes usage, leaderboard, and preference tools.
+- `scripts/token_usage.py` — Core transcript parser, token/cost/context
+  accounting, quota query wrapper, formatters (`text`, `markdown`, `artifact`,
+  `html`, `json`, `statusline`), and standalone CLI.
+- `scripts/history_index.py` — Incremental local SQLite index for fast warm
+  cross-session leaderboard scans (see
+  [Leaderboard history index](#leaderboard-history-index)).
+- `scripts/speed_telemetry.py` — Generation speed (tok/s) from transcript
+  timestamps.
+- `scripts/preferences.py` — Persists plugin preferences in
+  `preferences.json` and manages the `statusLine` entry in
+  `~/.claude/settings.json` (backing up and restoring any previous entry).
+- `scripts/statusline.py` — Lightweight Claude Code status-line command. Never
+  runs `/usage` on refresh.
+- `scripts/model_catalog.json` — Bundled USD-per-1M-tokens pricing catalog and
+  per-model maximum context window limits.
+- `tests/test_token_usage.py` — Unit tests.
+
+## Accounting & Rendering Details
+
+- **Exact Claude token accounting**: `input_tokens` (uncached),
+  `cache_read_input_tokens`, and `cache_creation_input_tokens` are disjoint
+  counts: `total = input + cache_read + cache_write + output`. Thinking tokens
+  are shown for reference without double-counting. Claude Code repeats a
+  response's usage on every transcript line it writes for it; each response is
+  counted once. Compaction requests are included.
+- **Pricing**: Per-call, per-model, subagent, and combined USD cost, including
+  separate 5-minute and 1-hour cache write rates, prompt-size price tiers, fast
+  mode, US-only inference, web searches, and time-phased rates. A pricing entry
+  without cache write rates uses Claude's standard multipliers (1.25x input for
+  5-minute writes, 2x for 1-hour writes). Unknown/unpriced models are never
+  assigned placeholder rates; partial cost totals are suffixed with `+`.
+- **KaTeX safety**: In Markdown output, literal `$` is escaped as `\$`.
+- **Context window limit resolution**: Resolved in precedence order from
+  `--max-context-tokens`, live status line input,
+  `TOKEN_USAGE_MODEL_CONTEXT_LIMITS`, or the built-in model table. Renders a
+  fill bar and a `>= 80%` `/compact` warning.
+- **Generation speed**: Each response is timed from the request that started
+  it to its last transcript line, so the rate includes time to first token,
+  and final text-only replies are measured too. Reports per-model and session
+  average, latest, and peak. The status line shows the same average, or falls
+  back to the session's `cost.total_api_duration_ms` when no response could be
+  timed.
+- **Quota**: Runs Claude Code's own `/usage` command non-interactively
+  (`claude -p /usage`) and parses its text, including model-specific weekly
+  limits. `/usage` makes no model call, so it costs no tokens, and the plugin
+  never reads credentials. Set `TOKEN_USAGE_CLAUDE_BIN` (or pass
+  `--claude-bin`) if `claude` is not on `PATH`.
+- **Subagent aggregation**: Reads the subagent transcripts Claude Code stores
+  with the session, including nested ones, and rolls them into combined totals
+  with a main-vs-subagent table. Missing or unreadable transcripts are reported
+  under **Inaccessible Subagents** without failing the report.
+- **Forked sessions**: A forked session's own report includes the history it
+  inherited. `--all` and the leaderboard count shared history once.
+- **Artifacts**: `/token-usage artifact` writes the UI as a standalone HTML
+  snapshot (`--format html`) and publishes it with Claude Code's `Artifact`
+  tool when available. `--format artifact` produces a Markdown dashboard with a
+  summary table, Unicode quota progress bars, and low-quota `[!WARNING]`
+  alerts.
+
+## MCP Server Reference (`token-usage-mcp`)
+
+The plugin registers a local stdio MCP server. It makes no network calls. It
+reads local transcripts and writes only its own history index and, when asked,
+the status line entry in your settings.
+
+### Tools
+
+- **`get_conversation_token_usage`**
+  - `conversation_id` *(string, optional)*: Target session ID.
+  - `transcript_path` *(string, optional)*: Explicit `<session-id>.jsonl` path.
+  - `app_data_dir` *(string, optional)*: Override the Claude config directory.
+  - `include_subagents` *(boolean, default `true`)*: Aggregate subagent usage.
+  - `include_quota` *(boolean, default `true`)*: Query 5-hour/weekly quota via
+    `claude -p /usage` (cached for 30 seconds).
+  - `force_refresh_quota` *(boolean, default `false`)*: Bypass the 30s cache.
+  - `format` *(`"markdown"` | `"artifact"` | `"json"` | `"text"`, default `"markdown"`)*:
+    Text output format (`"artifact"` renders the Markdown dashboard).
+
+- **`get_token_usage_leaderboard`**
+  - `window` *(string, default `"all"`)*: `"all"`, `"<N>d"` (`"7d"`, `"30d"`),
+    hours (`"48"` or `"48h"`), `"5h"`, or `"weekly"`.
+  - `sort_by` *(`"tokens"` | `"cost"` | `"output"` | `"calls"` | `"cache_savings"` | `"speed"` | `"recent"`, default `"tokens"`)*
+  - `limit` *(integer `1..100`, default `10`)*
+  - `app_data_dir`, `include_subagents` *(default `true`)*, `include_quota`
+    *(default `false`)*, `force_refresh_quota`, `use_cache` *(default `true`)*,
+    and `format` *(as above)*.
+
+- **`get_token_usage_preferences`** / **`update_token_usage_preferences`**
+  *(`statusline`: boolean)*: Inspect or change the plugin's preferences. The
+  update tool installs or removes the status line. The skill does not
+  pre-approve it, so Claude Code asks before it runs.
+
+The leaderboard response includes Active Days / Streak / Peak Day figures, a
+daily series and, for windows up to 35 days, a `bucket_series` in 15-minute,
+hourly or 6-hour buckets (`activity.granularity` says which).
+
+The full report is returned as `structuredContent` only to hosts that
+advertise MCP Apps support, because Claude Code shows the model
+`structuredContent` in place of the formatted text. It is always available in
+`_meta["token-usage/report"]`.
+
+### Server environment controls
+
+- `TOKEN_USAGE_DISABLE_LEADERBOARD=1` hides the leaderboard tool.
+- `TOKEN_USAGE_CURRENT_SESSION_ONLY=1` limits the conversation tool to the
+  current session and hides the leaderboard.
+- `TOKEN_USAGE_DISABLE_PREFS_WRITE=1` hides the update tool and blocks
+  preference writes.
+
+### UI Resource
+
+- `ui://token-usage/app-<version>.html` (`text/html;profile=mcp-app`) — Set
+  `TOKEN_USAGE_APP_HTML` to point at an alternate file during UI development.
+  The URI carries the plugin version because the Claude desktop app caches a
+  panel by URI: bump the version when the panel changes, or restart the app to
+  see edits made during development.
+
+## CLI Reference (`scripts/token_usage.py`)
+
+```bash
+# Uses CLAUDE_CODE_SESSION_ID, else the most recent session (this project first)
+python3 scripts/token_usage.py
+
+# Output formats (default: text)
+python3 scripts/token_usage.py --format markdown
+python3 scripts/token_usage.py --format artifact
+python3 scripts/token_usage.py --format json
+python3 scripts/token_usage.py --format statusline
+
+# Self-contained HTML snapshot
+python3 scripts/token_usage.py --format html --output token_usage.html
+
+# A specific session, or a different Claude config directory
+python3 scripts/token_usage.py --conversation-id <session-id>
+python3 scripts/token_usage.py --app-data-dir /path/to/.claude
+
+# Skip quota lookup or exclude subagents
+python3 scripts/token_usage.py --no-quota --no-subagents
+
+# Override active model max context window size or pricing catalog
+python3 scripts/token_usage.py --max-context-tokens 200000
+python3 scripts/token_usage.py --pricing-file /path/to/pricing-catalog.json
+
+# Multi-conversation windows (default 24h, custom hours/days, all time, or quota buckets)
+python3 scripts/token_usage.py --all
+python3 scripts/token_usage.py --all 48
+python3 scripts/token_usage.py --all 30d
+python3 scripts/token_usage.py --all all
+python3 scripts/token_usage.py --all 5h
+python3 scripts/token_usage.py --all weekly
+python3 scripts/token_usage.py --all --hours 5h --format markdown
+
+# Cross-session leaderboard (all time by default, or any --all window)
+python3 scripts/token_usage.py --leaderboard
+python3 scripts/token_usage.py --leaderboard --top 20 --sort cost --all 30d
+python3 scripts/token_usage.py --leaderboard --format markdown --no-quota
+
+# Preferences and the Claude Code status line
+python3 scripts/token_usage.py --show-prefs
+python3 scripts/token_usage.py --enable-statusline
+python3 scripts/token_usage.py --disable-statusline
+```
+
+`--session-id` and `--config-dir` are accepted as aliases for
+`--conversation-id` and `--app-data-dir`.
+
+### Status line details
+
+A plugin cannot install a status line by itself, so `--enable-statusline` (or
+`update_token_usage_preferences(statusline=true)`) adds a `statusLine` entry
+to `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` when that is
+set) and keeps every other setting. If a status line was already configured,
+the plugin saves it in its `preferences.json`, and disabling restores it.
+Disabling never removes a status line the plugin did not add.
+`settings.json` is rewritten with 2-space indentation. Set
+`TOKEN_USAGE_DISABLE_PREFS_WRITE=1` to block these writes.
+
+Manual entry (when testing from a checkout, point to your checkout's
+`scripts/statusline.py`):
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "python3 /path/to/claude-plugins/token-usage/scripts/statusline.py"
+  }
+}
+```
+
+## Which Conversations Are Included
+
+`--all` covers sessions that ran on this computer, for the current user, and
+labels each with where it ran:
+
+| Session | Included | Transcript location |
+| --- | --- | --- |
+| Terminal, `claude -p`, IDE extensions | Yes | `~/.claude/projects/` |
+| Desktop app, local Code sessions | Yes | `~/.claude/projects/` |
+| `claude remote-control` / Remote Control sessions running on this computer | Yes | `~/.claude/projects/` |
+| Desktop app, Cowork sessions that keep a local transcript (if any still do) | Yes | `<app data>/Claude/local-agent-mode-sessions/<account>/<org>/local_<id>/.claude/projects/` |
+| Desktop app or claude.ai, Cowork and Code sessions in Anthropic's cloud, even when working on a local folder | No | Not on this computer |
+| Desktop app or claude.ai, Chat conversations | No | Not on this computer |
+| SSH and other remote-host sessions | No | On the remote host; run the script there |
+
+`<app data>` is `~/Library/Application Support` on macOS, `%APPDATA%` on
+Windows, and `~/.config` on Linux.
+
+Cowork sessions run in virtual machines, never directly on the host. Picking a
+local folder for a Cowork session decides which files it can reach, not where
+it runs. A session that works on a local folder is typically split across two
+VMs:
+
+- **The agent runs in a cloud VM.** The agent loop runs in a VM in Anthropic's
+  cloud, which makes every model call and keeps the transcript. So all of the
+  session's tokens are spent there, and none of them are recorded on this
+  computer.
+- **Commands run in a local VM.** The desktop app runs a small Linux VM on this
+  computer (its image is in `<app data>/Claude/vm_bundles/`). The VM mounts the
+  folders you picked and runs the shell commands the cloud agent sends it, as
+  one-off processes. It makes no model calls, so it uses no tokens. The desktop
+  app also copies files the session delivers back into your folder.
+
+The desktop app's logs (`~/Library/Logs/Claude/main.log` on macOS) record each
+command the local VM runs as a `[remote-bash]` line. While the local VM is
+still downloading, the cloud agent may work on copies of your files that it
+uploaded instead.
+
+Such sessions are not in the token totals. `--all` also scans the `local_<id>`
+directories above, for Cowork sessions whose transcript is kept on this
+computer, but a session that runs as described here leaves none.
+
+Chat conversations (the Chat tab of the desktop app, and claude.ai) run and are
+stored on Anthropic's servers. The desktop app keeps only a small browser cache
+of them, with no token counts.
+
+Passing `--app-data-dir` limits the scan to that one directory.
+
+## Leaderboard History Index
+
+The leaderboard keeps a local SQLite index of each session's counted responses
+(token counts, cost, model, timestamp and generation time, plus the session
+title and where it ran; no message text). Its location is chosen as follows:
+
+1. `TOKEN_USAGE_INDEX_DB`, if set.
+2. Otherwise `history_index.sqlite3` in the plugin's data directory
+   (`${CLAUDE_PLUGIN_DATA}`).
+3. When `${CLAUDE_PLUGIN_DATA}` is unset, as when running the script directly,
+   the same file under `~/.claude/plugins/data/token-usage-teds-token-usage/`.
+
+The index is never written inside a directory passed with `--app-data-dir`.
+The directory is created with mode `0700` and the database with mode `0600`.
+
+- Only sessions whose files changed are re-read on a warm scan.
+- Each response is counted once, for the oldest session holding it, so a
+  forked session's inherited history is not counted twice. `--all` uses the
+  same rule.
+- A session whose transcript is later deleted (by `cleanupPeriodDays` or by
+  hand) stays in the index and is marked with `†`. To forget all history,
+  delete the database file.
+- `--no-cache` builds the leaderboard in memory from the transcripts on disk.
+
+## Environment Variables & Overrides
+
+- `CLAUDE_CODE_SESSION_ID`: Current session, auto-detected when run inside
+  Claude Code.
+- `CLAUDE_CONFIG_DIR`: Claude config directory (default `~/.claude`).
+- `CLAUDE_PLUGIN_DATA`: Plugin data directory for `preferences.json` and the
+  history index.
+- `TOKEN_USAGE_INDEX_DB`: Explicit history index database path.
+- `TOKEN_USAGE_CLAUDE_BIN`: Path to the `claude` binary used for `/usage`.
+- `TOKEN_USAGE_APP_HTML`: Alternate HTML file served for the UI resource.
+- `TOKEN_USAGE_DISABLE_LEADERBOARD`, `TOKEN_USAGE_CURRENT_SESSION_ONLY`,
+  `TOKEN_USAGE_DISABLE_PREFS_WRITE`: See
+  [Server environment controls](#server-environment-controls).
+- `TOKEN_USAGE_MODEL_CONTEXT_LIMITS`: JSON object mapping model IDs or
+  prefixes to positive integers (e.g. `{"my-model": 512000}`) to override
+  built-in context window limits.
+- `TOKEN_USAGE_MODEL_CATALOG` / `TOKEN_USAGE_PRICING_FILE`: Path to a JSON pricing catalog overriding or
+  extending `scripts/model_catalog.json` (can also be passed via
+  `--model-catalog` / `--pricing-file`).
+- `TOKEN_USAGE_MODEL_PRICING`: JSON object mapping model IDs or prefixes to
+  `{"input": ..., "cache": ..., "output": ..., "cache_write": ...,
+  "cache_write_1h": ...}` rates (USD per 1M tokens). Precedence:
+  `TOKEN_USAGE_MODEL_PRICING` > `--pricing-file` > `TOKEN_USAGE_PRICING_FILE` >
+  bundled catalog.
+
+Bundled rates come from the
+[Claude pricing page](https://platform.claude.com/docs/en/about-claude/pricing),
+except Claude 3.x rates, which come from the Antigravity plugin's catalog.
+
+## Differences from the Antigravity Plugin
+
+- **No automatic side pane**: Claude has no equivalent of Antigravity's
+  `aux_pane` entrypoint, which opens the panel beside the chat. In the Claude
+  desktop app the panel appears in the conversation, and the user moves it to
+  another pane.
+- **Artifacts are opt-in**: A Claude Code artifact is a page hosted on
+  claude.ai rather than a local file, so one is published only when asked for.
+- **Default cache write rates**: A pricing entry without cache write rates uses
+  Claude's standard multipliers instead of the plain input rate.
+- **No Gemini/GPT rates or placeholder model IDs** in the bundled catalog.
+- **No precision speed hooks**: Antigravity's optional Tier 2 hooks are not
+  ported. Claude Code transcripts time every response, so speed comes from
+  them, with the status line payload's API duration as a fallback. There is no
+  in-flight timer.
+- **No sidebar entrypoints**: Claude has no host entrypoint API, so there is no
+  `aux_pane` / `global` entrypoint and no sidebar preference.
+- **Leaderboards are kept across transcript cleanup**: The history index keeps
+  sessions whose transcripts Claude Code has deleted, marked `†`.
+
+## Compatibility Notes
+
+- Claude Code's transcript format and `/usage` text are internal and can
+  change between releases. This version was checked against Claude Code
+  2.1.357.
+- Claude Code deletes terminal transcripts after 30 days by default
+  (`cleanupPeriodDays`). Desktop app transcripts are kept unless
+  `desktopSessionCleanupPeriodDays` is set.
+
+## Local Development, Validation & Testing
+
+### Installing from a Local Checkout
+
+Use an absolute path:
+
+```bash
+claude plugin marketplace add /path/to/claude-plugins/token-usage
+```
+
+```bash
+claude plugin install token-usage@teds-token-usage
+```
+
+When installed from a local path, the plugin runs in place from its source
+directory, so keep that directory where it is (and its volume mounted).
+Changes to it take effect the next time the plugin is loaded (`/reload-plugins`
+in the CLI, or a new Code session in the desktop app).
+
+### Trying It Without Installing
+
+To load the plugin for a single CLI session:
+
+```bash
+claude --plugin-dir /path/to/claude-plugins/token-usage
+```
+
+### Validating & Running Tests
+
+Validate the manifests and layout:
+
+```bash
+claude plugin validate --strict /path/to/claude-plugins/token-usage
+```
+
+Run the unit test suite from `claude-plugins/token-usage/`:
+
+```bash
+python3 -m unittest discover -s tests
+```
