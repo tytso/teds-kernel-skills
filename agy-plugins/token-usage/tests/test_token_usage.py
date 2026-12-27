@@ -1323,6 +1323,7 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertIn("CSS_VAR_NAME_RE.test(k)", content)
         self.assertIn("CSS_VAR_VALUE_UNSAFE_RE.test(vars[k])", content)
         self.assertIn("background-color: var(--bg-primary);", content)
+        self.assertRegex(content, r"\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}")
         self.assertNotIn('window.parent.postMessage(payload, "*")', content)
 
     def test_cli_default_format_is_text(self) -> None:

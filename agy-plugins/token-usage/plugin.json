@@ -1,7 +1,7 @@
 {
   "name": "token-usage",
   "displayName": "Token Usage",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "description": "Displays conversation token totals, generation speed telemetry (tok/s), estimated API-equivalent USD cost (with cache savings), per-model breakdowns (including subagents), historical cross-session leaderboards with activity heatmap, and 5-hour/weekly rolling quota remaining — with an interactive side panel / global sidebar dashboard in the Antigravity App and an Artifacts-tab fallback for Remote Control / headless agy.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
