@@ -85,6 +85,34 @@ class FakeRunner:
         return [" ".join(c[1:]) for c in self.calls if c[1:3] != ["plugin", "list"]]
 
 
+class DeletingRunner(FakeRunner):
+    """Like subprocess.run, refuses a missing cwd; `plugin uninstall` deletes the plugin root.
+
+    `raise_on` patterns raise OSError once, as a CLI that cannot be started would.
+    """
+
+    def __init__(self, root: Path, raise_on: Optional[List[str]] = None):
+        super().__init__()
+        self.root = root
+        self.raise_on = list(raise_on or [])
+        self.cwds: List[Optional[str]] = []
+
+    def __call__(self, cmd, **kwargs):
+        cwd = kwargs.get("cwd")
+        self.cwds.append(cwd)
+        if cwd is not None and not Path(cwd).is_dir():
+            raise FileNotFoundError(2, "No such file or directory", str(cwd))
+        joined = " ".join(list(cmd)[1:])
+        for i, pattern in enumerate(self.raise_on):
+            if joined.startswith(pattern):
+                del self.raise_on[i]
+                raise PermissionError(13, "Permission denied", str(cmd[0]))
+        result = super().__call__(cmd, **kwargs)
+        if joined.startswith("plugin uninstall"):
+            shutil.rmtree(self.root)
+        return result
+
+
 class SelfUpdateTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self_update.clear_check_cache()
@@ -475,6 +503,26 @@ class TestHelper(SelfUpdateTestBase):
         self.assertEqual(data["state"], "failed")
         self.assertIn("previous version was restored", data["message"])
 
+    def test_agy_commands_survive_uninstall_deleting_plugin_root(self) -> None:
+        # The agy MCP server runs inside the plugin root, which the uninstall
+        # deletes; later commands must not run from there.
+        runner = DeletingRunner(self.root)
+        helper, status, work = self.make_helper("agy", runner, self.new_archive())
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": ""}):
+            self.assertEqual(helper.run(), 0, status.read_text())
+        self.assertEqual(json.loads(status.read_text())["state"], "succeeded")
+        self.assertEqual(set(runner.cwds), {str(work)})
+
+    def test_agy_install_that_cannot_start_rolls_back(self) -> None:
+        runner = DeletingRunner(self.root, raise_on=["plugin install"])
+        helper, status, work = self.make_helper("agy", runner, self.new_archive())
+        self.assertEqual(helper.run(), 1)
+        self.assertEqual(runner.subcommands()[-1], f"plugin install {work / 'backup'}")
+        data = json.loads(status.read_text())
+        self.assertEqual(data["state"], "failed")
+        self.assertIn("could not be run", data["message"])
+        self.assertIn("previous version was restored", data["message"])
+
     def test_claude_commands(self) -> None:
         runner = FakeRunner()
         helper, status, work = self.make_helper(
@@ -594,6 +642,9 @@ class TestStartUpdate(SelfUpdateTestBase):
         self.assertTrue(cmd[2].endswith("self_update_helper.py"))
         self.assertTrue(Path(cmd[2]).is_file())
         self.assertIn("--run-helper", cmd)
+        # Only Claude Code needs the MCP server's working directory; agy's is
+        # the plugin root, which the update deletes.
+        self.assertEqual("--cli-cwd" in cmd, HOST == "claude")
         if os.name != "nt":
             self.assertTrue(launched[0]["kwargs"]["start_new_session"])
         status = self_update.read_status(HOST, self.env)

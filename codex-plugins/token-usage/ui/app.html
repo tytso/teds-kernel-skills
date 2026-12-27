@@ -616,6 +616,10 @@
       font-size: 11px;
       color: var(--text-tertiary);
     }
+    .settings-desc.settings-error {
+      color: var(--text-danger);
+    }
+
     .settings-status {
       font-size: 11.5px;
       color: var(--text-info);
@@ -813,7 +817,7 @@
 
       var PROTOCOL_VERSION = "2026-01-26";
       var APP_NAME = "Token Usage";
-      var APP_VERSION = "1.0.0";
+      var APP_VERSION = "1.0.1";
       var TOOL_NAME = "get_conversation_token_usage";
       var TOOL_LEADERBOARD = "get_token_usage_leaderboard";
       var TOOL_GET_PREFS = "get_token_usage_preferences";
@@ -821,6 +825,9 @@
       var TOOL_CHECK_UPDATE = "check_token_usage_plugin_update";
       var TOOL_SELF_UPDATE = "update_token_usage_plugin";
       var UPDATE_POLL_MS = 2000;
+      // A host that loses the MCP server (agy's uninstall stops it) may never
+      // answer; give up on such requests instead of waiting forever.
+      var UPDATE_REQUEST_TIMEOUT_MS = 15000;
       var LIVE_POLL_MS = 5000;
       var LIVE_LIMIT_MS = 10 * 60 * 1000;
       var SESSION_FOOTER = "Completed responses only; the in-flight response is recorded after the turn finishes.";
@@ -920,10 +927,24 @@
         }
       }
 
-      function sendRequest(method, params) {
+      function sendRequest(method, params, timeoutMs) {
         var id = state.nextId++;
         return new Promise(function (resolve, reject) {
-          state.pending.set(id, { resolve: resolve, reject: reject });
+          var timer = 0;
+          function settle(fn) {
+            return function (value) {
+              if (timer) clearTimeout(timer);
+              fn(value);
+            };
+          }
+          state.pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
+          if (timeoutMs) {
+            timer = setTimeout(function () {
+              timer = 0;
+              state.pending.delete(id);
+              reject(new Error("No answer from the MCP server after " + Math.round(timeoutMs / 1000) + " s"));
+            }, timeoutMs);
+          }
           postToHost({
             jsonrpc: "2.0",
             id: id,
@@ -1195,6 +1216,9 @@
           desc = "Installed " + versionLabel(u.installed_version) + " is the latest version.";
         }
         info.appendChild(makeEl("div", "settings-desc", desc));
+        if (!running && last && last.state === "failed") {
+          info.appendChild(makeEl("div", "settings-desc settings-error", updateFailureText(last)));
+        }
         if (u && u.repo) {
           info.appendChild(makeEl("div", "settings-desc", "Source: github.com/" + u.repo + " (" + (u.ref || "main") + ")"));
         }
@@ -1243,6 +1267,10 @@
         return row;
       }
 
+      function updateFailureText(last) {
+        return "Last update failed: " + (last.message || "see the update log") + (last.log ? " (log: " + last.log + ")" : "");
+      }
+
       function applyUpdateReport(report) {
         state.update = report;
         var last = report && report.last_update;
@@ -1251,19 +1279,13 @@
           return;
         }
         stopUpdatePoll();
-        if (!state.updateWatching) {
-          if (last && last.state === "failed" && !state.updateMessage) {
-            state.updateMessage =
-              "Last update failed: " + (last.message || "see the update log") + (last.log ? " (log: " + last.log + ")" : "");
-          }
-          return;
-        }
+        if (!state.updateWatching) return;
         state.updateWatching = false;
         if (last && last.state === "succeeded") {
           state.updateMessage = last.message || "Update finished.";
         } else if (last && last.state === "failed") {
-          state.updateMessage =
-            "Update failed: " + (last.message || "see the update log") + (last.log ? " (log: " + last.log + ")" : "");
+          // buildUpdateRow shows the failure; drop the progress message.
+          state.updateMessage = "";
         }
       }
 
@@ -1271,7 +1293,7 @@
         if (!canCallTools()) return Promise.resolve();
         state.updateBusy = true;
         renderSettingsPanel();
-        return sendRequest("tools/call", { name: TOOL_CHECK_UPDATE, arguments: { force: Boolean(force) } }).then(function (res) {
+        return sendRequest("tools/call", { name: TOOL_CHECK_UPDATE, arguments: { force: Boolean(force) } }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
           state.updateBusy = false;
           var unwrapped = unwrapToolResult(res);
           if (unwrapped && !unwrapped.isError && unwrapped.structuredContent) {
@@ -1284,6 +1306,7 @@
             } else {
               stopUpdatePoll();
               state.updateWatching = false;
+              if (state.update) state.update.update_running = false;
               state.updateMessage = "Update check failed while polling status.";
             }
           } else {
@@ -1299,6 +1322,7 @@
             } else {
               stopUpdatePoll();
               state.updateWatching = false;
+              if (state.update) state.update.update_running = false;
               state.updateMessage =
                 "Lost contact with the MCP server. Start a new Codex session, then reopen Preferences to confirm the new version.";
             }
@@ -1328,7 +1352,7 @@
         state.updateBusy = true;
         state.updateMessage = "Starting update...";
         renderSettingsPanel();
-        sendRequest("tools/call", { name: TOOL_SELF_UPDATE, arguments: {} }).then(function (res) {
+        sendRequest("tools/call", { name: TOOL_SELF_UPDATE, arguments: {} }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
           state.updateBusy = false;
           state.updateConfirm = false;
           var unwrapped = unwrapToolResult(res);
@@ -1351,6 +1375,8 @@
           state.updateConfirm = false;
           state.updateMessage = "Update error: " + (err && err.message ? err.message : String(err));
           renderSettingsPanel();
+          // The update may have started anyway; the status shows whether it did.
+          checkForPluginUpdate(false);
         });
       }
 
@@ -2602,7 +2628,12 @@
         }
         renderSettingsPanel();
         if (state.prefsOpen) loadPreferences();
-        if (state.prefsOpen && !state.update && !state.updateBusy) checkForPluginUpdate(false);
+        if (state.prefsOpen && !state.updateBusy && !state.updatePollTimer) checkForPluginUpdate(false);
+      });
+      document.addEventListener("visibilitychange", function () {
+        if (document.visibilityState === "visible" && state.prefsOpen && !state.updateBusy && !state.updatePollTimer) {
+          checkForPluginUpdate(false);
+        }
       });
 
       elExpandBtn.addEventListener("click", function () {

@@ -614,10 +614,14 @@ def start_update(
             "--ref", ref,
             "--work-dir", str(work_dir),
             "--status-file", str(spath),
-            # Claude Code project/local-scope installs are resolved relative to
-        # the project directory, which is the MCP server's working directory.
-        "--cli-cwd", os.getcwd(),
         ]
+        if host == "claude":
+            # Claude Code project/local-scope installs are resolved relative to
+            # the project directory, which is the MCP server's working
+            # directory.  Other hosts start the server inside the plugin
+            # directory, which the update deletes, so their commands run from
+            # the work directory instead.
+            cmd += ["--cli-cwd", os.getcwd()]
         if details.get("marketplace"):
             cmd += ["--marketplace", str(details["marketplace"])]
         if details.get("scope"):
@@ -751,14 +755,22 @@ class _Helper:
     def cli(self, *cli_args: str, check: bool = True) -> "subprocess.CompletedProcess[str]":
         cmd = [self.args.cli, *cli_args]
         print("$ " + " ".join(cmd), flush=True)
-        proc = self.runner(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=COMMAND_TIMEOUT_SECONDS,
-            cwd=getattr(self.args, "cli_cwd", "") or None,
-        )
+        # Never default to the inherited working directory: for agy it is the
+        # plugin directory, which `plugin uninstall` deletes.
+        cwd = getattr(self.args, "cli_cwd", "") or self.args.work_dir
+        try:
+            proc = self.runner(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=COMMAND_TIMEOUT_SECONDS,
+                cwd=cwd,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            # Raise UpdateError so that a command that cannot even start
+            # still triggers the agy rollback.
+            raise UpdateError(f"`{' '.join(cmd[1:])}` could not be run: {exc}") from None
         if proc.stdout:
             print(proc.stdout.rstrip(), flush=True)
         if proc.stderr:
