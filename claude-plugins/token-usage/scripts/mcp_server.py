@@ -20,7 +20,7 @@ import self_update  # noqa: E402
 import token_usage  # noqa: E402
 
 SERVER_NAME = "token-usage"
-SERVER_VERSION = "1.3.4"
+SERVER_VERSION = "1.3.5"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 TOOL_NAME = "get_conversation_token_usage"
 LEADERBOARD_TOOL_NAME = "get_token_usage_leaderboard"
@@ -256,8 +256,11 @@ UPDATE_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
     "description": (
         "Change the token-usage plugin's preferences. statusline=true adds this "
         "plugin's status line to Claude Code's settings.json (saving any status line "
-        "it replaces); statusline=false removes it and restores the saved one. Use "
-        "only when the user asks to enable or disable the token-usage status line."
+        "it replaces); statusline=false removes it and restores the saved one. "
+        "panel_permissions=false removes the allow rules that let the panel call this "
+        "plugin's read-only tools without a permission prompt, and keeps them from "
+        "being added again; true adds them back. Use only when the user asks to "
+        "change one of these."
     ),
     "inputSchema": {
         "type": "object",
@@ -265,6 +268,13 @@ UPDATE_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
             "statusline": {
                 "type": "boolean",
                 "description": "Install (true) or remove (false) the token-usage status line.",
+            },
+            "panel_permissions": {
+                "type": "boolean",
+                "description": (
+                    "Add (true) or remove (false) the allow rules for the panel's "
+                    "read-only tools in Claude Code's settings.json."
+                ),
             },
             "format": PANEL_FORMAT_PROPERTY,
         },
@@ -673,6 +683,10 @@ def _handle_conversation_tool(params: Mapping[str, Any], arguments: Mapping[str,
     except (FileNotFoundError, ValueError, OSError) as exc:
         return _tool_error(str(exc))
 
+    notice = preferences.pop_panel_permissions_notice()
+    if notice:
+        report = dict(report, notices=[notice])
+
     if fmt == "artifact":
         rendered = token_usage.format_artifact(report)
     elif fmt == "json":
@@ -681,6 +695,8 @@ def _handle_conversation_tool(params: Mapping[str, Any], arguments: Mapping[str,
         rendered = token_usage.format_text(report)
     else:
         rendered = token_usage.format_markdown(report)
+    if notice and fmt != "json":
+        rendered = f"{rendered.rstrip()}\n\n_{notice}_" if fmt == "markdown" else f"{rendered.rstrip()}\n\n{notice}"
 
     return _report_result(params, rendered, report)
 
@@ -769,6 +785,7 @@ def _prefs_result(
     lines = [
         f"statusline: {prefs.get('statusline')}",
         f"settings.json: {prefs.get('statusline_settings_path')}",
+        f"panel_permissions: {prefs.get('panel_permissions')}",
         f"preferences file: {prefs.get('prefs_path')}",
     ]
     if note:
@@ -813,8 +830,23 @@ def _handle_update_prefs_tool(params: Mapping[str, Any], arguments: Mapping[str,
     except (ValueError, OSError) as exc:
         return _tool_error(str(exc))
     sync = result.pop("statusline_sync", None) or {}
-    if sync.get("error"):
-        return _tool_error(f"Could not update {sync.get('settings_path')}: {sync['error']}")
+    panel_sync = result.pop("panel_permissions_sync", None) or {}
+    for failed in (sync, panel_sync):
+        if failed.get("error"):
+            return _tool_error(f"Could not update {failed.get('settings_path')}: {failed['error']}")
+    notes = []
+    if panel_sync:
+        if panel_sync.get("enabled"):
+            notes.append(
+                f"Allow rules for the panel's read-only tools are in {panel_sync.get('settings_path')}."
+                + (f" Not added because of your deny or ask rules: {', '.join(panel_sync['skipped'])}."
+                   if panel_sync.get("skipped") else "")
+            )
+        else:
+            notes.append(
+                f"Removed the panel's allow rules from {panel_sync.get('settings_path')}; "
+                "the panel will ask for permission again, and the rules will not be re-added on update."
+            )
     note = None
     if sync:
         if sync.get("enabled"):
@@ -829,7 +861,9 @@ def _handle_update_prefs_tool(params: Mapping[str, Any], arguments: Mapping[str,
             note = f"Token-usage status line removed from {sync.get('settings_path')}."
         else:
             note = "The token-usage status line was not installed; nothing changed."
-    return _prefs_result(params, result, fmt, note)
+    if note:
+        notes.insert(0, note)
+    return _prefs_result(params, result, fmt, " ".join(notes) or None)
 
 
 def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
@@ -942,6 +976,12 @@ def _write_message(response: Dict[str, Any]) -> None:
 
 
 def main() -> int:
+    try:
+        sync = preferences.ensure_panel_permissions(SERVER_VERSION)
+    except OSError as exc:
+        sync = {"error": str(exc)}
+    if sync and sync.get("error"):
+        print(f"[token-usage mcp] could not add panel permission rules: {sync['error']}", file=sys.stderr)
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:

@@ -5,6 +5,16 @@ Claude Code plugins cannot install a status line themselves, so enabling it
 means writing a `statusLine` entry to the user's Claude Code settings file.
 This module does that on request only, keeps every other setting, and saves
 any status line it replaces so that disabling restores it.
+
+Claude Desktop asks for permission, with only "Allow once", every time the
+panel calls one of this plugin's tools: each refresh, each live-update poll,
+and opening Preferences. Allow rules in settings.json stop that. Plugins
+cannot declare them, so the MCP server adds rules for the plugin's read-only
+tools when it first starts after an install or update
+(`ensure_panel_permissions`), and the next report announces it. The
+`panel_permissions` preference removes them, and once it is off they are
+not added again. The tools that change settings or install updates are
+left to prompt.
 """
 
 from __future__ import annotations
@@ -13,14 +23,35 @@ import json
 import os
 import shlex
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Iterator, List, Mapping, Optional
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 DEFAULT_PREFERENCES: Dict[str, Any] = {
     "statusline": False,
+    "panel_permissions": True,
 }
 ALLOWED_PREF_KEYS = frozenset(DEFAULT_PREFERENCES.keys())
 PREVIOUS_STATUSLINE_META_KEY = "_previous_statusline"
+PANEL_PERMISSIONS_VERSION_KEY = "_panel_permissions_version"
+PANEL_PERMISSIONS_NOTICE_KEY = "_panel_permissions_notice"
+# Claude Code names a plugin's MCP tools mcp__plugin_<plugin>_<server>__<tool>.
+MCP_TOOL_PREFIX = "mcp__plugin_token-usage_token-usage-mcp__"
+PANEL_PERMISSION_RULES = tuple(
+    MCP_TOOL_PREFIX + tool
+    for tool in (
+        "get_conversation_token_usage",
+        "get_token_usage_leaderboard",
+        "get_token_usage_preferences",
+        "check_token_usage_plugin_update",
+    )
+)
+LOCK_FILENAME = ".settings.lock"
 PREFS_FILENAME = "preferences.json"
 DEFAULT_PLUGIN_DATA_SUBPATH = Path(".claude") / "plugins" / "data" / "token-usage-teds-token-usage"
 MAX_SETTINGS_BYTES = 4 * 1024 * 1024
@@ -291,6 +322,143 @@ def sync_claude_statusline(
         return result
 
 
+def _rule_list(raw: Mapping[str, Any], key: str) -> List[Any]:
+    perms = raw.get("permissions")
+    rules = perms.get(key) if isinstance(perms, Mapping) else None
+    return list(rules) if isinstance(rules, list) else []
+
+
+def _blocked_rules(raw: Mapping[str, Any]) -> List[str]:
+    """Rules the user has put under deny or ask, which an allow must not override."""
+    blocked = set(_rule_list(raw, "deny")) | set(_rule_list(raw, "ask"))
+    server = MCP_TOOL_PREFIX.rstrip("_")
+    if server in blocked or MCP_TOOL_PREFIX + "*" in blocked:
+        return list(PANEL_PERMISSION_RULES)
+    return [rule for rule in PANEL_PERMISSION_RULES if rule in blocked]
+
+
+def _read_panel_permissions_state(settings_path: Path) -> Optional[bool]:
+    try:
+        raw = _read_settings(settings_path)
+    except (OSError, ValueError):
+        return None
+    allow = set(_rule_list(raw or {}, "allow"))
+    return all(rule in allow for rule in PANEL_PERMISSION_RULES)
+
+
+def sync_panel_permissions(enabled: bool, env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """Add or remove the allow rules for the panel's read-only tools."""
+    environ = env if env is not None else os.environ
+    settings_path = get_claude_settings_path(env=environ)
+    result: Dict[str, Any] = {
+        "synced": False,
+        "changed": False,
+        "settings_path": str(settings_path),
+        "enabled": bool(enabled),
+        "added": [],
+        "removed": [],
+        "skipped": [],
+        "error": None,
+    }
+    try:
+        raw = _read_settings(settings_path)
+        existing_mode = (settings_path.stat().st_mode & 0o777) if raw is not None else 0o600
+        raw = raw if raw is not None else {}
+        perms = raw.get("permissions")
+        if perms is not None and not isinstance(perms, dict):
+            raise ValueError(f"permissions in {settings_path} must be a JSON object")
+        allow = _rule_list(raw, "allow")
+        if enabled:
+            result["skipped"] = _blocked_rules(raw)
+            result["added"] = [
+                rule for rule in PANEL_PERMISSION_RULES if rule not in allow and rule not in result["skipped"]
+            ]
+            new_allow = allow + result["added"]
+        else:
+            result["removed"] = [rule for rule in allow if rule in PANEL_PERMISSION_RULES]
+            new_allow = [rule for rule in allow if rule not in PANEL_PERMISSION_RULES]
+        if result["added"] or result["removed"]:
+            perms = dict(perms or {})
+            perms["allow"] = new_allow
+            raw["permissions"] = perms
+            _atomic_write_json(settings_path, raw, file_mode=existing_mode)
+            result["changed"] = True
+        result["synced"] = True
+    except (OSError, ValueError) as exc:
+        result["error"] = str(exc)
+    return result
+
+
+@contextmanager
+def _settings_lock(env: Optional[Mapping[str, str]] = None) -> Iterator[None]:
+    """Serialize read-modify-write cycles: Claude Code may start several servers at once."""
+    if fcntl is None:
+        yield
+        return
+    lock_path = get_plugin_data_dir(env=env) / LOCK_FILENAME
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def panel_permissions_notice_text(notice: Mapping[str, Any]) -> str:
+    return (
+        "Note: token-usage added allow rules for its read-only tools to "
+        f"{notice.get('settings_path')}, so its panel can refresh without asking for "
+        "permission each time. To remove them, turn off \"Panel without permission "
+        "prompts\" in the panel's Preferences, or ask to set the panel_permissions "
+        "preference to false."
+    )
+
+
+def ensure_panel_permissions(version: str, env: Optional[Mapping[str, str]] = None) -> Optional[Dict[str, Any]]:
+    """Add the panel's allow rules once per installed version, unless turned off.
+
+    Returns the sync result when this call checked the settings, else None.
+    """
+    environ = env if env is not None else os.environ
+    if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
+        return None
+    prefs_path = get_preferences_path(env=environ)
+    with _settings_lock(env=environ):
+        stored = _read_stored(prefs_path)
+        if stored.get("panel_permissions") is False or stored.get(PANEL_PERMISSIONS_VERSION_KEY) == version:
+            return None
+        sync = sync_panel_permissions(True, env=environ)
+        if sync.get("error"):
+            return sync
+        stored[PANEL_PERMISSIONS_VERSION_KEY] = version
+        if sync["added"]:
+            stored[PANEL_PERMISSIONS_NOTICE_KEY] = {
+                "settings_path": sync["settings_path"],
+                "added": sync["added"],
+            }
+        _atomic_write_json(prefs_path, stored, file_mode=0o600, restrict_parent_dir=True)
+        return sync
+
+
+def pop_panel_permissions_notice(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Return the pending announcement once, then forget it."""
+    environ = env if env is not None else os.environ
+    prefs_path = get_preferences_path(env=environ)
+    if PANEL_PERMISSIONS_NOTICE_KEY not in _read_stored(prefs_path):
+        return None
+    with _settings_lock(env=environ):
+        stored = _read_stored(prefs_path)
+        notice = stored.pop(PANEL_PERMISSIONS_NOTICE_KEY, None)
+        if not isinstance(notice, Mapping):
+            return None
+        try:
+            _atomic_write_json(prefs_path, stored, file_mode=0o600, restrict_parent_dir=True)
+        except OSError:
+            return None
+    return panel_permissions_notice_text(notice)
+
+
 def _read_stored(prefs_path: Path) -> Dict[str, Any]:
     try:
         if prefs_path.is_symlink() or not prefs_path.is_file():
@@ -320,6 +488,9 @@ def load_preferences(
     # The settings file is the source of truth: the user may have edited it.
     if sl_state["enabled_on_disk"] is not None:
         effective["statusline"] = bool(sl_state["enabled_on_disk"])
+    panel_on_disk = _read_panel_permissions_state(settings_path)
+    if panel_on_disk is not None:
+        effective["panel_permissions"] = panel_on_disk
 
     return {
         "statusline": bool(effective["statusline"]),
@@ -332,6 +503,8 @@ def load_preferences(
         "statusline_command_on_disk": sl_state["command_on_disk"],
         "statusline_writable": _is_path_writable(settings_path),
         "previous_statusline_saved": isinstance(stored.get(PREVIOUS_STATUSLINE_META_KEY), Mapping),
+        "panel_permissions": bool(effective["panel_permissions"]),
+        "panel_permission_rules": list(PANEL_PERMISSION_RULES),
         "writes_disabled": env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ),
     }
 
@@ -356,10 +529,23 @@ def save_preferences(
     parsed_updates = {key: parse_bool_value(val) for key, val in updates.items()}
 
     prefs_path = get_preferences_path(env=environ)
+    with _settings_lock(env=environ):
+        return _save_preferences_locked(parsed_updates, prefs_path, environ, plugin_root)
+
+
+def _save_preferences_locked(
+    parsed_updates: Mapping[str, bool],
+    prefs_path: Path,
+    environ: Mapping[str, str],
+    plugin_root: Optional[Path],
+) -> Dict[str, Any]:
     stored = _read_stored(prefs_path)
     current: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
     for key in ALLOWED_PREF_KEYS:
         if isinstance(stored.get(key), bool):
+            current[key] = stored[key]
+    for key in (PANEL_PERMISSIONS_VERSION_KEY, PANEL_PERMISSIONS_NOTICE_KEY):
+        if key in stored:
             current[key] = stored[key]
     prev = stored.get(PREVIOUS_STATUSLINE_META_KEY)
     previous_statusline: Optional[Dict[str, Any]] = dict(prev) if isinstance(prev, Mapping) else None
@@ -382,10 +568,19 @@ def save_preferences(
             # Keep the stored preference in step with what is on disk.
             current["statusline"] = not current["statusline"]
 
+    panel_sync: Optional[Dict[str, Any]] = None
+    if "panel_permissions" in parsed_updates:
+        panel_sync = sync_panel_permissions(current["panel_permissions"], env=environ)
+        if not panel_sync.get("synced"):
+            current["panel_permissions"] = not current["panel_permissions"]
+        # The user has decided; there is nothing left to announce.
+        current.pop(PANEL_PERMISSIONS_NOTICE_KEY, None)
+
     if previous_statusline is not None:
         current[PREVIOUS_STATUSLINE_META_KEY] = previous_statusline
     _atomic_write_json(prefs_path, current, file_mode=0o600, restrict_parent_dir=True)
 
     result = load_preferences(env=environ, plugin_root=plugin_root)
     result["statusline_sync"] = statusline_sync
+    result["panel_permissions_sync"] = panel_sync
     return result

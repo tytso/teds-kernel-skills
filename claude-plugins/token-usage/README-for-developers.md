@@ -136,8 +136,9 @@ the status line entry in your settings.
     and `format` *(as above)*.
 
 - **`get_token_usage_preferences`** / **`update_token_usage_preferences`**
-  *(`statusline`: boolean)*: Inspect or change the plugin's preferences. The
-  update tool installs or removes the status line. The skill does not
+  *(`statusline`, `panel_permissions`: boolean; `format`: `text` or `json`)*:
+  Inspect or change the plugin's preferences. The update tool installs or
+  removes the status line and the panel's allow rules. The skill does not
   pre-approve it, so Claude Code asks before it runs.
 
 The leaderboard response includes Active Days / Streak / Peak Day figures, a
@@ -254,6 +255,20 @@ the plugin saves it in its `preferences.json`, and disabling restores it.
 Disabling never removes a status line the plugin did not add.
 `settings.json` is rewritten with 2-space indentation. Set
 `TOKEN_USAGE_DISABLE_PREFS_WRITE=1` to block these writes.
+
+### Panel permission rules
+
+Claude Desktop prompts, with only "Allow once", for every tool call the panel
+makes. A plugin cannot declare allow rules, so the MCP server adds
+`permissions.allow` entries for `get_conversation_token_usage`,
+`get_token_usage_leaderboard`, `get_token_usage_preferences` and
+`check_token_usage_plugin_update` when it starts. It does this once per
+version (recorded in `preferences.json`), skips rules the user lists under
+`deny` or `ask`, and takes a lock in the plugin data directory because Claude
+Code may start several servers at once. The next conversation report carries
+a one-time notice (`notices` in the JSON, a closing line in text). The
+`panel_permissions` preference removes the rules and stops them being added
+again. `TOKEN_USAGE_DISABLE_PREFS_WRITE=1` blocks it too.
 
 Manual entry (when testing from a checkout, point to your checkout's
 `scripts/statusline.py`):

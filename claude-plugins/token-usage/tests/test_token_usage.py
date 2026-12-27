@@ -997,6 +997,75 @@ class TestPanelUi(unittest.TestCase):
         self.assertNotIn('window.parent.postMessage(payload, "*")', html)
 
 
+class TestPanelPermissions(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.settings = self.tmp / "claude" / "settings.json"
+        self.env = {
+            "HOME": str(self.tmp),
+            "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"),
+            "CLAUDE_PLUGIN_DATA": str(self.tmp / "data"),
+        }
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _allow(self) -> list:
+        return json.loads(self.settings.read_text(encoding="utf-8"))["permissions"]["allow"]
+
+    def test_added_once_per_version_and_announced_once(self) -> None:
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text(json.dumps({"model": "opus", "permissions": {"allow": ["Bash(ls:*)"]}}))
+        sync = preferences.ensure_panel_permissions("1.0.0", env=self.env)
+        self.assertEqual(sync["added"], list(preferences.PANEL_PERMISSION_RULES))
+        self.assertEqual(self._allow(), ["Bash(ls:*)"] + list(preferences.PANEL_PERMISSION_RULES))
+        self.assertEqual(json.loads(self.settings.read_text())["model"], "opus")
+        self.assertTrue(preferences.load_preferences(env=self.env)["panel_permissions"])
+        # Same version: settings are not checked again, even if the user edits them.
+        self.settings.write_text(json.dumps({"permissions": {"allow": []}}))
+        self.assertIsNone(preferences.ensure_panel_permissions("1.0.0", env=self.env))
+        notice = preferences.pop_panel_permissions_notice(env=self.env)
+        self.assertIn(str(self.settings), notice)
+        self.assertIsNone(preferences.pop_panel_permissions_notice(env=self.env))
+        # A new version restores them.
+        self.assertTrue(preferences.ensure_panel_permissions("1.0.1", env=self.env)["added"])
+
+    def test_turning_off_removes_rules_and_sticks(self) -> None:
+        preferences.ensure_panel_permissions("1.0.0", env=self.env)
+        res = preferences.save_preferences({"panel_permissions": False}, env=self.env)
+        self.assertFalse(res["panel_permissions"])
+        self.assertEqual(self._allow(), [])
+        self.assertIsNone(preferences.pop_panel_permissions_notice(env=self.env))
+        self.assertIsNone(preferences.ensure_panel_permissions("2.0.0", env=self.env))
+        self.assertEqual(self._allow(), [])
+        res = preferences.save_preferences({"panel_permissions": True}, env=self.env)
+        self.assertTrue(res["panel_permissions"])
+        self.assertEqual(self._allow(), list(preferences.PANEL_PERMISSION_RULES))
+
+    def test_respects_deny_and_ask_and_write_block(self) -> None:
+        self.settings.parent.mkdir(parents=True)
+        denied = preferences.PANEL_PERMISSION_RULES[0]
+        self.settings.write_text(json.dumps({"permissions": {"deny": [denied]}}))
+        sync = preferences.ensure_panel_permissions("1.0.0", env=self.env)
+        self.assertEqual(sync["skipped"], [denied])
+        self.assertNotIn(denied, self._allow())
+        self.settings.write_text(json.dumps({"permissions": {"ask": ["mcp__plugin_token-usage_token-usage-mcp"]}}))
+        self.assertEqual(preferences.ensure_panel_permissions("1.0.1", env=self.env)["added"], [])
+        blocked = dict(self.env, TOKEN_USAGE_DISABLE_PREFS_WRITE="1")
+        self.assertIsNone(preferences.ensure_panel_permissions("1.0.2", env=blocked))
+
+    def test_report_carries_notice(self) -> None:
+        cfg = self.tmp / "claude"
+        _write_claude_transcript(cfg, "-p", SID_A, [_assistant_line("m1", "2026-12-24T10:00:00Z", 9)])
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            preferences.ensure_panel_permissions("1.0.0")
+            res = _mcp_call(mcp_server.TOOL_NAME, {"conversation_id": SID_A, "include_quota": False, "format": "json"})
+            self.assertEqual(len(json.loads(res["content"][0]["text"])["notices"]), 1)
+            res = _mcp_call(mcp_server.TOOL_NAME, {"conversation_id": SID_A, "include_quota": False})
+            self.assertNotIn("allow rules", res["content"][0]["text"])
+
+
 class TestMcpLeaderboardAndPreferences(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

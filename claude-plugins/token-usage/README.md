@@ -41,6 +41,9 @@ quota remains — right inside Claude Code.
     choose — handy for Remote Control users on the web.
 - **Customizable preferences**: Turn the status line on or off from the **⚙**
   menu in the panel, or by asking in chat.
+- **No permission prompts from the panel**: The plugin lets its panel call its
+  read-only tools without asking each time. See
+  [Panel permissions](#panel-permissions).
 - **Zero extra dependencies**: Uses standard Python 3 (3.9+) only — nothing
   extra to install.
 
@@ -157,6 +160,20 @@ If another command already uses the short name, use `/token-usage:token-usage`.
 Open the **⚙** menu in the panel — or simply ask Claude in chat — to turn the
 Claude Code status line on or off. Claude Code asks you to approve the change
 before your settings are modified.
+
+#### Panel permissions
+
+Claude Desktop asks for permission each time the panel calls one of the
+plugin's tools: on every refresh, every live update, and when you open
+Preferences. To stop that, the plugin adds allow rules for its four read-only
+tools to your Claude Code `settings.json` the first time it starts after you
+install or update it, and the next report tells you it did. It does not add a
+rule you have listed under `deny` or `ask`. Changing preferences and installing
+updates still ask.
+
+To remove the rules, turn off **Panel without permission prompts** in the
+**⚙** menu, or ask Claude to "turn off the token-usage panel permissions".
+Once it is off, updates do not add the rules again.
 
 ### 3. Optional Live Status Line
 

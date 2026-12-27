@@ -141,6 +141,15 @@ line:
 3. Tell the user which settings file changed, and that the status line appears
    on its next refresh or in a new session.
 
+## Panel permission rules
+
+The plugin adds allow rules to the user's Claude Code `settings.json` so its
+panel can call its read-only tools without a permission prompt. Only when the
+user asks to remove, restore, or check them, call
+`update_token_usage_preferences` with `panel_permissions: false` (or `true`),
+or `get_token_usage_preferences` to check, then tell the user which settings
+file changed. Once turned off, updates do not add them again.
+
 ## Plugin updates
 
 Only when the user asks whether a newer token-usage version exists, or asks to
