@@ -203,8 +203,10 @@ instructions to the context of every conversation, and every line of
 
 ## 10. Monitor Your Usage with the Token Usage Plugin
 
-Use `/token-usage` (or the **Token Usage** panel and the Claude Code status
-line) to build intuition for what consumes your quota:
+The [token-usage plugin](https://github.com/tytso/claude-token-usage)
+can help you build intuition for what consumes your quota or increases
+your token spend.  Use `/token-usage` (or the **Token Usage** panel and
+the Claude Code status line) to monitor your usage:
 
 - **Context Window Bar**: Watch how quickly context grows during a conversation;
   treat 60–80% as a cue to `/compact` or start a fresh conversation.
@@ -216,6 +218,11 @@ line) to build intuition for what consumes your quota:
   runs).
 - **5-Hour & Weekly Quota**: Check your remaining quota and reset timers before
   kicking off large multi-step tasks.
+
+If you also use other coding harnesses, the token-usage plugin is also
+available for [Antigravity](https://github.com/tytso/agy-token-usage)
+and [Codex](https://github.com/tytso/codex-token-usage) in addition to
+[Claude Code](https://github.com/tytso/claude-token-usage).
 
 ---
 

@@ -194,8 +194,10 @@ every thread, and every line of `AGENTS.md` adds to your baseline token cost.
 
 ## 10. Monitor Your Usage with the Token Usage Plugin
 
-Use `$token-usage` (or the Codex TUI status line) to build intuition for what
-uses up your limits:
+The [token-usage plugin](https://github.com/tytso/codex-token-usage)
+can help you build intuition for what uses up your limits or increases
+your token spend.  Use `$token-usage` (or the Codex TUI status line) to
+monitor your usage:
 
 - **Context Window**: Watch how quickly context grows during a thread; treat
   60–80% as a cue to `/compact` or start a fresh thread.
@@ -206,6 +208,11 @@ uses up your limits:
   spot patterns (such as long uncompacted threads or heavy subagent runs).
 - **5-Hour & Weekly Limits**: Check your remaining limits and reset timers
   before kicking off large multi-step tasks.
+
+If you also use other coding harnesses, the token-usage plugin is also
+available for [Antigravity](https://github.com/tytso/agy-token-usage)
+and [Claude Code](https://github.com/tytso/claude-token-usage) in addition
+to [Codex](https://github.com/tytso/codex-token-usage).
 
 ---
 
