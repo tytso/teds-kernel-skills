@@ -295,9 +295,10 @@ The quota percentages *do* include all of these, because quota is per account.
     call and costs no tokens.
   - **Updates**: Opening ⚙ Preferences, or asking whether an update is
     available, fetches the plugin's published `plugin.json` from GitHub
-    (`raw.githubusercontent.com`), at most once every 15 minutes. The request
-    sends no usage data. Installing an update runs `claude plugin` commands,
-    which download from the marketplace you installed from.
+    (`raw.githubusercontent.com`), the first time Claude Code is
+    started. and then at most once a day.  The request sends no usage
+    data.  Installing an update runs `claude plugin` commands, which
+	download from the marketplace you installed from.
 
 ---
 

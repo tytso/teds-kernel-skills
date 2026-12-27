@@ -24,7 +24,7 @@ import self_update  # noqa: E402
 import token_usage  # noqa: E402
 
 SERVER_NAME = "token-usage"
-SERVER_VERSION = "1.4.6"
+SERVER_VERSION = "1.4.7"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 TOOL_NAME = "get_conversation_token_usage"
 LEADERBOARD_TOOL_NAME = "get_token_usage_leaderboard"
@@ -311,7 +311,7 @@ CHECK_UPDATE_TOOL_DEFINITION: Dict[str, Any] = {
         "Check GitHub (tytso/agy-token-usage) for a newer version of the token-usage "
         "plugin. Returns the installed and latest versions, whether an update is "
         "available, whether this copy can be updated automatically, and the status "
-        "of the most recent update run. Results are cached for 15 minutes unless "
+        "of the most recent update run. Results are cached for a day unless "
         "force is true."
     ),
     "inputSchema": {
@@ -319,7 +319,7 @@ CHECK_UPDATE_TOOL_DEFINITION: Dict[str, Any] = {
         "properties": {
             "force": {
                 "type": "boolean",
-                "description": "Bypass the 15-minute cache and query GitHub again (default: false).",
+                "description": "Bypass the one-day cache and query GitHub again (default: false).",
                 "default": False,
             },
         },

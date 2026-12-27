@@ -122,7 +122,7 @@ below); the panel calls it whenever ⚙ Preferences is open.
 
 - **`check_token_usage_plugin_update`** *(read-only, network)*
   - Fetches `.codex-plugin/plugin.json` from `raw.githubusercontent.com/tytso/codex-token-usage/main`
-    and compares its `version` with the installed one (cached for 15 minutes;
+    and compares its `version` with the installed one (cached for a day;
     `force: true` bypasses the cache). Also reports `can_update` /
     `cannot_update_reason` and `last_update`, the status of the latest update run.
   - Publish an update by bumping `version` in `.codex-plugin/plugin.json` (and

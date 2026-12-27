@@ -212,9 +212,9 @@ appropriate command-line options.
     remaining quota using Antigravity's own sign-in.
   - **Updates**: Opening ⚙ Preferences, or asking whether an update is
     available, fetches the plugin's published `plugin.json` from GitHub
-    (`raw.githubusercontent.com`), at most once every 15 minutes. The request
-    sends no usage data. Installing an update downloads the new version from
-    GitHub.
+    (`raw.githubusercontent.com`), the first time Antigravity is
+    started, and then at most once a day.  The request sends no usage
+    data. Installing an update downloads the new version from GitHub.
 
 ---
 

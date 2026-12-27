@@ -63,7 +63,10 @@ except ImportError:  # pragma: no cover - Windows
 
 PLUGIN_NAME = "token-usage"
 DEFAULT_REF = "main"
-CHECK_CACHE_TTL_SECONDS = 15 * 60
+# A version check reaches GitHub at most once a day per MCP server process.
+# The cache lives in memory, so each harness start checks afresh, and the
+# panel's Check button (force=True) bypasses it.
+CHECK_CACHE_TTL_SECONDS = 24 * 60 * 60
 HTTP_TIMEOUT_SECONDS = 15
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
