@@ -41,6 +41,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gzip
+import http.client
 import io
 import json
 import os
@@ -52,7 +54,9 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
@@ -70,12 +74,16 @@ CHECK_CACHE_TTL_SECONDS = 24 * 60 * 60
 HTTP_TIMEOUT_SECONDS = 15
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+# Limits on the unpacked archive, so a small download cannot fill the disk.
+MAX_EXTRACTED_BYTES = 128 * 1024 * 1024
+MAX_EXTRACTED_FILES = 1000
 MAX_LOG_BYTES = 1024 * 1024
 COMMAND_TIMEOUT_SECONDS = 300
 STALE_RUNNING_SECONDS = 30 * 60
 STARTUP_GRACE_SECONDS = 60
 
 _REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_REF_RE = re.compile(r"[A-Za-z0-9._/-]{1,128}")
 
 HOSTS: Dict[str, Dict[str, Any]] = {
     "agy": {
@@ -177,13 +185,27 @@ def normalize_repo(raw: str) -> str:
     return f"{parts[0]}/{parts[1]}"
 
 
+def normalize_ref(raw: str) -> str:
+    """Validate a branch or tag name, which is placed directly in GitHub URLs."""
+    if (
+        not _REF_RE.fullmatch(raw)
+        or ".." in raw
+        or "//" in raw
+        or raw[0] in "/."
+        or raw[-1] in "/."
+        or raw.endswith(".lock")
+    ):
+        raise ValueError(f"Invalid git ref {raw!r}; expected a branch or tag name.")
+    return raw
+
+
 def update_source(host: str, env: Optional[Mapping[str, str]] = None) -> Tuple[str, str]:
     """Return (owner/repo, git ref) to update from, honouring env overrides."""
     environ = _env(env)
     cfg = _host_config(host)
     raw_repo = _env_str(environ, "TOKEN_USAGE_UPDATE_REPO") or cfg["repo"]
     repo = normalize_repo(raw_repo)
-    ref = _env_str(environ, "TOKEN_USAGE_UPDATE_REF") or DEFAULT_REF
+    ref = normalize_ref(_env_str(environ, "TOKEN_USAGE_UPDATE_REF") or DEFAULT_REF)
     return repo, ref
 
 
@@ -698,17 +720,63 @@ class UpdateError(Exception):
     pass
 
 
+class _BoundedGzipReader:
+    """Decompress an archive, failing once it exceeds MAX_EXTRACTED_BYTES.
+
+    Counting every decompressed byte also covers tar headers, which tarfile
+    reads into memory before it returns the member they describe.
+    """
+
+    def __init__(self, archive: bytes):
+        self._gz = gzip.GzipFile(fileobj=io.BytesIO(archive))
+        self._total = 0
+
+    def read(self, size: int = -1) -> bytes:
+        try:
+            data = self._gz.read(size)
+        except (EOFError, zlib.error) as exc:
+            raise UpdateError(f"The archive is damaged: {exc}") from None
+        self._total += len(data)
+        if self._total > MAX_EXTRACTED_BYTES:
+            raise UpdateError(f"Archive expands to more than {MAX_EXTRACTED_BYTES} bytes")
+        return data
+
+
+def _open_local(req: urllib.request.Request, timeout: int) -> Any:
+    """Open a request to this machine, never through a configured proxy."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout)
+
+
+def _is_loopback_address(address: str) -> bool:
+    """Return True for exactly host:port, where host is this machine."""
+    try:
+        parts = urllib.parse.urlsplit(f"http://{address}")
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.netloc == address
+        and "@" not in address
+        and parts.hostname in ("localhost", "127.0.0.1", "::1")
+        and bool(port)
+    )
+
+
 def safe_extract(archive: bytes, dest: Path) -> Path:
     """Extract a GitHub tarball safely; return its single top-level directory.
 
     Only regular files and directories are extracted: links, devices and
-    paths that are absolute or contain '..' are rejected.
+    paths that are absolute or contain '..' are rejected, as are archives
+    that unpack to too many bytes or entries.
     """
     dest = Path(dest).resolve()
     dest.mkdir(parents=True, exist_ok=True)
     tops = set()
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
-        for member in tar.getmembers():
+    # Stream the archive: getmembers() would unpack all of it before any check.
+    with tarfile.open(fileobj=_BoundedGzipReader(archive), mode="r|") as tar:
+        for count, member in enumerate(tar, start=1):
+            if count > MAX_EXTRACTED_FILES:
+                raise UpdateError(f"Archive has more than {MAX_EXTRACTED_FILES} entries")
             name = member.name
             parts = Path(name).parts
             if name.startswith(("/", "\\")) or ".." in parts or (parts and ":" in parts[0]):
@@ -802,7 +870,7 @@ class _Helper:
         installed = parse_version(read_local_manifest("agy", root).get("version"))
 
         self.stage("downloading", f"Downloading {args.repo}@{args.ref} from GitHub...")
-        archive = self.fetch(archive_url(args.repo, args.ref), MAX_ARCHIVE_BYTES)
+        archive = self.fetch(archive_url(args.repo, normalize_ref(args.ref)), MAX_ARCHIVE_BYTES)
         new_root = safe_extract(archive, work / "new")
         new_manifest = read_local_manifest("agy", new_root)
         if new_manifest.get("name") != PLUGIN_NAME:
@@ -855,8 +923,7 @@ class _Helper:
     def _refresh_agy_mcp(self) -> bool:
         token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
         address = os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "localhost:5387"
-        host_part = address.rsplit(":", 1)[0]
-        if not token or host_part not in ("localhost", "127.0.0.1", "[::1]"):
+        if not token or not _is_loopback_address(address):
             return False
         url = f"http://{address}/exa.language_server_pb.LanguageServerService/RefreshMcpServers"
         req = urllib.request.Request(
@@ -866,9 +933,9 @@ class _Helper:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=10):  # noqa: S310 - localhost only
+            with _open_local(req, timeout=10):
                 return True
-        except (urllib.error.URLError, OSError):
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
             return False
 
     # -- Claude Code -------------------------------------------------------
@@ -908,7 +975,7 @@ class _Helper:
         try:
             {"agy": self.run_agy, "claude": self.run_claude, "codex": self.run_codex}[self.args.host]()
             return 0
-        except (UpdateError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError, urllib.error.URLError) as exc:
+        except (UpdateError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError, urllib.error.URLError, http.client.HTTPException) as exc:
             self.finish("failed", str(exc))
             return 1
         finally:

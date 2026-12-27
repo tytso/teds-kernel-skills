@@ -244,7 +244,10 @@ def render_for_state(
     if isinstance(thread_id, str) and thread_id.strip():
         try:
             report = token_usage.analyze_conversation(
-                conversation_id=thread_id.strip(), include_quota=False, env=env
+                conversation_id=thread_id.strip(),
+                include_quota=False,
+                env=env,
+                include_breakdown=False,
             )
         except (FileNotFoundError, ValueError, OSError):
             report = None

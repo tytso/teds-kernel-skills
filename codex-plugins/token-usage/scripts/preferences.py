@@ -16,13 +16,30 @@ import json
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 DEFAULT_PREFERENCES: Dict[str, Any] = {
     "statusline": False,
+    "prompt_titles": True,
+}
+DEFAULT_PROMPT_EXCERPT_POLICY: Dict[str, Any] = {
+    "enabled": False,
+    "scope": "none",
+    "conversation_id": None,
+    "transcript_root": None,
+    "visibility": "none",
+    "allow_export": False,
 }
 ALLOWED_PREF_KEYS = frozenset(DEFAULT_PREFERENCES.keys())
+SECURITY_SETTING_KEYS = frozenset({"prompt_excerpt_policy"})
+LOCK_FILENAME = ".settings.lock"
 PREVIOUS_STATUSLINE_META_KEY = "_previous_statusline"
 PREFS_FILENAME = "preferences.json"
 DEFAULT_PLUGIN_DATA_SUBPATH = Path(".codex") / "plugins" / "data" / "token-usage"
@@ -34,6 +51,9 @@ MAX_SETTINGS_BYTES = 4 * 1024 * 1024
 
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on", "y"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "off", "n"})
+_EXCERPT_POLICY_KEYS = frozenset(DEFAULT_PROMPT_EXCERPT_POLICY.keys())
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 
 
 def parse_bool_value(value: Any) -> bool:
@@ -49,6 +69,92 @@ def parse_bool_value(value: Any) -> bool:
         if norm in _FALSE_STRINGS:
             return False
     raise ValueError(f"Expected boolean value (true/false), got {value!r}")
+
+
+def validate_prompt_excerpt_policy(value: Any) -> Dict[str, Any]:
+    """Validate and normalize a prompt_excerpt_policy object."""
+    if not isinstance(value, Mapping):
+        raise ValueError("prompt_excerpt_policy must be a JSON object.")
+    unknown = sorted(set(value.keys()) - _EXCERPT_POLICY_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown prompt_excerpt_policy field(s): {', '.join(unknown)}")
+    enabled = parse_bool_value(value.get("enabled", False))
+    if not enabled:
+        return dict(DEFAULT_PROMPT_EXCERPT_POLICY)
+
+    scope = value.get("scope")
+    if not isinstance(scope, str) or scope not in ("conversation", "all_local"):
+        raise ValueError("prompt_excerpt_policy.scope must be 'conversation' or 'all_local' when enabled.")
+
+    visibility = value.get("visibility")
+    if not isinstance(visibility, str) or visibility not in ("model", "app_only"):
+        raise ValueError("prompt_excerpt_policy.visibility must be 'model' or 'app_only' when enabled.")
+
+    cid = value.get("conversation_id")
+    if scope == "conversation":
+        if not isinstance(cid, str) or not cid.strip() or not _CID_RE.fullmatch(cid.strip()):
+            raise ValueError("prompt_excerpt_policy.conversation_id must be a valid conversation ID for conversation scope.")
+        cid = cid.strip()
+    else:
+        cid = None
+
+    root = value.get("transcript_root")
+    if root is not None:
+        if not isinstance(root, str) or not root.strip() or len(root) > 1024 or _CONTROL_CHARS_RE.search(root):
+            raise ValueError("prompt_excerpt_policy.transcript_root must be a valid path string or null.")
+        root = os.path.realpath(os.path.expanduser(root.strip()))
+
+    allow_export = parse_bool_value(value.get("allow_export", False))
+    return {
+        "enabled": True,
+        "scope": scope,
+        "conversation_id": cid,
+        "transcript_root": root,
+        "visibility": visibility,
+        "allow_export": allow_export,
+    }
+
+
+def _coerce_stored_excerpt_policy(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        return dict(DEFAULT_PROMPT_EXCERPT_POLICY)
+    try:
+        return validate_prompt_excerpt_policy(raw)
+    except ValueError:
+        return dict(DEFAULT_PROMPT_EXCERPT_POLICY)
+
+
+def is_detailed_breakdown_authorized(
+    policy: Mapping[str, Any],
+    *,
+    conversation_id: Optional[str],
+    transcript_root: Optional[str] = None,
+    require_model_visible: bool = True,
+    require_export: bool = False,
+) -> Tuple[bool, Optional[str]]:
+    """Verify persisted prompt_excerpt_policy for a specific request."""
+    norm = _coerce_stored_excerpt_policy(policy)
+    if not norm["enabled"]:
+        return False, "Prompt excerpts are disabled. Opt in via update_token_usage_security or Preferences first."
+    if require_model_visible and norm["visibility"] != "model":
+        return False, "Prompt excerpts are not authorized for model-visible results."
+    if require_export and not norm["allow_export"]:
+        return False, "Exporting prompt excerpts is disabled (allow_export is false)."
+    if norm["scope"] == "conversation":
+        if not conversation_id or conversation_id != norm["conversation_id"]:
+            return False, (
+                f"Prompt excerpts are authorized only for conversation {norm['conversation_id']!r}, "
+                f"not {conversation_id!r}."
+            )
+    elif norm["scope"] != "all_local":
+        return False, "Prompt excerpt scope is not authorized."
+    if norm["transcript_root"] is not None:
+        if not transcript_root:
+            return False, "Cannot verify transcript root against authorized prompt_excerpt_policy."
+        req_root = os.path.realpath(os.path.expanduser(str(transcript_root)))
+        if req_root != norm["transcript_root"]:
+            return False, "Requested transcript root does not match the authorized prompt_excerpt_policy root."
+    return True, None
 
 
 def env_flag(name: str, env: Optional[Mapping[str, str]] = None) -> bool:
@@ -99,6 +205,11 @@ def get_plugin_data_dir(env: Optional[Mapping[str, str]] = None) -> Path:
     if isinstance(home, str) and home.strip():
         return Path(home.strip()).expanduser() / "plugins" / "data" / "token-usage"
     return _resolve_home_dir(env=environ) / DEFAULT_PLUGIN_DATA_SUBPATH
+
+
+def get_reports_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Return the only directory --output may write to. It holds no plugin state."""
+    return get_plugin_data_dir(env=env) / "reports"
 
 
 def get_preferences_path(env: Optional[Mapping[str, str]] = None) -> Path:
@@ -369,6 +480,23 @@ def sync_codex_statusline(
         return result
 
 
+@contextmanager
+def _settings_lock(env: Optional[Mapping[str, str]] = None) -> Iterator[None]:
+    """Serialize preference and config.toml read-modify-write cycles."""
+    if fcntl is None:
+        yield
+        return
+    prefs_path = get_preferences_path(env=env)
+    lock_path = prefs_path.parent / LOCK_FILENAME
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def _read_stored(prefs_path: Path) -> Dict[str, Any]:
     try:
         if prefs_path.is_symlink() or not prefs_path.is_file():
@@ -392,6 +520,8 @@ def load_preferences(
         if isinstance(stored.get(key), bool):
             effective[key] = stored[key]
 
+    excerpt_policy = _coerce_stored_excerpt_policy(stored.get("prompt_excerpt_policy"))
+
     settings_path = get_codex_config_path(env=environ)
     sl_state = _read_statusline_state(settings_path)
     # config.toml is the source of truth: /statusline may have changed it.
@@ -400,6 +530,8 @@ def load_preferences(
 
     return {
         "statusline": bool(effective["statusline"]),
+        "prompt_titles": bool(effective["prompt_titles"]),
+        "prompt_excerpt_policy": excerpt_policy,
         "prefs_path": str(prefs_path),
         "prefs_file_exists": prefs_path.is_file(),
         "statusline_settings_path": str(settings_path),
@@ -417,7 +549,7 @@ def save_preferences(
     env: Optional[Mapping[str, str]] = None,
     plugin_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Validate, persist and apply preference updates."""
+    """Validate, persist and apply benign UI/status-line preference updates."""
     if not isinstance(updates, Mapping):
         raise ValueError("Preferences update must be a mapping.")
     unknown = sorted(set(updates) - ALLOWED_PREF_KEYS)
@@ -432,35 +564,78 @@ def save_preferences(
     parsed_updates = {key: parse_bool_value(val) for key, val in updates.items()}
 
     prefs_path = get_preferences_path(env=environ)
-    stored = _read_stored(prefs_path)
-    current: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
-    for key in ALLOWED_PREF_KEYS:
-        if isinstance(stored.get(key), bool):
-            current[key] = stored[key]
-    prev = stored.get(PREVIOUS_STATUSLINE_META_KEY)
-    previous_statusline: Optional[str] = prev if isinstance(prev, str) else None
-    current.update(parsed_updates)
+    with _settings_lock(env=environ):
+        stored = _read_stored(prefs_path)
+        current: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
+        for key in ALLOWED_PREF_KEYS:
+            if isinstance(stored.get(key), bool):
+                current[key] = stored[key]
+        if "prompt_excerpt_policy" in stored:
+            current["prompt_excerpt_policy"] = _coerce_stored_excerpt_policy(stored["prompt_excerpt_policy"])
+        prev = stored.get(PREVIOUS_STATUSLINE_META_KEY)
+        previous_statusline: Optional[str] = prev if isinstance(prev, str) else None
+        current.update(parsed_updates)
 
-    statusline_sync: Optional[Dict[str, Any]] = None
-    if "statusline" in parsed_updates:
-        statusline_sync = sync_codex_statusline(
-            current["statusline"],
-            env=environ,
-            previous_statusline=previous_statusline,
-        )
-        if statusline_sync.get("synced"):
-            if isinstance(statusline_sync.get("saved_previous"), str):
-                previous_statusline = statusline_sync["saved_previous"]
-            elif statusline_sync.get("clear_previous"):
-                previous_statusline = None
-        else:
-            # Keep the stored preference in step with what is on disk.
-            current["statusline"] = not current["statusline"]
+        statusline_sync: Optional[Dict[str, Any]] = None
+        if "statusline" in parsed_updates:
+            statusline_sync = sync_codex_statusline(
+                current["statusline"],
+                env=environ,
+                previous_statusline=previous_statusline,
+            )
+            if statusline_sync.get("synced"):
+                if isinstance(statusline_sync.get("saved_previous"), str):
+                    previous_statusline = statusline_sync["saved_previous"]
+                elif statusline_sync.get("clear_previous"):
+                    previous_statusline = None
+            else:
+                # Keep the stored preference in step with what is on disk.
+                current["statusline"] = not current["statusline"]
 
-    if previous_statusline is not None:
-        current[PREVIOUS_STATUSLINE_META_KEY] = previous_statusline
-    _atomic_write_json(prefs_path, current, file_mode=0o600, restrict_parent_dir=True)
+        if previous_statusline is not None:
+            current[PREVIOUS_STATUSLINE_META_KEY] = previous_statusline
+        _atomic_write_json(prefs_path, current, file_mode=0o600, restrict_parent_dir=True)
 
     result = load_preferences(env=environ, plugin_root=plugin_root)
     result["statusline_sync"] = statusline_sync
     return result
+
+
+def save_security_settings(
+    updates: Mapping[str, Any],
+    env: Optional[Mapping[str, str]] = None,
+    plugin_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Validate and persist sensitive security/policy settings (e.g. prompt_excerpt_policy)."""
+    if not isinstance(updates, Mapping):
+        raise ValueError("Security settings update must be a mapping.")
+    unknown = sorted(set(updates) - SECURITY_SETTING_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Unknown security setting key(s): {', '.join(unknown)}. "
+            f"Allowed: {', '.join(sorted(SECURITY_SETTING_KEYS))}"
+        )
+    environ = env if env is not None else os.environ
+    if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
+        raise PermissionError("Preference writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
+
+    parsed: Dict[str, Any] = {}
+    if "prompt_excerpt_policy" in updates:
+        parsed["prompt_excerpt_policy"] = validate_prompt_excerpt_policy(updates["prompt_excerpt_policy"])
+
+    prefs_path = get_preferences_path(env=environ)
+    with _settings_lock(env=environ):
+        stored = _read_stored(prefs_path)
+        current: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
+        for key in ALLOWED_PREF_KEYS:
+            if isinstance(stored.get(key), bool):
+                current[key] = stored[key]
+        if "prompt_excerpt_policy" in stored:
+            current["prompt_excerpt_policy"] = _coerce_stored_excerpt_policy(stored["prompt_excerpt_policy"])
+        prev = stored.get(PREVIOUS_STATUSLINE_META_KEY)
+        if isinstance(prev, str):
+            current[PREVIOUS_STATUSLINE_META_KEY] = prev
+        current.update(parsed)
+        _atomic_write_json(prefs_path, current, file_mode=0o600, restrict_parent_dir=True)
+
+    return load_preferences(env=environ, plugin_root=plugin_root)

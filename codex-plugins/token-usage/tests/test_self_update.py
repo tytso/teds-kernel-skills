@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import io
 import json
 import os
@@ -166,6 +167,16 @@ class TestVersionParsing(unittest.TestCase):
         for bad in ("justone", "a/b/c", "../evil", "owner/repo with space", ""):
             with self.assertRaises(ValueError):
                 self_update.normalize_repo(bad)
+
+
+class TestNormalizeRef(unittest.TestCase):
+    def test_refs(self) -> None:
+        for ref in ("main", "v1.5.0", "feature/x"):
+            self.assertEqual(self_update.normalize_ref(ref), ref)
+        for ref in ("", "../evil", "main?foo=1", "main#frag", "a..b", "main%2f..", "main\n", "/main",
+                    "main/", ".main", "a//b", "a b", "x.lock", "a@{1}", "x" * 129):
+            with self.subTest(ref=ref), self.assertRaises(ValueError):
+                self_update.normalize_ref(ref)
 
 
 class TestCheckForUpdate(SelfUpdateTestBase):
@@ -393,6 +404,25 @@ class TestSafeExtract(unittest.TestCase):
             with self.assertRaises(self_update.UpdateError):
                 self_update.safe_extract(buf.getvalue(), Path(tmp))
 
+    def test_rejects_oversized_archives(self) -> None:
+        big_file = _tarball({"plugin.json": "x" * 200_000})
+        many = _tarball({f"f{i}": "" for i in range(20)})
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT,
+                          pax_headers={"comment": "x" * 200_000}) as tar:
+            tar.addfile(tarfile.TarInfo("top/plugin.json"))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            self_update, "MAX_EXTRACTED_BYTES", 100_000
+        ), mock.patch.object(self_update, "MAX_EXTRACTED_FILES", 10):
+            for name, archive in (("file", big_file), ("entries", many), ("header", buf.getvalue())):
+                with self.subTest(name), self.assertRaisesRegex(self_update.UpdateError, "more than"):
+                    self_update.safe_extract(archive, Path(tmp) / name)
+
+    def test_damaged_archive_is_an_update_error(self) -> None:
+        archive = _tarball({"plugin.json": os.urandom(50_000).hex()})
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises((self_update.UpdateError, tarfile.TarError)):
+            self_update.safe_extract(archive[: len(archive) // 2], Path(tmp))
+
     def test_ignores_pax_global_header(self) -> None:
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT, pax_headers={"comment": "deadbeef"}) as tar:
@@ -469,7 +499,7 @@ class TestHelper(SelfUpdateTestBase):
 
         with mock.patch.dict(
             os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "[::1]:5387"}
-        ), mock.patch.object(self_update.urllib.request, "urlopen", return_value=FakeResp()) as m_open:
+        ), mock.patch.object(self_update, "_open_local", return_value=FakeResp()) as m_open:
             self.assertEqual(helper.run(), 0)
             self.assertEqual(m_open.call_count, 1)
         self.assertFalse(json.loads(status.read_text())["restart_required"])
@@ -478,7 +508,7 @@ class TestHelper(SelfUpdateTestBase):
         helper2, _, _ = self.make_helper("agy", FakeRunner(), self.new_archive())
         with mock.patch.dict(
             os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "evil.example.com:5387"}
-        ), mock.patch.object(self_update.urllib.request, "urlopen") as m_open:
+        ), mock.patch.object(self_update, "_open_local") as m_open:
             self.assertFalse(helper2._refresh_agy_mcp())
             m_open.assert_not_called()
 
@@ -486,9 +516,40 @@ class TestHelper(SelfUpdateTestBase):
         with mock.patch.dict(
             os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:5387"}
         ), mock.patch.object(
-            self_update.urllib.request, "urlopen", side_effect=urllib.error.URLError("down")
+            self_update, "_open_local", side_effect=urllib.error.URLError("down")
         ):
             self.assertFalse(helper2._refresh_agy_mcp())
+
+    def test_agy_refresh_rejects_malformed_addresses(self) -> None:
+        for address in (
+            "localhost", "localhost:", "localhost:abc", "localhost:99999", "localhost:80/evil#",
+            "localhost:80?x", "user@localhost:80", "localhost:1@evil.com", "evil.com:5387",
+        ):
+            with self.subTest(address=address), mock.patch.dict(
+                os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": address}
+            ), mock.patch.object(self_update, "_open_local") as m_open:
+                helper, status, _ = self.make_helper("agy", FakeRunner(), self.new_archive())
+                self.assertEqual(helper.run(), 0)
+                m_open.assert_not_called()
+                data = json.loads(status.read_text())
+                self.assertEqual(data["state"], "succeeded")
+                self.assertTrue(data["restart_required"])
+
+    def test_agy_refresh_survives_http_errors_and_ignores_proxy(self) -> None:
+        helper, _, _ = self.make_helper("agy", FakeRunner())
+        env = {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "localhost:5387",
+               "http_proxy": "http://proxy.invalid:3128"}
+        with mock.patch.dict(os.environ, env):
+            with mock.patch("http.client.HTTPConnection.request", autospec=True,
+                            side_effect=http.client.BadStatusLine("x")) as m_req:
+                self.assertFalse(helper._refresh_agy_mcp())
+            self.assertEqual(m_req.call_args[0][0].host, "localhost")
+
+    def test_helper_rejects_bad_ref(self) -> None:
+        helper, status, _ = self.make_helper("agy", FakeRunner(), self.new_archive())
+        helper.args.ref = "../evil"
+        self.assertEqual(helper.run(), 1)
+        self.assertIn("Invalid git ref", json.loads(status.read_text())["message"])
 
     def test_agy_rollback_double_failure_preserves_backup(self) -> None:
         runner = FakeRunner(fail_on=["plugin install", "plugin install"])
@@ -881,16 +942,30 @@ class TestUiAppHtml(unittest.TestCase):
 
 
 class TestSharedModule(unittest.TestCase):
-    def test_variants_share_self_update(self) -> None:
-        """In the monorepo, every plugin variant must carry the same self_update.py."""
-        here = SCRIPTS_DIR / "self_update.py"
-        repo = SCRIPTS_DIR.parent.parent.parent
-        copies = [repo / f"{h}-plugins" / "token-usage" / "scripts" / "self_update.py" for h in ("agy", "claude", "codex")]
-        if not all(c.is_file() for c in copies):
-            self.skipTest("not running inside the teds-kernel-skills monorepo")
-        for copy in copies:
-            self.assertEqual(copy.read_bytes(), here.read_bytes(), f"{copy} differs from {here}")
+    # Files every plugin variant carries byte-for-byte. self_update.py
+    # shares its update logic; cost_attribution.py shares the cost
+    # breakdown engine and is tested by the shared test_cost_attribution.py.
+    SHARED_FILES = (
+        "scripts/self_update.py",
+        "scripts/cost_attribution.py",
+        "tests/test_cost_attribution.py",
+        "tests/test_self_update.py",
+    )
 
+    def test_variants_share_files(self) -> None:
+        """In the monorepo, every plugin variant must carry the same shared files."""
+        plugin = SCRIPTS_DIR.parent
+        repo = plugin.parent.parent
+        variants = [repo / f"{h}-plugins" / "token-usage" for h in ("agy", "claude", "codex")]
+        if not all((v / "scripts" / "self_update.py").is_file() for v in variants):
+            self.skipTest("not running inside the teds-kernel-skills monorepo")
+        for name in self.SHARED_FILES:
+            here = plugin / name
+            for variant in variants:
+                copy = variant / name
+                with self.subTest(file=name, variant=variant.parent.name):
+                    self.assertTrue(copy.is_file(), f"{copy} is missing")
+                    self.assertEqual(copy.read_bytes(), here.read_bytes(), f"{copy} differs from {here}")
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,9 +29,11 @@ up in that mirror, where the other variants don't exist.
 - Leave out only what a harness can't support, and say so in the commit
   message (for example, a feature that depends on an Antigravity-only UI
   surface).
-- Files shared byte-for-byte must stay identical across variants. Today that
-  is `scripts/self_update.py`, and `tests/test_self_update.py` checks it. Edit
-  one copy, then copy it to the other two.
+- Files shared byte-for-byte must stay identical across variants. Today
+  these are `scripts/self_update.py`, `scripts/cost_attribution.py`,
+  `tests/test_self_update.py` and `tests/test_cost_attribution.py`; the
+  `SHARED_FILES` list in `tests/test_self_update.py` checks them. Edit one
+  copy, then copy it to the other two.
 - Run every variant's test suite (`python3 -m unittest discover -s tests`
   from each variant directory). Validate with `agy plugin validate --strict`
   and `claude plugin validate`. `scripts/run_all_tests.sh` runs all of these

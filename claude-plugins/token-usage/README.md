@@ -11,13 +11,20 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
 ## Features
 
 - **Interactive panel & leaderboard**: In the Claude desktop app, open a
-  **Token Usage** panel with **Session** and **Leaderboard** tabs. Toggle
+  **Token Usage** panel with **Session**, **Breakdown** and **Leaderboard**
+  tabs. Toggle
   subagents on or off, refresh on demand, expand it to full screen, or turn on
   optional live updates while a turn is running.
 - **Session token & cost breakdown**: View uncached input, cache read, cache
   write, output, and total tokens for every model used in a conversation
   (including spawned subagents), along with call counts, cache hit rate,
   estimated API-equivalent USD cost, and estimated cache savings.
+- **Where the cost went**: See which tools (Read, Bash, Grep, each MCP
+  server) cost the most, which calls made the cost jump (a large file read, a
+  cache that expired after an idle gap, a model switch, a compaction) and
+  which turns were the most expensive, for the current conversation or any
+  conversation on the leaderboard. Open it from the panel's **Breakdown** tab or with `/token-usage breakdown`. The per-tool split is an estimate:
+  tool results are sized from their text.
 - **Context window usage**: Track your current conversation's context window
   size against the active model's maximum capacity with a visual fill bar, plus
   a warning at 80% or higher so you know when to run `/compact`.
@@ -43,8 +50,8 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
     choose — handy for Remote Control users on the web.
 - **Customizable preferences**: Turn the status line on or off from the **⚙**
   menu in the panel, or by asking in chat.
-- **No permission prompts from the panel**: The plugin lets its panel call its
-  read-only tools without asking each time. See
+- **Optional prompt-free panel**: You can let the panel call the plugin's
+  read-only tools without asking each time. This is off by default. See
   [Panel permissions](#panel-permissions).
 - **Zero extra dependencies**: Uses standard Python 3 (3.9+) only — nothing
   extra to install.
@@ -112,7 +119,9 @@ the new version is loaded.
 If you enabled the optional [status line](#3-optional-live-status-line), turn
 it off first (ask Claude to "disable the token-usage status line", or run
 `token_usage.py --disable-statusline`) so any status line it replaced is
-restored. Then:
+restored. If you allowed the panel to skip permission prompts, turn that off
+too (see [Panel permissions](#panel-permissions)), because uninstalling does
+not remove its rules from `settings.json`. Then:
 
 ```bash
 claude plugin uninstall token-usage@teds-token-usage
@@ -136,6 +145,8 @@ Run `/token-usage` in chat, or ask in plain language:
 > Show the total tokens, models consumed, and remaining quota for this conversation.
 
 > Show my all-time token usage leaderboard and heaviest conversations.
+
+> Which tools cost the most in this conversation, and why did the cost jump?
 
 - In the **Claude desktop app**, this shows the interactive **Token Usage**
   panel inline in the conversation. To keep it visible beside the chat, click
@@ -161,21 +172,69 @@ If another command already uses the short name, use `/token-usage:token-usage`.
 
 Open the **⚙** menu in the panel — or simply ask Claude in chat — to turn the
 Claude Code status line on or off. Claude Code asks you to approve the change
-before your settings are modified.
+before your settings are modified, except in auto mode, where it decides for
+you and may refuse (see [below](#if-claude-code-refuses-a-change)).
 
 #### Panel permissions
 
 Claude Desktop asks for permission each time the panel calls one of the
 plugin's tools: on every refresh, every live update, and when you open
-Preferences. To stop that, the plugin adds allow rules for its four read-only
-tools to your Claude Code `settings.json` the first time it starts after you
-install or update it, and the next report tells you it did. It does not add a
-rule you have listed under `deny` or `ask`. Changing preferences and installing
-updates still ask.
+Preferences. The plugin does not change this unless you ask it to.
 
-To remove the rules, turn off **Panel without permission prompts** in the
-**⚙** menu, or ask Claude to "turn off the token-usage panel permissions".
-Once it is off, updates do not add the rules again.
+To stop the prompts, turn on **Panel without permission prompts** in the **⚙**
+menu, or ask Claude to "turn on the token-usage panel permissions". Claude Code
+asks you to approve the change. The plugin then adds allow rules for its five
+read-only tools to your Claude Code `settings.json`. The rules apply to all
+your sessions, so Claude can also call these tools without asking, including
+the leaderboard, which covers other sessions. A rule you have listed under
+`deny` or `ask` is left as it is.
+
+These still ask:
+
+- **Changing preferences or security settings, and installing updates.**
+- **Breakdowns that show excerpts from your prompts.** Once you have turned
+  excerpts on, a separate option in the **⚙** menu, **Detailed breakdown
+  without prompts**, allows these too.
+
+To remove the rules, turn the same options off, or ask Claude to "turn off the
+token-usage panel permissions".
+
+Versions 1.3.x added rules automatically. The first time a newer version
+starts, it removes them, and the next report tells you so. Turn the option on
+if you want them back.
+
+#### If Claude Code refuses a change
+
+In auto mode, Claude Code can block a settings change made from the panel
+without asking you.   There are two ways around this refusal.
+  1. Switch to manual mode, then retry the settings change.  Claude Code
+  will ask whether the change should be allowed and click on "allow".
+  Once the settings change is saved, you can switch back to manual mode.
+  2.  Alternatively, you can use the command line scripts listed below
+  which bypasses Claude Code's mysterious auto-classifier, and then
+  restart Claude Code.  This may be annoying, but it's less aggravating
+  than trying to second-guess what the auto-classifier will do,
+  and it may be more convenient than having to
+  toggle auto and manual mode just to adjust the settings.  Or just use
+  Antigravity or Codex, which doesn't have this misfeature.
+
+The scripts are in
+`~/.claude/plugins/cache/teds-token-usage/token-usage/<version>/scripts/`:
+
+| Preference | Command |
+| --- | --- |
+| Token usage status line | `python3 token_usage.py --enable-statusline` |
+| First-prompt session titles | `python3 token_usage.py --set-pref prompt_titles=true` |
+| Panel without permission prompts | `python3 detailed_report.py --enable-panel-permissions` |
+| Prompt excerpts, one conversation | `python3 detailed_report.py --enable-excerpts conversation --conversation-id <id>` |
+| Prompt excerpts, all conversations | `python3 detailed_report.py --enable-excerpts all_local` |
+| Detailed breakdown without prompts (needs prompt excerpts on) | `python3 detailed_report.py --enable-detailed-panel-permissions` |
+
+To turn one off, use `--disable-…` in place of `--enable-…`
+(`--disable-excerpts` takes no value), or `prompt_titles=false`.
+`python3 detailed_report.py --show-policy` shows the current permission and
+excerpt settings. These are in a separate script so that a rule allowing Claude
+to run `token_usage.py` reports does not also let it change them.
 
 ### 3. Optional Live Status Line
 
@@ -238,6 +297,13 @@ conversations by cost over the last 30 days:
 token_usage.py --leaderboard --top 20 --sort cost --all 30d
 ```
 
+To see which tools cost the most and where the cost jumped in the current
+conversation, use `--breakdown` (add a number to list more spikes and turns):
+
+```bash
+token_usage.py --conversation-id <session-id> --breakdown --format markdown
+```
+
 There are more options and functionality supported by `token_usage.py`. To see
 the complete list, use the `--help` option. For example, if you want the report
 in an alternate format (including Markdown, JSON, or a standalone HTML
@@ -273,6 +339,12 @@ The quota percentages *do* include all of these, because quota is per account.
 
 - **Completed turns**: Token counts reflect completed responses; the currently
   streaming response is included as soon as it finishes.
+- **Cost breakdown**: The model provider reports tokens per request, not per
+  tool, so the breakdown estimates each tool's share. It sizes the content a
+  request added (tool results, prompts, the previous response) from its text,
+  scales those sizes to the request's measured new tokens, and splits each
+  later request's cache-read cost across what is still in the context. The
+  per-tool costs add up to the session's estimated cost.
 - **Estimated costs**: USD figures are API-equivalent estimates derived from
   token counts and do not represent subscription quota drawdowns. If any model
   does not have published pricing, totals are marked with `+` rather than
@@ -289,6 +361,15 @@ The quota percentages *do* include all of these, because quota is per account.
 - **Inaccessible subagents**: If a subagent's transcript is missing or
   unreadable, it is listed under **Inaccessible Subagents** without failing the
   rest of the report.
+- **Prompts as titles**: A session without a title is listed by its last
+  prompt. To show `(untitled)` instead, ask Claude to turn off the
+  token-usage `prompt_titles` preference.
+- **Restricting the plugin**: Set these environment variables to `1` before
+  starting Claude Code:
+  - `TOKEN_USAGE_CURRENT_SESSION_ONLY` reports only on the current session.
+  - `TOKEN_USAGE_DISABLE_PREFS_WRITE` stops the plugin, and anything that
+    asks it to, from changing its preferences or security settings.
+  - `TOKEN_USAGE_DISABLE_SELF_UPDATE` turns off updates from within the plugin.
 - **Privacy**: Token counts, costs and the leaderboard are computed locally
   from transcripts on this computer, and the plugin never reads your
   credentials. Two features reach beyond this computer:

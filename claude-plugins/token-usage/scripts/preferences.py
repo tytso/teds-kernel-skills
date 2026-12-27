@@ -23,11 +23,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
 
 try:
     import fcntl
@@ -36,22 +37,45 @@ except ImportError:  # pragma: no cover - Windows
 
 DEFAULT_PREFERENCES: Dict[str, Any] = {
     "statusline": False,
-    "panel_permissions": True,
+    "prompt_titles": True,
+}
+DEFAULT_PROMPT_EXCERPT_POLICY: Dict[str, Any] = {
+    "enabled": False,
+    "scope": "none",
+    "conversation_id": None,
+    "transcript_root": None,
+    "visibility": "none",
+    "allow_export": False,
 }
 ALLOWED_PREF_KEYS = frozenset(DEFAULT_PREFERENCES.keys())
+SECURITY_SETTING_KEYS = frozenset(
+    {"prompt_excerpt_policy", "panel_permissions", "detailed_panel_permissions"}
+)
 PREVIOUS_STATUSLINE_META_KEY = "_previous_statusline"
 PANEL_PERMISSIONS_VERSION_KEY = "_panel_permissions_version"
 PANEL_PERMISSIONS_NOTICE_KEY = "_panel_permissions_notice"
+PANEL_PERMISSIONS_OPT_IN_KEY = "_panel_permissions_opt_in"
+PANEL_PERMISSIONS_ADDED_RULES_KEY = "_panel_permissions_added_rules"
+PANEL_PERMISSIONS_APPROVED_RULES_KEY = "_panel_permissions_approved_rules"
+DETAILED_PERMISSIONS_OPT_IN_KEY = "_detailed_panel_permissions_opt_in"
+DETAILED_PERMISSIONS_ADDED_RULES_KEY = "_detailed_panel_permissions_added_rules"
+LEGACY_CLEANUP_DONE_KEY = "_legacy_panel_permissions_cleaned"
+
 # Claude Code names a plugin's MCP tools mcp__plugin_<plugin>_<server>__<tool>.
 MCP_TOOL_PREFIX = "mcp__plugin_token-usage_token-usage-mcp__"
-PANEL_PERMISSION_RULES = tuple(
+SAFE_PANEL_PERMISSION_RULES = tuple(
     MCP_TOOL_PREFIX + tool
     for tool in (
         "get_conversation_token_usage",
+        "get_token_usage_breakdown",
         "get_token_usage_leaderboard",
         "get_token_usage_preferences",
         "check_token_usage_plugin_update",
     )
+)
+PANEL_PERMISSION_RULES = SAFE_PANEL_PERMISSION_RULES
+DETAILED_PANEL_PERMISSION_RULES = (
+    MCP_TOOL_PREFIX + "get_detailed_token_breakdown",
 )
 LOCK_FILENAME = ".settings.lock"
 PREFS_FILENAME = "preferences.json"
@@ -60,6 +84,9 @@ MAX_SETTINGS_BYTES = 4 * 1024 * 1024
 
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on", "y"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "off", "n"})
+_EXCERPT_POLICY_KEYS = frozenset(DEFAULT_PROMPT_EXCERPT_POLICY.keys())
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 
 
 def parse_bool_value(value: Any) -> bool:
@@ -75,6 +102,92 @@ def parse_bool_value(value: Any) -> bool:
         if norm in _FALSE_STRINGS:
             return False
     raise ValueError(f"Expected boolean value (true/false), got {value!r}")
+
+
+def validate_prompt_excerpt_policy(value: Any) -> Dict[str, Any]:
+    """Validate and normalize a prompt_excerpt_policy object."""
+    if not isinstance(value, Mapping):
+        raise ValueError("prompt_excerpt_policy must be a JSON object.")
+    unknown = sorted(set(value.keys()) - _EXCERPT_POLICY_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown prompt_excerpt_policy field(s): {', '.join(unknown)}")
+    enabled = parse_bool_value(value.get("enabled", False))
+    if not enabled:
+        return dict(DEFAULT_PROMPT_EXCERPT_POLICY)
+
+    scope = value.get("scope")
+    if not isinstance(scope, str) or scope not in ("conversation", "all_local"):
+        raise ValueError("prompt_excerpt_policy.scope must be 'conversation' or 'all_local' when enabled.")
+
+    visibility = value.get("visibility")
+    if not isinstance(visibility, str) or visibility not in ("model", "app_only"):
+        raise ValueError("prompt_excerpt_policy.visibility must be 'model' or 'app_only' when enabled.")
+
+    cid = value.get("conversation_id")
+    if scope == "conversation":
+        if not isinstance(cid, str) or not cid.strip() or not _CID_RE.fullmatch(cid.strip()):
+            raise ValueError("prompt_excerpt_policy.conversation_id must be a valid conversation ID for conversation scope.")
+        cid = cid.strip()
+    else:
+        cid = None
+
+    root = value.get("transcript_root")
+    if root is not None:
+        if not isinstance(root, str) or not root.strip() or len(root) > 1024 or _CONTROL_CHARS_RE.search(root):
+            raise ValueError("prompt_excerpt_policy.transcript_root must be a valid path string or null.")
+        root = os.path.realpath(os.path.expanduser(root.strip()))
+
+    allow_export = parse_bool_value(value.get("allow_export", False))
+    return {
+        "enabled": True,
+        "scope": scope,
+        "conversation_id": cid,
+        "transcript_root": root,
+        "visibility": visibility,
+        "allow_export": allow_export,
+    }
+
+
+def _coerce_stored_excerpt_policy(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        return dict(DEFAULT_PROMPT_EXCERPT_POLICY)
+    try:
+        return validate_prompt_excerpt_policy(raw)
+    except ValueError:
+        return dict(DEFAULT_PROMPT_EXCERPT_POLICY)
+
+
+def is_detailed_breakdown_authorized(
+    policy: Mapping[str, Any],
+    *,
+    conversation_id: Optional[str],
+    transcript_root: Optional[str] = None,
+    require_model_visible: bool = True,
+    require_export: bool = False,
+) -> Tuple[bool, Optional[str]]:
+    """Verify persisted prompt_excerpt_policy for a specific request."""
+    norm = _coerce_stored_excerpt_policy(policy)
+    if not norm["enabled"]:
+        return False, "Prompt excerpts are disabled. Opt in via update_token_usage_security or Preferences first."
+    if require_model_visible and norm["visibility"] != "model":
+        return False, "Prompt excerpts are not authorized for model-visible results."
+    if require_export and not norm["allow_export"]:
+        return False, "Exporting prompt excerpts is disabled (allow_export is false)."
+    if norm["scope"] == "conversation":
+        if not conversation_id or conversation_id != norm["conversation_id"]:
+            return False, (
+                f"Prompt excerpts are authorized only for conversation {norm['conversation_id']!r}, "
+                f"not {conversation_id!r}."
+            )
+    elif norm["scope"] != "all_local":
+        return False, "Prompt excerpt scope is not authorized."
+    if norm["transcript_root"] is not None:
+        if not transcript_root:
+            return False, "Cannot verify transcript root against authorized prompt_excerpt_policy."
+        req_root = os.path.realpath(os.path.expanduser(str(transcript_root)))
+        if req_root != norm["transcript_root"]:
+            return False, "Requested transcript root does not match the authorized prompt_excerpt_policy root."
+    return True, None
 
 
 def env_flag(name: str, env: Optional[Mapping[str, str]] = None) -> bool:
@@ -119,6 +232,11 @@ def get_plugin_data_dir(env: Optional[Mapping[str, str]] = None) -> Path:
     if isinstance(raw, str) and raw.strip():
         return Path(raw.strip()).expanduser()
     return _resolve_home_dir(env=environ) / DEFAULT_PLUGIN_DATA_SUBPATH
+
+
+def get_reports_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Return the only directory --output may write to. It holds no plugin state."""
+    return get_plugin_data_dir(env=env) / "reports"
 
 
 def get_preferences_path(env: Optional[Mapping[str, str]] = None) -> Path:
@@ -330,28 +448,63 @@ def _rule_list(raw: Mapping[str, Any], key: str) -> List[Any]:
     return list(rules) if isinstance(rules, list) else []
 
 
-def _blocked_rules(raw: Mapping[str, Any]) -> List[str]:
+def _blocked_rules(
+    raw: Mapping[str, Any],
+    rules: Iterable[str] = SAFE_PANEL_PERMISSION_RULES,
+) -> List[str]:
     """Rules the user has put under deny or ask, which an allow must not override."""
+    target_rules = list(rules)
     blocked = set(_rule_list(raw, "deny")) | set(_rule_list(raw, "ask"))
     server = MCP_TOOL_PREFIX.rstrip("_")
     if server in blocked or MCP_TOOL_PREFIX + "*" in blocked:
-        return list(PANEL_PERMISSION_RULES)
-    return [rule for rule in PANEL_PERMISSION_RULES if rule in blocked]
+        return target_rules
+    return [rule for rule in target_rules if rule in blocked]
 
 
-def _read_panel_permissions_state(settings_path: Path) -> Optional[bool]:
+def _read_rules_state(
+    settings_path: Path,
+    rules: Iterable[str] = SAFE_PANEL_PERMISSION_RULES,
+) -> Dict[str, Any]:
+    target_rules = list(rules)
     try:
         raw = _read_settings(settings_path)
     except (OSError, ValueError):
-        return None
-    allow = set(_rule_list(raw or {}, "allow"))
-    return all(rule in allow for rule in PANEL_PERMISSION_RULES)
+        return {
+            "enabled": None,
+            "present": [],
+            "missing": target_rules,
+            "blocked": [],
+        }
+    raw_map = raw or {}
+    allow = set(_rule_list(raw_map, "allow"))
+    blocked = _blocked_rules(raw_map, target_rules)
+    blocked_set = set(blocked)
+    present = [rule for rule in target_rules if rule in allow and rule not in blocked_set]
+    missing = [rule for rule in target_rules if rule not in allow]
+    return {
+        "enabled": bool(target_rules) and all(rule in allow and rule not in blocked_set for rule in target_rules),
+        "present": present,
+        "missing": missing,
+        "blocked": blocked,
+    }
 
 
-def sync_panel_permissions(enabled: bool, env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
-    """Add or remove the allow rules for the panel's read-only tools."""
+def _read_panel_permissions_state(settings_path: Path) -> Optional[bool]:
+    return _read_rules_state(settings_path, SAFE_PANEL_PERMISSION_RULES)["enabled"]
+
+
+def sync_panel_permissions(
+    enabled: bool,
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    rules: Iterable[str] = SAFE_PANEL_PERMISSION_RULES,
+    remove_rules: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Add or remove allow rules for the specified read-only tool bundle."""
     environ = env if env is not None else os.environ
     settings_path = get_claude_settings_path(env=environ)
+    target_rules = tuple(rules)
+    removal_set = set(remove_rules if remove_rules is not None else target_rules)
     result: Dict[str, Any] = {
         "synced": False,
         "changed": False,
@@ -371,14 +524,14 @@ def sync_panel_permissions(enabled: bool, env: Optional[Mapping[str, str]] = Non
             raise ValueError(f"permissions in {settings_path} must be a JSON object")
         allow = _rule_list(raw, "allow")
         if enabled:
-            result["skipped"] = _blocked_rules(raw)
+            result["skipped"] = _blocked_rules(raw, target_rules)
             result["added"] = [
-                rule for rule in PANEL_PERMISSION_RULES if rule not in allow and rule not in result["skipped"]
+                rule for rule in target_rules if rule not in allow and rule not in result["skipped"]
             ]
             new_allow = allow + result["added"]
         else:
-            result["removed"] = [rule for rule in allow if rule in PANEL_PERMISSION_RULES]
-            new_allow = [rule for rule in allow if rule not in PANEL_PERMISSION_RULES]
+            result["removed"] = [rule for rule in allow if rule in removal_set]
+            new_allow = [rule for rule in allow if rule not in removal_set]
         if result["added"] or result["removed"]:
             perms = dict(perms or {})
             perms["allow"] = new_allow
@@ -408,37 +561,51 @@ def _settings_lock(env: Optional[Mapping[str, str]] = None) -> Iterator[None]:
 
 
 def panel_permissions_notice_text(notice: Mapping[str, Any]) -> str:
+    if notice.get("kind") == "legacy_cleanup":
+        return (
+            "Note: token-usage removed its older automatic allow rules from "
+            f"{notice.get('settings_path')}. Panel refreshes now ask for permission "
+            "until you opt in via \"Panel without permission prompts\" in Preferences "
+            "or update_token_usage_security."
+        )
     return (
-        "Note: token-usage added allow rules for its read-only tools to "
-        f"{notice.get('settings_path')}, so its panel can refresh without asking for "
-        "permission each time. To remove them, turn off \"Panel without permission "
-        "prompts\" in the panel's Preferences, or ask to set the panel_permissions "
-        "preference to false."
+        "Note: token-usage updated allow rules for its read-only tools in "
+        f"{notice.get('settings_path')}. To change them, use \"Panel without permission "
+        "prompts\" in Preferences or update_token_usage_security."
     )
 
 
 def ensure_panel_permissions(version: str, env: Optional[Mapping[str, str]] = None) -> Optional[Dict[str, Any]]:
-    """Add the panel's allow rules once per installed version, unless turned off.
+    """Run one-time cleanup of legacy 1.3.x auto-installed rules; never add rules unasked.
 
-    Returns the sync result when this call checked the settings, else None.
+    Startup and upgrades do not count as consent: new installs stay at default
+    host permission prompts until the user explicitly opts in via
+    `save_security_settings({"panel_permissions": True})`. Returns the cleanup
+    sync result when legacy rules were removed, else None.
     """
+    _ = version  # retained in signature for callers
     environ = env if env is not None else os.environ
     if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
         return None
     prefs_path = get_preferences_path(env=environ)
     with _settings_lock(env=environ):
         stored = _read_stored(prefs_path)
-        if stored.get("panel_permissions") is False or stored.get(PANEL_PERMISSIONS_VERSION_KEY) == version:
+        has_legacy_auto = bool(stored.get(PANEL_PERMISSIONS_VERSION_KEY))
+        has_opt_in = bool(stored.get(PANEL_PERMISSIONS_OPT_IN_KEY))
+        cleanup_done = bool(stored.get(LEGACY_CLEANUP_DONE_KEY))
+        if not has_legacy_auto or has_opt_in or cleanup_done:
             return None
-        sync = sync_panel_permissions(True, env=environ)
+        sync = sync_panel_permissions(False, env=environ, rules=SAFE_PANEL_PERMISSION_RULES)
         if sync.get("error"):
             return sync
-        stored[PANEL_PERMISSIONS_VERSION_KEY] = version
-        if sync["added"]:
-            stored[PANEL_PERMISSIONS_NOTICE_KEY] = {
-                "settings_path": sync["settings_path"],
-                "added": sync["added"],
-            }
+        stored.pop(PANEL_PERMISSIONS_VERSION_KEY, None)
+        stored["panel_permissions"] = False
+        stored[LEGACY_CLEANUP_DONE_KEY] = True
+        stored[PANEL_PERMISSIONS_NOTICE_KEY] = {
+            "kind": "legacy_cleanup",
+            "settings_path": sync["settings_path"],
+            "removed": sync["removed"],
+        }
         _atomic_write_json(prefs_path, stored, file_mode=0o600, restrict_parent_dir=True)
         return sync
 
@@ -471,11 +638,25 @@ def _read_stored(prefs_path: Path) -> Dict[str, Any]:
     return dict(parsed) if isinstance(parsed, Mapping) else {}
 
 
+_PRESERVED_META_KEYS = (
+    PANEL_PERMISSIONS_VERSION_KEY,
+    PANEL_PERMISSIONS_NOTICE_KEY,
+    PANEL_PERMISSIONS_OPT_IN_KEY,
+    PANEL_PERMISSIONS_ADDED_RULES_KEY,
+    PANEL_PERMISSIONS_APPROVED_RULES_KEY,
+    DETAILED_PERMISSIONS_OPT_IN_KEY,
+    DETAILED_PERMISSIONS_ADDED_RULES_KEY,
+    LEGACY_CLEANUP_DONE_KEY,
+    "panel_permissions",
+    "detailed_panel_permissions",
+)
+
+
 def load_preferences(
     env: Optional[Mapping[str, str]] = None,
     plugin_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Effective preferences plus the on-disk status line state."""
+    """Effective preferences plus on-disk status line and permission rule states."""
     environ = env if env is not None else os.environ
     prefs_path = get_preferences_path(env=environ)
     stored = _read_stored(prefs_path)
@@ -484,18 +665,26 @@ def load_preferences(
         if isinstance(stored.get(key), bool):
             effective[key] = stored[key]
 
+    excerpt_policy = _coerce_stored_excerpt_policy(stored.get("prompt_excerpt_policy"))
+
     settings_path = get_claude_settings_path(env=environ)
     script_path = get_statusline_script_path(plugin_root=plugin_root, env=environ)
     sl_state = _read_statusline_state(settings_path, script_path)
     # The settings file is the source of truth: the user may have edited it.
     if sl_state["enabled_on_disk"] is not None:
         effective["statusline"] = bool(sl_state["enabled_on_disk"])
-    panel_on_disk = _read_panel_permissions_state(settings_path)
-    if panel_on_disk is not None:
-        effective["panel_permissions"] = panel_on_disk
+
+    safe_rules_state = _read_rules_state(settings_path, SAFE_PANEL_PERMISSION_RULES)
+    detailed_rules_state = _read_rules_state(settings_path, DETAILED_PANEL_PERMISSION_RULES)
+    safe_requested = bool(stored.get(PANEL_PERMISSIONS_OPT_IN_KEY, False))
+    detailed_requested = bool(stored.get(DETAILED_PERMISSIONS_OPT_IN_KEY, False))
+    safe_effective = bool(safe_rules_state["enabled"]) if safe_rules_state["enabled"] is not None else False
+    detailed_effective = bool(detailed_rules_state["enabled"]) if detailed_rules_state["enabled"] is not None else False
 
     return {
         "statusline": bool(effective["statusline"]),
+        "prompt_titles": bool(effective["prompt_titles"]),
+        "prompt_excerpt_policy": excerpt_policy,
         "prefs_path": str(prefs_path),
         "prefs_file_exists": prefs_path.is_file(),
         "statusline_settings_path": str(settings_path),
@@ -505,9 +694,23 @@ def load_preferences(
         "statusline_command_on_disk": sl_state["command_on_disk"],
         "statusline_writable": _is_path_writable(settings_path),
         "previous_statusline_saved": isinstance(stored.get(PREVIOUS_STATUSLINE_META_KEY), Mapping),
-        "panel_permissions": bool(effective["panel_permissions"]),
-        "panel_permission_rules": list(PANEL_PERMISSION_RULES),
+        "panel_permissions": safe_effective,
+        "panel_permissions_requested": safe_requested,
+        "panel_permission_rules": list(SAFE_PANEL_PERMISSION_RULES),
+        "panel_permissions_effective_rules": safe_rules_state["present"],
+        "panel_permissions_missing_rules": safe_rules_state["missing"],
+        "panel_permissions_blocked_rules": safe_rules_state["blocked"],
+        "detailed_panel_permissions": detailed_effective,
+        "detailed_panel_permissions_requested": detailed_requested,
+        "detailed_panel_permission_rules": list(DETAILED_PANEL_PERMISSION_RULES),
+        "detailed_panel_permissions_effective_rules": detailed_rules_state["present"],
+        "detailed_panel_permissions_blocked_rules": detailed_rules_state["blocked"],
         "writes_disabled": env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ),
+        # Shown by the panel, for the user to run, when Claude Code refuses a change.
+        "settings_commands": {
+            name: f"python3 {shlex.quote(str(Path(__file__).resolve().parent / (name + '.py')))}"
+            for name in ("token_usage", "detailed_report")
+        },
     }
 
 
@@ -516,7 +719,7 @@ def save_preferences(
     env: Optional[Mapping[str, str]] = None,
     plugin_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Validate, persist and apply preference updates."""
+    """Validate, persist and apply benign UI/status-line preference updates."""
     if not isinstance(updates, Mapping):
         raise ValueError("Preferences update must be a mapping.")
     unknown = sorted(set(updates) - ALLOWED_PREF_KEYS)
@@ -535,6 +738,21 @@ def save_preferences(
         return _save_preferences_locked(parsed_updates, prefs_path, environ, plugin_root)
 
 
+def _load_disk_record(stored: Mapping[str, Any]) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    current: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
+    for key in ALLOWED_PREF_KEYS:
+        if isinstance(stored.get(key), bool):
+            current[key] = stored[key]
+    if "prompt_excerpt_policy" in stored:
+        current["prompt_excerpt_policy"] = _coerce_stored_excerpt_policy(stored["prompt_excerpt_policy"])
+    for key in _PRESERVED_META_KEYS:
+        if key in stored:
+            current[key] = stored[key]
+    prev = stored.get(PREVIOUS_STATUSLINE_META_KEY)
+    previous_statusline: Optional[Dict[str, Any]] = dict(prev) if isinstance(prev, Mapping) else None
+    return current, previous_statusline
+
+
 def _save_preferences_locked(
     parsed_updates: Mapping[str, bool],
     prefs_path: Path,
@@ -542,15 +760,7 @@ def _save_preferences_locked(
     plugin_root: Optional[Path],
 ) -> Dict[str, Any]:
     stored = _read_stored(prefs_path)
-    current: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
-    for key in ALLOWED_PREF_KEYS:
-        if isinstance(stored.get(key), bool):
-            current[key] = stored[key]
-    for key in (PANEL_PERMISSIONS_VERSION_KEY, PANEL_PERMISSIONS_NOTICE_KEY):
-        if key in stored:
-            current[key] = stored[key]
-    prev = stored.get(PREVIOUS_STATUSLINE_META_KEY)
-    previous_statusline: Optional[Dict[str, Any]] = dict(prev) if isinstance(prev, Mapping) else None
+    current, previous_statusline = _load_disk_record(stored)
     current.update(parsed_updates)
 
     statusline_sync: Optional[Dict[str, Any]] = None
@@ -570,19 +780,119 @@ def _save_preferences_locked(
             # Keep the stored preference in step with what is on disk.
             current["statusline"] = not current["statusline"]
 
-    panel_sync: Optional[Dict[str, Any]] = None
-    if "panel_permissions" in parsed_updates:
-        panel_sync = sync_panel_permissions(current["panel_permissions"], env=environ)
-        if not panel_sync.get("synced"):
-            current["panel_permissions"] = not current["panel_permissions"]
-        # The user has decided; there is nothing left to announce.
-        current.pop(PANEL_PERMISSIONS_NOTICE_KEY, None)
-
     if previous_statusline is not None:
         current[PREVIOUS_STATUSLINE_META_KEY] = previous_statusline
     _atomic_write_json(prefs_path, current, file_mode=0o600, restrict_parent_dir=True)
 
     result = load_preferences(env=environ, plugin_root=plugin_root)
     result["statusline_sync"] = statusline_sync
-    result["panel_permissions_sync"] = panel_sync
     return result
+
+
+def save_security_settings(
+    updates: Mapping[str, Any],
+    env: Optional[Mapping[str, str]] = None,
+    plugin_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Validate and persist security/policy settings (excerpt policy & panel permissions)."""
+    if not isinstance(updates, Mapping):
+        raise ValueError("Security settings update must be a mapping.")
+    unknown = sorted(set(updates) - SECURITY_SETTING_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Unknown security setting key(s): {', '.join(unknown)}. "
+            f"Allowed: {', '.join(sorted(SECURITY_SETTING_KEYS))}"
+        )
+    environ = env if env is not None else os.environ
+    if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
+        raise PermissionError("Preference writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
+
+    parsed: Dict[str, Any] = {}
+    if "prompt_excerpt_policy" in updates:
+        parsed["prompt_excerpt_policy"] = validate_prompt_excerpt_policy(updates["prompt_excerpt_policy"])
+    if "panel_permissions" in updates:
+        parsed["panel_permissions"] = parse_bool_value(updates["panel_permissions"])
+    if "detailed_panel_permissions" in updates:
+        parsed["detailed_panel_permissions"] = parse_bool_value(updates["detailed_panel_permissions"])
+
+    prefs_path = get_preferences_path(env=environ)
+    with _settings_lock(env=environ):
+        stored = _read_stored(prefs_path)
+        current, previous_statusline = _load_disk_record(stored)
+
+        effective_policy = parsed.get(
+            "prompt_excerpt_policy",
+            _coerce_stored_excerpt_policy(current.get("prompt_excerpt_policy")),
+        )
+        if parsed.get("detailed_panel_permissions") is True and not effective_policy.get("enabled"):
+            raise ValueError(
+                "Cannot enable detailed_panel_permissions while prompt_excerpt_policy is disabled."
+            )
+
+        if "prompt_excerpt_policy" in parsed:
+            current["prompt_excerpt_policy"] = parsed["prompt_excerpt_policy"]
+
+        panel_sync: Optional[Dict[str, Any]] = None
+        if "panel_permissions" in parsed:
+            want_safe = parsed["panel_permissions"]
+            if want_safe:
+                panel_sync = sync_panel_permissions(True, env=environ, rules=SAFE_PANEL_PERMISSION_RULES)
+                if panel_sync.get("synced"):
+                    prev_added = current.get(PANEL_PERMISSIONS_ADDED_RULES_KEY)
+                    added_set = set(prev_added) if isinstance(prev_added, list) else set()
+                    added_set.update(panel_sync.get("added") or [])
+                    current["panel_permissions"] = True
+                    current[PANEL_PERMISSIONS_OPT_IN_KEY] = True
+                    current[PANEL_PERMISSIONS_APPROVED_RULES_KEY] = list(SAFE_PANEL_PERMISSION_RULES)
+                    current[PANEL_PERMISSIONS_ADDED_RULES_KEY] = sorted(added_set)
+                    current.pop(PANEL_PERMISSIONS_NOTICE_KEY, None)
+            else:
+                prev_added = current.get(PANEL_PERMISSIONS_ADDED_RULES_KEY)
+                to_remove = prev_added if isinstance(prev_added, list) else SAFE_PANEL_PERMISSION_RULES
+                panel_sync = sync_panel_permissions(
+                    False,
+                    env=environ,
+                    rules=SAFE_PANEL_PERMISSION_RULES,
+                    remove_rules=to_remove,
+                )
+                if panel_sync.get("synced"):
+                    current["panel_permissions"] = False
+                    current[PANEL_PERMISSIONS_OPT_IN_KEY] = False
+                    current.pop(PANEL_PERMISSIONS_APPROVED_RULES_KEY, None)
+                    current.pop(PANEL_PERMISSIONS_ADDED_RULES_KEY, None)
+                    current.pop(PANEL_PERMISSIONS_NOTICE_KEY, None)
+
+        detailed_sync: Optional[Dict[str, Any]] = None
+        if "detailed_panel_permissions" in parsed:
+            want_det = parsed["detailed_panel_permissions"]
+            if want_det:
+                detailed_sync = sync_panel_permissions(True, env=environ, rules=DETAILED_PANEL_PERMISSION_RULES)
+                if detailed_sync.get("synced"):
+                    prev_added = current.get(DETAILED_PERMISSIONS_ADDED_RULES_KEY)
+                    added_set = set(prev_added) if isinstance(prev_added, list) else set()
+                    added_set.update(detailed_sync.get("added") or [])
+                    current["detailed_panel_permissions"] = True
+                    current[DETAILED_PERMISSIONS_OPT_IN_KEY] = True
+                    current[DETAILED_PERMISSIONS_ADDED_RULES_KEY] = sorted(added_set)
+            else:
+                prev_added = current.get(DETAILED_PERMISSIONS_ADDED_RULES_KEY)
+                to_remove = prev_added if isinstance(prev_added, list) else DETAILED_PANEL_PERMISSION_RULES
+                detailed_sync = sync_panel_permissions(
+                    False,
+                    env=environ,
+                    rules=DETAILED_PANEL_PERMISSION_RULES,
+                    remove_rules=to_remove,
+                )
+                if detailed_sync.get("synced"):
+                    current["detailed_panel_permissions"] = False
+                    current[DETAILED_PERMISSIONS_OPT_IN_KEY] = False
+                    current.pop(DETAILED_PERMISSIONS_ADDED_RULES_KEY, None)
+
+        if previous_statusline is not None:
+            current[PREVIOUS_STATUSLINE_META_KEY] = previous_statusline
+        _atomic_write_json(prefs_path, current, file_mode=0o600, restrict_parent_dir=True)
+
+        result = load_preferences(env=environ, plugin_root=plugin_root)
+        result["panel_permissions_sync"] = panel_sync
+        result["detailed_panel_permissions_sync"] = detailed_sync
+        return result

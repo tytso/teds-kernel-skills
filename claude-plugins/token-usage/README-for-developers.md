@@ -39,7 +39,7 @@ packages required).
   a **Subagents** toggle, an on-demand **Refresh** button, and an **Expand**
   button when the host supports full screen. When the host lets the panel call
   tools, it also shows:
-  - **Session | Leaderboard** tabs. The leaderboard has window, sort and size
+  - **Session | Breakdown | Leaderboard** tabs. The leaderboard has window, sort and size
     filters, Active Days / Streak / Peak Day cards and an activity heatmap
     whose grain follows the window: 15-minute slots for 24h, hourly for 7d,
     6-hour blocks for 30d, and daily for All Time. The sort menu sits on the
@@ -58,6 +58,9 @@ packages required).
 - `scripts/history_index.py` — Incremental local SQLite index for fast warm
   cross-session leaderboard scans (see
   [Leaderboard history index](#leaderboard-history-index)).
+- `scripts/cost_attribution.py` — Cost breakdown engine: splits a session's
+  per-call cost across tools and finds the calls and turns where cost spiked.
+  Shared byte-for-byte with the other variants.
 - `scripts/speed_telemetry.py` — Generation speed (tok/s) from transcript
   timestamps.
 - `scripts/preferences.py` — Persists plugin preferences in
@@ -68,6 +71,7 @@ packages required).
 - `scripts/model_catalog.json` — Bundled USD-per-1M-tokens pricing catalog and
   per-model maximum context window limits.
 - `tests/test_token_usage.py` — Unit tests.
+- `tests/test_cost_attribution.py` — Tests for the breakdown engine (shared).
 
 ## Accounting & Rendering Details
 
@@ -77,6 +81,21 @@ packages required).
   are shown for reference without double-counting. Claude Code repeats a
   response's usage on every transcript line it writes for it; each response is
   counted once. Compaction requests are included.
+- **Cost breakdown** (`get_token_usage_breakdown`, `--breakdown`): Computed
+  live from one session's transcript; nothing extra is stored. The reader
+  records, for each priced call, the tool calls the response made and the
+  content its request added (tool results, prompts, the previous response),
+  sized from its text. `cost_attribution.py` splits each call's uncached input
+  and cache-write cost across that content (scaled to the measured tokens), its
+  output cost across the tools it called, and its cache-read cost across what is
+  still in the context, so the buckets add up to the total. A spike is a call
+  costing at least 3× the median of the previous 20 calls of the same agent and
+  at least $0.02 more; its cause is the first of compaction, cache miss (model
+  switch, idle gap over the 5-minute cache TTL, or 1 hour when the call
+  wrote 1-hour cache, or invalidation), large tool result, long response,
+  new input or large context. Hints are short: a file basename, the first word
+  of a command, a URL hostname, an MCP server name, or a safe subagent role
+  identifier.
 - **Pricing**: Per-call, per-model, subagent, and combined USD cost, including
   separate 5-minute and 1-hour cache write rates, prompt-size price tiers, fast
   mode, US-only inference, web searches, and time-phased rates. A pricing entry
@@ -134,6 +153,13 @@ The panel calls the latter whenever ⚙ Preferences is open.
   - `format` *(`"markdown"` | `"artifact"` | `"json"` | `"text"`, default `"markdown"`)*:
     Text output format (`"artifact"` renders the Markdown dashboard).
 
+- **`get_token_usage_breakdown`** *(read-only)*: Per-tool cost, cost spikes
+  and costliest turns for one session. Takes `conversation_id`,
+  `transcript_path`, `app_data_dir`, `include_subagents`, `top` (1–50 spikes
+  and turns; default 5 spikes, 10 turns) and `format` (`"markdown"` |
+  `"artifact"` | `"text"` | `"json"`). The JSON report's `breakdown` holds
+  `buckets`, `spikes`, `turns` and a per-call `series` (capped at 2000 points).
+
 - **`get_token_usage_leaderboard`**
   - `window` *(string, default `"all"`)*: `"all"`, `"<N>d"` (`"7d"`, `"30d"`),
     hours (`"48"` or `"48h"`), `"5h"`, or `"weekly"`.
@@ -144,10 +170,15 @@ The panel calls the latter whenever ⚙ Preferences is open.
     and `format` *(as above)*.
 
 - **`get_token_usage_preferences`** / **`update_token_usage_preferences`**
-  *(`statusline`, `panel_permissions`: boolean; `format`: `text` or `json`)*:
+  *(`statusline`, `prompt_titles`: boolean; `format`: `text` or `json`)*:
   Inspect or change the plugin's preferences. The update tool installs or
-  removes the status line and the panel's allow rules. The skill does not
-  pre-approve it, so Claude Code asks before it runs.
+  removes the status line. The skill does not pre-approve it, so Claude Code
+  asks before it runs.
+
+- **`update_token_usage_security`** *(`prompt_excerpt_policy`: object;
+  `panel_permissions`, `detailed_panel_permissions`: boolean; `format`: `text`
+  or `json`)*: Turn prompt excerpts and the panel's allow rules on or off. The
+  skill does not pre-approve it either.
 
 The leaderboard response includes Active Days / Streak / Peak Day figures, a
 daily series and, for windows up to 35 days, a `bucket_series` in 15-minute,
@@ -160,11 +191,14 @@ advertise MCP Apps support, because Claude Code shows the model
 
 ### Server environment controls
 
-- `TOKEN_USAGE_DISABLE_LEADERBOARD=1` hides the leaderboard tool.
-- `TOKEN_USAGE_CURRENT_SESSION_ONLY=1` limits the conversation tool to the
-  current session and hides the leaderboard.
-- `TOKEN_USAGE_DISABLE_PREFS_WRITE=1` hides the update tool and blocks
-  preference writes.
+- `TOKEN_USAGE_DISABLE_LEADERBOARD=1` hides the leaderboard tool and makes
+  `--leaderboard` fail.
+- `TOKEN_USAGE_CURRENT_SESSION_ONLY=1` limits the MCP tools, both command-line
+  scripts and the status line to the session in `CLAUDE_CODE_SESSION_ID`, and
+  turns off the leaderboard and `--all`. If requests for the current session
+  are refused after switching sessions, restart Claude Code.
+- `TOKEN_USAGE_DISABLE_PREFS_WRITE=1` hides both settings tools and blocks
+  preference and security-setting writes.
 - `TOKEN_USAGE_DISABLE_SELF_UPDATE=1` hides `update_token_usage_plugin` and the
   panel's Update button (the version check still works).
 - `TOKEN_USAGE_UPDATE_REPO` / `TOKEN_USAGE_UPDATE_REF` change the GitHub
@@ -216,8 +250,9 @@ python3 scripts/token_usage.py --format artifact
 python3 scripts/token_usage.py --format json
 python3 scripts/token_usage.py --format statusline
 
-# Self-contained HTML snapshot. --output only writes under the plugin data
-# directory ($CLAUDE_PLUGIN_DATA); redirect stdout to write anywhere else.
+# Self-contained HTML snapshot. --output only writes under reports/ in the
+# plugin data directory ($CLAUDE_PLUGIN_DATA); redirect stdout to write
+# anywhere else.
 python3 scripts/token_usage.py --format html > token_usage.html
 
 # A specific session, or a different Claude config directory
@@ -239,6 +274,10 @@ python3 scripts/token_usage.py --all all
 python3 scripts/token_usage.py --all 5h
 python3 scripts/token_usage.py --all weekly
 python3 scripts/token_usage.py --all --hours 5h --format markdown
+
+# Cost breakdown: per-tool cost, spikes and costliest turns (N = spikes/turns)
+python3 scripts/token_usage.py --conversation-id <session-id> --breakdown
+python3 scripts/token_usage.py --breakdown 10 --format markdown
 
 # Cross-session leaderboard (all time by default, or any --all window)
 python3 scripts/token_usage.py --leaderboard
@@ -268,16 +307,28 @@ Disabling never removes a status line the plugin did not add.
 ### Panel permission rules
 
 Claude Desktop prompts, with only "Allow once", for every tool call the panel
-makes. A plugin cannot declare allow rules, so the MCP server adds
-`permissions.allow` entries for `get_conversation_token_usage`,
-`get_token_usage_leaderboard`, `get_token_usage_preferences` and
-`check_token_usage_plugin_update` when it starts. It does this once per
-version (recorded in `preferences.json`), skips rules the user lists under
-`deny` or `ask`, and takes a lock in the plugin data directory because Claude
-Code may start several servers at once. The next conversation report carries
-a one-time notice (`notices` in the JSON, a closing line in text). The
-`panel_permissions` preference removes the rules and stops them being added
-again. `TOKEN_USAGE_DISABLE_PREFS_WRITE=1` blocks it too.
+makes. A plugin cannot declare allow rules, so the user can opt in to having
+the MCP server add them to `permissions.allow` in `settings.json`. Starting or
+updating the plugin never adds rules.
+
+- `update_token_usage_security(panel_permissions=true)`, or
+  `scripts/detailed_report.py --enable-panel-permissions`, adds rules for
+  `get_conversation_token_usage`, `get_token_usage_breakdown`,
+  `get_token_usage_leaderboard`, `get_token_usage_preferences` and
+  `check_token_usage_plugin_update`.
+- `detailed_panel_permissions=true`, or `--enable-detailed-panel-permissions`,
+  adds one for `get_detailed_token_breakdown`. It is refused unless
+  `prompt_excerpt_policy` is enabled.
+
+Rules the user lists under `deny` or `ask` are skipped. `preferences.json`
+records which rules the plugin added, and turning a setting off removes only
+those. Changes take a lock in the plugin data directory because Claude Code may
+start several servers at once. `TOKEN_USAGE_DISABLE_PREFS_WRITE=1` blocks them.
+
+Versions 1.3.x added the read-only rules at startup. `ensure_panel_permissions()`
+removes them once, unless the user has since opted in, and the next conversation
+report carries a one-time notice (`notices` in the JSON, a closing line in
+text).
 
 Manual entry (when testing from a checkout, point to your checkout's
 `scripts/statusline.py`):

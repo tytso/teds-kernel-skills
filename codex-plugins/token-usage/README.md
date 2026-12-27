@@ -17,6 +17,13 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
   output, reasoning, and total tokens for every model used in a thread
   (including the subagent threads it spawned), along with call counts, cache
   hit rate, estimated API-equivalent USD cost, and estimated cache savings.
+- **Where the cost went**: See which tools (Read, Bash, Grep, each MCP
+  server) cost the most, which calls made the cost jump (a large file read, a
+  cache that expired after an idle gap, a model switch, a compaction) and
+  which turns were the most expensive, for the current thread or any
+  thread on the leaderboard. Ask in chat, or open the panel's **Breakdown**
+  tab where Codex shows the panel. The per-tool split is an estimate: tool
+  results are sized from their text.
 - **Context window usage**: Track your current thread's context use against
   the model's usable window, with a warning at 80% or higher so you know when
   to run `/compact`.
@@ -34,7 +41,7 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
   network call.
 - **Dashboards**: Get the report in chat, as a Markdown dashboard, or as a
   standalone HTML page. Hosts that render MCP Apps also get an interactive
-  **Session | Leaderboard** panel.
+  **Session | Breakdown | Leaderboard** panel.
 - **Zero extra dependencies**: Uses standard Python 3 (3.9+) only — nothing
   extra to install.
 
@@ -105,6 +112,8 @@ Run `$token-usage` (or `/token-usage`) in chat, or ask in plain language:
 
 > Show my all-time token usage leaderboard and heaviest threads.
 
+> Which tools cost the most in this thread, and why did the cost jump?
+
 You can also ask for usage over the last day or week (or the current 5-hour
 window), a dashboard, or to turn the status line on or off, and the skill does
 the rest.
@@ -166,6 +175,13 @@ following generates the top 20 threads by cost over the last 30 days:
 token_usage.py --leaderboard --top 20 --sort cost --all 30d
 ```
 
+To see which tools cost the most and where the cost jumped in the current
+thread, use `--breakdown` (add a number to list more spikes and turns):
+
+```bash
+token_usage.py --breakdown --format markdown
+```
+
 There are more options and functionality supported by `token_usage.py`. To see
 the complete list, use the `--help` option. For example, if you want the report
 in an alternate format (including Markdown, JSON, or a standalone HTML
@@ -197,12 +213,27 @@ hosts (SSH, `--remote`) are counted on that host — run the script there.
 
 - **Completed turns**: Token counts reflect completed responses; the currently
   streaming response is included as soon as it finishes.
+- **Cost breakdown**: The model provider reports tokens per request, not per
+  tool, so the breakdown estimates each tool's share. It sizes the content a
+  request added (tool results, prompts, the previous response) from its text,
+  scales those sizes to the request's measured new tokens, and splits each
+  later request's cache-read cost across what is still in the context. The
+  per-tool costs add up to the thread's estimated cost.
 - **Estimated costs**: USD figures are API-equivalent estimates derived from
   token counts and do not represent subscription limit drawdowns. If any model
   does not have published pricing, totals are marked with `+` rather than
   guessing a price.
 - **Reasoning tokens**: Shown for reference and never double-counted in
   totals.
+- **Prompts as titles**: A thread without a title is listed by its first
+  prompt. To show `(untitled)` instead, ask Codex to turn off the
+  token-usage `prompt_titles` preference.
+- **Restricting the plugin**: Set these environment variables to `1` before
+  starting Codex:
+  - `TOKEN_USAGE_CURRENT_SESSION_ONLY` reports only on the current thread.
+  - `TOKEN_USAGE_DISABLE_PREFS_WRITE` stops the plugin, and anything that
+    asks it to, from changing its preferences or security settings.
+  - `TOKEN_USAGE_DISABLE_SELF_UPDATE` turns off updates from within the plugin.
 - **Privacy**: Token counts, costs, the leaderboard and plan limits are all read
   from files on this computer, and the plugin never reads your credentials. The
   one exception is updates: opening ⚙ Preferences, or asking whether an update

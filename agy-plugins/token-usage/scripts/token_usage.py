@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import cost_attribution  # noqa: E402
 import history_index  # noqa: E402
 import preferences  # noqa: E402
 import speed_telemetry  # noqa: E402
@@ -65,6 +67,7 @@ _MD_ESCAPE_RE = re.compile(r"([\\|`\[\]<>*_~$])")
 
 DEFAULT_ALL_HOURS = 24.0
 _ALL_DEFAULT_SENTINEL = "__DEFAULT__"
+_BREAKDOWN_DEFAULT_SENTINEL = object()
 BUCKET_WINDOW_ALIASES: Dict[str, str] = {
     "5h": "5h",
     "5hr": "5h",
@@ -1831,8 +1834,8 @@ def _read_jsonl_steps(
                 malformed += 1
                 continue
 
-            step_idx = obj.get("step_index")
-            if isinstance(step_idx, int) and not isinstance(step_idx, bool):
+            step_idx = _safe_int(obj.get("step_index"))
+            if step_idx is not None:
                 existing = index_to_pos.get(step_idx)
                 if existing is not None:
                     records[existing] = obj
@@ -2108,9 +2111,13 @@ def _totals_from_models(models: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _extract_role_from_args(args: Any) -> Optional[str]:
+    """Return the subagent's role if it is a short identifier.
+
+    Reports reach the model, and a free-form role could carry instructions.
+    """
     if not isinstance(args, Mapping):
         return None
-    role = args.get("Role") or args.get("role") or args.get("Description") or args.get("description")
+    role = args.get("Role") or args.get("role")
     if isinstance(role, str):
         cleaned = role.strip()
         if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
@@ -2120,13 +2127,23 @@ def _extract_role_from_args(args: Any) -> Optional[str]:
                     cleaned = unquoted.strip()
             except json.JSONDecodeError:
                 pass
-        cleaned = _strip_control_chars(cleaned)
-        return cleaned or None
+        return cost_attribution.safe_agent_label(cleaned)
     return None
 
 
-def _load_full_step_contents(transcript_path: Path, needed_indices: Set[int]) -> Dict[int, str]:
-    if not needed_indices:
+def _read_full_steps(
+    transcript_path: Path,
+    needed_indices: Set[int],
+    *,
+    lengths_only: bool = False,
+) -> Dict[int, Any]:
+    """Read requested step contents or lengths from transcript_full.jsonl.
+
+    Short-circuits when `needed_indices` is empty or when `transcript_path` is
+    already `transcript_full.jsonl`. Never early-exits on first match because
+    repeated `step_index` entries use latest-record-wins semantics.
+    """
+    if not needed_indices or transcript_path.name == "transcript_full.jsonl":
         return {}
     full_path = _resolve_within(
         transcript_path.with_name("transcript_full.jsonl"),
@@ -2134,7 +2151,7 @@ def _load_full_step_contents(transcript_path: Path, needed_indices: Set[int]) ->
     )
     if full_path is None or not full_path.is_file():
         return {}
-    result: Dict[int, str] = {}
+    result: Dict[int, Any] = {}
     try:
         if full_path.stat().st_size > _max_transcript_bytes():
             return {}
@@ -2149,14 +2166,24 @@ def _load_full_step_contents(transcript_path: Path, needed_indices: Set[int]) ->
                     continue
                 if not isinstance(obj, dict):
                     continue
-                idx = obj.get("step_index")
-                if isinstance(idx, int) and idx in needed_indices:
+                idx = _safe_int(obj.get("step_index"))
+                if idx is not None and idx in needed_indices:
                     content = obj.get("content")
                     if isinstance(content, str):
-                        result[idx] = content
+                        result[idx] = len(content) if lengths_only else content
     except OSError:
         return {}
     return result
+
+
+def _load_full_step_lengths(transcript_path: Path, needed_indices: Set[int]) -> Dict[int, int]:
+    """Read only content lengths from transcript_full.jsonl without retaining step bodies."""
+    return _read_full_steps(transcript_path, needed_indices, lengths_only=True)
+
+
+def _load_full_step_contents(transcript_path: Path, needed_indices: Set[int]) -> Dict[int, str]:
+    """Read full step content bodies from transcript_full.jsonl for unresolved indices."""
+    return _read_full_steps(transcript_path, needed_indices, lengths_only=False)
 
 
 def discover_subagents(
@@ -2164,16 +2191,17 @@ def discover_subagents(
     steps: List[Dict[str, Any]],
     current_conversation_id: Optional[str] = None,
 ) -> List[Dict[str, Optional[str]]]:
-    """Discover spawned subagent conversation IDs from transcript steps."""
+    """Discover spawned subagent conversation IDs from transcript steps (compact-first)."""
     active_roles: List[Optional[str]] = []
+    active_tools: List[str] = []
     in_subagent_window = False
-    candidate_steps: List[Tuple[Dict[str, Any], List[Optional[str]]]] = []
-    truncated_indices: Set[int] = set()
+    candidate_steps: List[Tuple[Dict[str, Any], List[Optional[str]], List[str]]] = []
 
     for step in steps:
         step_type = step.get("type")
         if step_type == "PLANNER_RESPONSE":
             active_roles = []
+            active_tools = []
             tool_calls = step.get("tool_calls")
             if isinstance(tool_calls, list):
                 for tc in tool_calls:
@@ -2181,13 +2209,15 @@ def discover_subagents(
                         continue
                     name = tc.get("name")
                     if isinstance(name, str) and name in SUBAGENT_TOOL_NAMES:
+                        active_tools.append(name)
                         active_roles.append(_extract_role_from_args(tc.get("args")))
-            in_subagent_window = bool(active_roles)
+            in_subagent_window = bool(active_tools)
             continue
 
         if step_type == "USER_INPUT":
             in_subagent_window = False
             active_roles = []
+            active_tools = []
             continue
 
         if not in_subagent_window:
@@ -2197,26 +2227,47 @@ def discover_subagents(
         if isinstance(tool_name, str) and tool_name and tool_name not in SUBAGENT_TOOL_NAMES:
             continue
 
-        candidate_steps.append((step, list(active_roles)))
+        candidate_steps.append((step, list(active_roles), list(active_tools)))
+
+    self_id = current_conversation_id.lower() if current_conversation_id else None
+    unresolved_indices: Set[int] = set()
+    compact_seen: Set[str] = set()
+    for step, _roles, tools in candidate_steps:
         truncated_fields = step.get("truncated_fields")
-        step_idx = step.get("step_index")
-        if (
+        step_idx = _safe_int(step.get("step_index"))
+        is_truncated = (
             isinstance(truncated_fields, list)
             and "content" in truncated_fields
-            and isinstance(step_idx, int)
-        ):
-            truncated_indices.add(step_idx)
+            and step_idx is not None
+        )
+        compact_content = step.get("content") if isinstance(step.get("content"), str) else ""
+        compact_valid_ids = [
+            m.group(1).lower()
+            for m in SUBAGENT_ID_CONTEXT_RE.finditer(compact_content)
+            if m.group(1).lower() != self_id
+        ]
+        # Skip full-transcript recovery ONLY when the window is a single
+        # invoke_subagent call and compact text already yields a fresh valid non-self ID.
+        if is_truncated:
+            fresh_compact = [cid for cid in compact_valid_ids if cid not in compact_seen]
+            if tools == ["invoke_subagent"] and len(fresh_compact) >= 1:
+                compact_seen.update(fresh_compact)
+            else:
+                unresolved_indices.add(step_idx)
+        else:
+            compact_seen.update(compact_valid_ids)
 
-    full_contents = _load_full_step_contents(transcript_path, truncated_indices)
-    self_id = current_conversation_id.lower() if current_conversation_id else None
+    full_contents = (
+        _load_full_step_contents(transcript_path, unresolved_indices) if unresolved_indices else {}
+    )
 
     discovered: List[Dict[str, Optional[str]]] = []
     seen_ids: Set[str] = set()
 
-    for step, roles in candidate_steps:
-        step_idx = step.get("step_index")
+    for step, roles, _tools in candidate_steps:
+        step_idx = _safe_int(step.get("step_index"))
         content = ""
-        if isinstance(step_idx, int) and step_idx in full_contents:
+        if step_idx is not None and step_idx in full_contents:
             content = full_contents[step_idx]
         elif isinstance(step.get("content"), str):
             content = step["content"]
@@ -2255,6 +2306,9 @@ def _parse_steps_usage(
     pricing_catalog: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
     now: Optional[datetime] = None,
+    collect_events: bool = False,
+    include_prompt_previews: bool = False,
+    precomputed_subagent_refs: Optional[List[Dict[str, Optional[str]]]] = None,
 ) -> Dict[str, Any]:
     since_utc = _utc_now(since) if since is not None else None
     default_price_dt = _utc_now(now)
@@ -2273,10 +2327,11 @@ def _parse_steps_usage(
     fallback_mtime_loaded = False
     usage_records: List[Dict[str, Any]] = []
 
-    for step in steps:
+    for step_pos, step in enumerate(steps):
         rec = _extract_usage_record(step)
         if rec is None:
             continue
+        rec["step_pos"] = step_pos
         step_dt = _parse_iso_timestamp(rec["created_at"])
         if step_dt is None and not fallback_mtime_loaded:
             fallback_mtime_loaded = True
@@ -2342,13 +2397,30 @@ def _parse_steps_usage(
             m["median_tps"] = ms.get("median_tps")
             m["peak_tps"] = ms.get("peak_tps")
             m["measured_speed_calls"] = ms.get("measured_calls", 0)
-    subagent_refs = (
-        discover_subagents(path, steps, current_conversation_id=conversation_id)
-        if include_subagents
-        else []
-    )
+    if not include_subagents:
+        subagent_refs = []
+    elif precomputed_subagent_refs is not None:
+        subagent_refs = precomputed_subagent_refs
+    else:
+        subagent_refs = discover_subagents(path, steps, current_conversation_id=conversation_id)
 
+    events = (
+        {
+            "breakdown_rows": _breakdown_rows(
+                path,
+                steps,
+                usage_records,
+                conversation_id=conversation_id,
+                pricing_catalog=pricing_catalog,
+                env=env,
+                include_prompt_previews=include_prompt_previews,
+            )
+        }
+        if collect_events
+        else {}
+    )
     return {
+        **events,
         "conversation_id": conversation_id,
         "transcript_path": str(path),
         "malformed_lines": malformed_lines,
@@ -2363,6 +2435,321 @@ def _parse_steps_usage(
     }
 
 
+_USER_REQUEST_TAG_RE = re.compile(r"</?USER_REQUEST>", re.IGNORECASE)
+_USER_REQUEST_BLOCK_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.IGNORECASE | re.DOTALL)
+_METADATA_BLOCK_RE = re.compile(r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*", re.IGNORECASE | re.DOTALL)
+_TRUNCATED_BYTES_RE = re.compile(r"\n?<truncated (\d+) bytes>\n?")
+_SYSTEM_STEP_TYPES = frozenset({"SYSTEM_MESSAGE", "CONVERSATION_HISTORY", "CHECKPOINT"})
+_MCP_WRAPPER_TOOLS = frozenset({"call_mcp_tool", "list_resources", "read_resource"})
+_MCP_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+
+
+def _extract_prompt_preview(content: str) -> Optional[str]:
+    """Extract a short preview of the user's request without injected metadata tags."""
+    match = _USER_REQUEST_BLOCK_RE.search(content)
+    if match:
+        text = match.group(1)
+    else:
+        text = _USER_REQUEST_TAG_RE.sub(" ", _METADATA_BLOCK_RE.sub(" ", content))
+    return cost_attribution.clean_text(text, 60) or None
+
+
+def _normalize_tool_call(name: str, args: Mapping[str, Any]) -> Tuple[str, Optional[str]]:
+    """Unpack Antigravity MCP wrapper calls to mcp__<server>__<tool> for per-server attribution."""
+    norm = name
+    if name in _MCP_WRAPPER_TOOLS:
+        server = args.get("ServerName")
+        if isinstance(server, str):
+            server_s = server.strip()
+            if server_s and _MCP_IDENT_RE.fullmatch(server_s):
+                tool_clean = name
+                if name == "call_mcp_tool":
+                    tool = args.get("ToolName")
+                    if isinstance(tool, str):
+                        tool_s = tool.strip()
+                        if tool_s and _MCP_IDENT_RE.fullmatch(tool_s):
+                            tool_clean = tool_s
+                norm = f"mcp__{server_s}__{tool_clean}"
+    return norm, cost_attribution.tool_hint(norm, args)
+
+
+def _unquote_tool_args(args: Any) -> Dict[str, Any]:
+    """Antigravity stores each tool argument as JSON text; decode the strings."""
+    if not isinstance(args, Mapping):
+        return {}
+    out: Dict[str, Any] = {}
+    for key, val in args.items():
+        if isinstance(val, str):
+            text = val.strip()
+            if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+                try:
+                    val = json.loads(text)
+                except json.JSONDecodeError:
+                    pass
+        out[str(key)] = val
+    return out
+
+
+_AGY_GUARANTEED_TTL_START = datetime(2027, 1, 12, 0, 0, 0, tzinfo=timezone.utc)
+_AGY_GUARANTEED_TTL_SECONDS = 300.0
+
+
+def _agy_row_cache_ttl_seconds(
+    at_dt: Optional[datetime],
+    pricing_catalog: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    billing_channel: Optional[str] = None,
+) -> Optional[float]:
+    """Return 300s guaranteed cache TTL on/after 2027-01-12 for Antigravity flat-rate subscription."""
+    if at_dt is None or at_dt < _AGY_GUARANTEED_TTL_START:
+        return None
+    environ = env if env is not None else os.environ
+    if (environ.get("TOKEN_USAGE_MODEL_PRICING") or "").strip() or _parse_env_model_pricing(env):
+        return None
+    explicit_or_env = (
+        billing_channel.strip().lower()
+        if isinstance(billing_channel, str) and billing_channel.strip()
+        else (environ.get("TOKEN_USAGE_BILLING_CHANNEL") or "").strip().lower() or None
+    )
+    catalog = pricing_catalog if pricing_catalog is not None else load_pricing_catalog(env=env)
+    cat_channel = (
+        catalog.get("channel").strip().lower()
+        if isinstance(catalog, Mapping)
+        and isinstance(catalog.get("channel"), str)
+        and catalog.get("channel").strip()
+        else None
+    )
+    eff_channel = explicit_or_env or cat_channel
+    if eff_channel == "google_antigravity":
+        return _AGY_GUARANTEED_TTL_SECONDS
+    return None
+
+
+def _ns_to_dt(ts_ns: Any) -> Optional[datetime]:
+    if isinstance(ts_ns, int) and not isinstance(ts_ns, bool) and ts_ns > 0:
+        return datetime.fromtimestamp(ts_ns / 1_000_000_000.0, tz=timezone.utc)
+    return None
+
+
+def _build_hook_timing_by_step(
+    conversation_id: Optional[str],
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[int, Dict[str, Optional[datetime]]]:
+    """Index Tier 2 PreInvocation/Stop hook timestamps by normalized integer step_index."""
+    events = speed_telemetry.load_hook_telemetry(conversation_id, env=env)
+    by_step: Dict[int, Dict[str, Optional[datetime]]] = {}
+    for idx, ev in enumerate(events):
+        if ev.get("event") != "start":
+            continue
+        step_idx = _safe_int(ev.get("step_index"))
+        if step_idx is None:
+            continue
+        start_dt = _ns_to_dt(ev.get("ts_ns"))
+        stop_dt: Optional[datetime] = None
+        if idx + 1 < len(events) and events[idx + 1].get("event") == "stop":
+            stop_dt = _ns_to_dt(events[idx + 1].get("ts_ns"))
+        by_step[step_idx] = {"start": start_dt, "stop": stop_dt}
+    return by_step
+
+
+def _step_explicit_timing(step: Mapping[str, Any]) -> Tuple[Optional[datetime], Optional[datetime]]:
+    """Extract explicit started_at/completed_at (or started_at+duration_ms) if emitted."""
+    start_dt = _parse_iso_timestamp(step.get("started_at"))
+    end_dt = _parse_iso_timestamp(step.get("completed_at"))
+    if start_dt is not None and end_dt is None:
+        dur_ms = step.get("duration_ms")
+        if isinstance(dur_ms, (int, float)) and not isinstance(dur_ms, bool) and math.isfinite(float(dur_ms)) and dur_ms >= 0:
+            end_dt = start_dt + timedelta(milliseconds=float(dur_ms))
+    return start_dt, end_dt
+
+
+def _breakdown_rows(
+    path: Path,
+    steps: List[Dict[str, Any]],
+    usage_records: List[Dict[str, Any]],
+    *,
+    conversation_id: Optional[str] = None,
+    pricing_catalog: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    include_prompt_previews: bool = False,
+) -> List[Dict[str, Any]]:
+    """Turn transcript steps into cost_attribution rows (see that module).
+
+    A PLANNER_RESPONSE step is one model call; its tool_calls are what it
+    emitted. MODEL steps after it, up to the next call, are the results of
+    those tool calls in order, SYSTEM steps (including compaction CHECKPOINTs)
+    do not consume the tool queue, and a USER_INPUT step is a new prompt. All
+    of it is fed to the next call.
+    """
+    by_pos = {rec["step_pos"]: rec for rec in usage_records if "step_pos" in rec}
+    hook_timing = _build_hook_timing_by_step(conversation_id, env=env)
+    estimated_chars: Dict[int, int] = {}
+    fallback_truncated: Set[int] = set()
+    for pos, step in enumerate(steps):
+        content = step.get("content") if isinstance(step.get("content"), str) else ""
+        fields = step.get("truncated_fields")
+        if isinstance(fields, list) and "content" in fields:
+            marker = _TRUNCATED_BYTES_RE.search(content)
+            if marker:
+                estimated_chars[pos] = max(0, len(content) - len(marker.group(0)) + int(marker.group(1)))
+            else:
+                idx = _safe_int(step.get("step_index"))
+                if idx is not None:
+                    fallback_truncated.add(idx)
+    full_lengths = _load_full_step_lengths(path, fallback_truncated) if fallback_truncated else {}
+
+    rows: List[Dict[str, Any]] = []
+    fed: List[Dict[str, Any]] = []
+    queue: List[Dict[str, Any]] = []
+    turn = 0
+    prompt_preview: Optional[str] = None
+    pending_reset = False
+    last_user_dt: Optional[datetime] = None
+    # Track previous PLANNER_RESPONSE timing metadata for Layer 1 / Layer 2 idle-gap calculation.
+    prev_meta: Optional[Dict[str, Any]] = None
+    for pos, step in enumerate(steps):
+        step_type = step.get("type")
+        rec = by_pos.get(pos)
+        idx = _safe_int(step.get("step_index"))
+        content = step.get("content") if isinstance(step.get("content"), str) else ""
+        if pos in estimated_chars:
+            chars = estimated_chars[pos]
+        elif idx is not None and idx in full_lengths:
+            chars = full_lengths[idx]
+        else:
+            chars = len(content)
+        if step_type == "USER_INPUT":
+            turn += 1
+            prompt_preview = _extract_prompt_preview(content) if include_prompt_previews else None
+            u_dt = _parse_iso_timestamp(step.get("created_at"))
+            if u_dt is not None:
+                last_user_dt = u_dt
+            fed.append({"kind": "prompt", "chars": chars})
+            queue = []
+            continue
+        if rec is not None:
+            emitted: List[Dict[str, Any]] = []
+            calls = step.get("tool_calls")
+            for tc in calls if isinstance(calls, list) else []:
+                if not isinstance(tc, Mapping) or not isinstance(tc.get("name"), str):
+                    continue
+                args = _unquote_tool_args(tc.get("args"))
+                norm_name, hint = _normalize_tool_call(tc["name"], args)
+                emitted.append({"name": norm_name, "hint": hint})
+            cur_dt = _parse_iso_timestamp(rec.get("created_at"))
+            cur_out = int(rec.get("output_tokens") or 0)
+            row = dict(rec)
+            row.update(
+                {
+                    "when": rec.get("created_at"),
+                    "emitted": emitted,
+                    "fed": fed,
+                    "turn": turn or None,
+                    "prompt_preview": prompt_preview if include_prompt_previews else None,
+                    "cache_ttl_seconds": _agy_row_cache_ttl_seconds(
+                        cur_dt, pricing_catalog=pricing_catalog, env=env
+                    ),
+                }
+            )
+            # Layer 1: explicit step timestamps, else verified Tier 2 hook timestamps.
+            exp_start, exp_end = _step_explicit_timing(step)
+            layer1_start: Optional[datetime] = exp_start
+            layer1_end: Optional[datetime] = exp_end
+            if layer1_start is None and idx is not None and idx in hook_timing:
+                h = hook_timing[idx]
+                layer1_start = h.get("start")
+                # Attach hook stop_ts_ns ONLY to a terminal non-tool-calling PLANNER_RESPONSE.
+                if not emitted and h.get("stop") is not None:
+                    layer1_end = h.get("stop")
+            if layer1_start is not None:
+                row["turn_start"] = layer1_start.isoformat()
+            if layer1_end is not None:
+                row["turn_end"] = layer1_end.isoformat()
+
+            # Check whether Layer 1 gives a verified monotonic measured idle gap from prev_meta.
+            used_layer1 = False
+            if prev_meta is not None:
+                p_start = prev_meta.get("layer1_start")
+                p_end = prev_meta.get("layer1_end")
+                if (
+                    p_end is not None
+                    and layer1_start is not None
+                    and (p_start is None or p_start <= p_end)
+                    and p_end <= layer1_start
+                    and (layer1_end is None or layer1_start <= layer1_end)
+                ):
+                    used_layer1 = True
+                    row["gap_is_upper_bound"] = False
+                else:
+                    # Layer 2: stamping-invariant upper bound when hooks are absent/incomplete/inconsistent.
+                    p_dt = prev_meta.get("created_dt")
+                    p_out = prev_meta.get("output_tokens", 0)
+                    p_had_tools = prev_meta.get("had_tools", False)
+                    if p_dt is not None:
+                        if not p_had_tools:
+                            # After text-only PLANNER_RESPONSE: u2.created_at - p1.created_at (fallback p2 - p1).
+                            if last_user_dt is not None:
+                                diff = (last_user_dt - p_dt).total_seconds()
+                                rel_out = p_out
+                            elif cur_dt is not None:
+                                diff = (cur_dt - p_dt).total_seconds()
+                                rel_out = max(p_out, cur_out)
+                            else:
+                                diff = -1.0
+                                rel_out = p_out
+                        else:
+                            # After tool-calling PLANNER_RESPONSE: p2.created_at - p1.created_at (never r.created_at).
+                            diff = (cur_dt - p_dt).total_seconds() if cur_dt is not None else -1.0
+                            rel_out = max(p_out, cur_out)
+                        if diff >= 0:
+                            row["gap_is_upper_bound"] = True
+                            row["idle_gap_upper_bound_seconds"] = diff
+                            row["allowance_output_tokens"] = rel_out
+
+            if pending_reset:
+                row["reset_context"] = True
+                pending_reset = False
+            rows.append(row)
+            prev_meta = {
+                "created_dt": cur_dt,
+                "output_tokens": cur_out,
+                "had_tools": bool(emitted),
+                "layer1_start": layer1_start,
+                "layer1_end": layer1_end,
+            }
+            last_user_dt = None
+            fed = []
+            queue = list(emitted)
+            continue
+        if step_type == "PLANNER_RESPONSE":
+            continue
+        if step.get("source") == "SYSTEM" or step_type in _SYSTEM_STEP_TYPES:
+            if step_type == "CHECKPOINT" and content.lstrip().startswith("# Resuming from a compaction"):
+                pending_reset = True
+                queue = []
+                fed = [{"kind": "other", "chars": chars}] if chars else []
+            elif chars:
+                fed.append({"kind": "other", "chars": chars})
+            continue
+        tool = queue.pop(0) if queue else None
+        raw_name = step.get("tool_name") or step.get("name")
+        if tool and (not isinstance(raw_name, str) or not raw_name or raw_name in _MCP_WRAPPER_TOOLS):
+            name = tool["name"]
+        elif isinstance(raw_name, str) and raw_name:
+            name = raw_name
+        else:
+            name = "tool output"
+        fed.append(
+            {
+                "kind": "tool_result",
+                "name": name,
+                "hint": tool.get("hint") if tool and tool.get("name") == name else None,
+                "chars": chars,
+            }
+        )
+    return rows
+
+
 def parse_transcript_file(
     path: Path,
     conversation_id: Optional[str] = None,
@@ -2371,6 +2758,8 @@ def parse_transcript_file(
     pricing_catalog: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
     now: Optional[datetime] = None,
+    collect_events: bool = False,
+    include_prompt_previews: bool = False,
 ) -> Dict[str, Any]:
     """Parse a single transcript.jsonl file and aggregate model token and cost usage."""
     steps, malformed_lines = _read_jsonl_steps(path)
@@ -2384,6 +2773,8 @@ def parse_transcript_file(
         pricing_catalog=pricing_catalog,
         env=env,
         now=now,
+        collect_events=collect_events,
+        include_prompt_previews=include_prompt_previews,
     )
 
 
@@ -2410,7 +2801,11 @@ def _analyze_recursive(
     pricing_catalog: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
     now: Optional[datetime] = None,
+    collect_events: bool = False,
+    include_prompt_previews: bool = False,
+    subagent_refs_cache: Optional[Dict[Path, List[Dict[str, Optional[str]]]]] = None,
 ) -> Dict[str, Any]:
+    cached_refs = subagent_refs_cache.get(tx_path) if subagent_refs_cache is not None else None
     if step_cache is not None and tx_path in step_cache:
         steps, malformed_lines = step_cache[tx_path]
         parsed = _parse_steps_usage(
@@ -2423,6 +2818,9 @@ def _analyze_recursive(
             pricing_catalog=pricing_catalog,
             env=env,
             now=now,
+            collect_events=collect_events,
+            include_prompt_previews=include_prompt_previews,
+            precomputed_subagent_refs=cached_refs,
         )
     else:
         parsed = parse_transcript_file(
@@ -2433,6 +2831,8 @@ def _analyze_recursive(
             pricing_catalog=pricing_catalog,
             env=env,
             now=now,
+            collect_events=collect_events,
+            include_prompt_previews=include_prompt_previews,
         )
 
     subagents: List[Dict[str, Any]] = []
@@ -2471,6 +2871,9 @@ def _analyze_recursive(
                     pricing_catalog=pricing_catalog,
                     env=env,
                     now=now,
+                    collect_events=collect_events,
+                    include_prompt_previews=False,
+                    subagent_refs_cache=subagent_refs_cache,
                 )
             except (OSError, ValueError) as exc:
                 unreadable_subagents.append(
@@ -2501,6 +2904,16 @@ def _analyze_recursive(
                 )
             subagents.extend(sub_data["subagents"])
             unreadable_subagents.extend(sub_data["unreadable_subagents"])
+            if collect_events:
+                # A subagent's calls carry its own id; its nested subagents'
+                # rows arrive already tagged.
+                safe_label = cost_attribution.safe_agent_label(role, sub_cid)
+                for row in sub_data.get("breakdown_rows") or []:
+                    if row.get("agent") is None:
+                        row["agent"] = sub_cid
+                        row["agent_label"] = safe_label
+                        row["turn"] = None
+                    parsed.setdefault("breakdown_rows", []).append(row)
 
     max_activity_dt = _parse_iso_timestamp(parsed.get("last_activity"))
     for sub in subagents:
@@ -2529,8 +2942,17 @@ def analyze_conversation(
     runtime_used_percent: Optional[float] = None,
     pricing_file: Optional[str] = None,
     now: Optional[datetime] = None,
+    include_breakdown: bool = True,
+    full_breakdown: bool = False,
+    breakdown_top: Optional[int] = None,
+    include_prompt_previews: bool = False,
 ) -> Dict[str, Any]:
-    """Resolve and analyze an Antigravity conversation (and optional subagents/quota)."""
+    """Resolve and analyze an Antigravity conversation (and optional subagents/quota).
+
+    With include_breakdown the report carries `breakdown_summary`, the top
+    tools and cost spikes (see cost_attribution); full_breakdown adds the
+    whole `breakdown`, with breakdown_top spikes and turns.
+    """
     if max_context_tokens is not None and (
         isinstance(max_context_tokens, bool)
         or not isinstance(max_context_tokens, int)
@@ -2538,6 +2960,14 @@ def analyze_conversation(
     ):
         raise ValueError(
             f"max_context_tokens must be a positive integer, got {max_context_tokens!r}"
+        )
+    if breakdown_top is not None and (
+        isinstance(breakdown_top, bool)
+        or not isinstance(breakdown_top, int)
+        or not 1 <= breakdown_top <= MAX_BREAKDOWN_TOP
+    ):
+        raise ValueError(
+            f"top must be an integer from 1 to {MAX_BREAKDOWN_TOP}, got {breakdown_top!r}"
         )
 
     pricing_catalog = load_pricing_catalog(pricing_file=pricing_file, env=env)
@@ -2551,6 +2981,7 @@ def analyze_conversation(
     if resolved_cid:
         visited.add(resolved_cid.lower())
 
+    want_previews = bool(include_prompt_previews and full_breakdown)
     main = _analyze_recursive(
         tx_path=tx_path,
         conversation_id=resolved_cid,
@@ -2561,7 +2992,25 @@ def analyze_conversation(
         pricing_catalog=pricing_catalog,
         env=env,
         now=now,
+        collect_events=include_breakdown or full_breakdown,
+        include_prompt_previews=want_previews,
     )
+    breakdown_extra: Dict[str, Any] = {}
+    if full_breakdown:
+        breakdown = _build_breakdown(
+            main.pop("breakdown_rows", None) or [],
+            breakdown_top,
+            include_prompt_previews=want_previews,
+            summary_only=False,
+        )
+        breakdown_extra["breakdown_summary"] = cost_attribution.summary(breakdown)
+        breakdown_extra["breakdown"] = breakdown
+    elif include_breakdown:
+        breakdown_extra["breakdown_summary"] = _build_breakdown(
+            main.pop("breakdown_rows", None) or [],
+            breakdown_top,
+            summary_only=True,
+        )
 
     all_model_lists = [main["models"]] + [s["models"] for s in main["subagents"]]
     combined_models, combined_totals = _aggregate_models(all_model_lists)
@@ -2627,7 +3076,43 @@ def analyze_conversation(
         "combined_models": combined_models,
         "combined_totals": combined_totals,
         "quota": resolved_quota,
+        **breakdown_extra,
     }
+
+
+DEFAULT_BREAKDOWN_SPIKES = 5
+DEFAULT_BREAKDOWN_TURNS = 10
+MAX_BREAKDOWN_TOP = 50
+
+
+def _build_breakdown(
+    rows: List[Dict[str, Any]],
+    top: Optional[int],
+    *,
+    include_prompt_previews: bool = False,
+    summary_only: bool = False,
+) -> Dict[str, Any]:
+    """Attribute a conversation's cost with the shared engine.
+
+    Gemini's implicit prompt caching has no fixed lifetime to compare an
+    idle gap with (except confirmed 2027-01-12+ flat-rate rows carrying an
+    explicit `cache_ttl_seconds`), so cache misses are reported with the gap alone.
+    """
+    if top is not None and (isinstance(top, bool) or not isinstance(top, int) or not 1 <= top <= MAX_BREAKDOWN_TOP):
+        raise ValueError(f"top must be an integer from 1 to {MAX_BREAKDOWN_TOP}, got {top!r}")
+    if summary_only:
+        return cost_attribution.build_summary(
+            rows,
+            cache_ttl_seconds=None,
+            top_spikes=top or DEFAULT_BREAKDOWN_SPIKES,
+        )
+    return cost_attribution.build_breakdown(
+        rows,
+        cache_ttl_seconds=None,
+        top_spikes=top or DEFAULT_BREAKDOWN_SPIKES,
+        top_turns=top or DEFAULT_BREAKDOWN_TURNS,
+        include_prompt_previews=include_prompt_previews,
+    )
 
 
 def analyze_leaderboard(
@@ -2794,6 +3279,7 @@ def analyze_all_conversations(
             parent_of[child_key] = parent_key
 
     step_cache: Dict[Path, Tuple[List[Dict[str, Any]], int]] = {}
+    subagent_refs_cache: Dict[Path, List[Dict[str, Optional[str]]]] = {}
     for meta in active_candidates:
         try:
             steps, malformed = _read_jsonl_steps(meta["tx_path"])
@@ -2803,6 +3289,7 @@ def analyze_all_conversations(
         refs = discover_subagents(
             meta["tx_path"], steps, current_conversation_id=meta["cid"]
         )
+        subagent_refs_cache[meta["tx_path"]] = refs
         parent_key = meta["key"]
         for ref in refs:
             sub_cid = ref.get("conversation_id")
@@ -2843,6 +3330,7 @@ def analyze_all_conversations(
                 pricing_catalog=pricing_catalog,
                 env=env,
                 now=now,
+                subagent_refs_cache=subagent_refs_cache,
             )
         except (OSError, ValueError):
             continue
@@ -3604,6 +4092,74 @@ def _append_text_quota(
         lines.append(f"Quota unavailable: {_strip_control_chars(quota.get('error') or 'unavailable')}")
 
 
+BREAKDOWN_TOOL_HINT = (
+    "Ask for the cost breakdown (`get_token_usage_breakdown`) to see every tool, "
+    "cost spike and turn."
+)
+
+
+def _append_breakdown_summary(lines: List[str], report: Mapping[str, Any], *, markdown: bool, heading: str = "####") -> None:
+    """Add the short "Where the cost went" section to a session report."""
+    summary = report.get("breakdown_summary")
+    if not isinstance(summary, Mapping) or not summary.get("buckets"):
+        return
+    if markdown:
+        lines.append("")
+        lines.extend(cost_attribution.format_markdown(summary, title="Where the cost went", heading=heading, full=False))
+        lines.extend(["", f"_{BREAKDOWN_TOOL_HINT}_"])
+    else:
+        lines.append("")
+        lines.extend(cost_attribution.format_text(summary, title="Where the cost went", full=False))
+        lines.append(BREAKDOWN_TOOL_HINT.replace("`", ""))
+
+
+def _breakdown_header(report: Mapping[str, Any], *, markdown: bool) -> List[str]:
+    name = report.get("conversation_name")
+    conv_id = report.get("conversation_id") or "unknown"
+    totals = report.get("combined_totals") or report.get("totals") or _totals_from_models([])
+    if markdown:
+        lines = ["### Token Cost Breakdown", ""]
+        if name:
+            lines.append(f"- **Conversation**: {_md_escape(name)}")
+        lines += [
+            f"- **Conversation ID**: {_md_code(conv_id, in_table=False)}",
+            f"- **Estimated Cost (API-equiv.)**: {_format_cost_summary(totals, markdown=True)}",
+            "",
+        ]
+        return lines
+    lines = ["Token Cost Breakdown"]
+    if name:
+        lines.append(f"Conversation    : {_strip_control_chars(name)}")
+    lines += [
+        f"Conversation ID : {_strip_control_chars(conv_id)}",
+        f"Estimated Cost  : {_format_cost_summary(totals, markdown=False)}",
+        "",
+    ]
+    return lines
+
+
+def format_breakdown_markdown(report: Mapping[str, Any]) -> str:
+    """Render the full cost breakdown (tools, spikes, turns) as Markdown."""
+    lines = _breakdown_header(report, markdown=True)
+    breakdown = report.get("breakdown")
+    if isinstance(breakdown, Mapping):
+        lines.extend(cost_attribution.format_markdown(breakdown, heading="###"))
+    else:
+        lines.append("_No breakdown available._")
+    return "\n".join(lines)
+
+
+def format_breakdown_text(report: Mapping[str, Any]) -> str:
+    """Render the full cost breakdown (tools, spikes, turns) as plain text."""
+    lines = _breakdown_header(report, markdown=False)
+    breakdown = report.get("breakdown")
+    if isinstance(breakdown, Mapping):
+        lines.extend(cost_attribution.format_text(breakdown))
+    else:
+        lines.append("No breakdown available.")
+    return "\n".join(lines)
+
+
 def format_markdown(report: Mapping[str, Any]) -> str:
     """Render a conversation token usage report as Markdown."""
     conv_id = report.get("conversation_id") or "unknown"
@@ -3649,6 +4205,7 @@ def format_markdown(report: Mapping[str, Any]) -> str:
         unreadable=unreadable,
         heading_prefix="####",
     )
+    _append_breakdown_summary(lines, report, markdown=True)
     _append_markdown_quota(lines, report.get("quota"))
 
     lines.extend(
@@ -3819,6 +4376,11 @@ def format_artifact(report: Mapping[str, Any]) -> str:
         unreadable=unreadable,
         heading_prefix="##",
     )
+    if isinstance(report.get("breakdown"), Mapping):
+        lines.append("")
+        lines.extend(cost_attribution.format_markdown(report["breakdown"], title="Where the Cost Went", heading="##"))
+    else:
+        _append_breakdown_summary(lines, report, markdown=True, heading="##")
 
     lines.extend(
         [
@@ -3980,6 +4542,7 @@ def format_text(report: Mapping[str, Any]) -> str:
         sub_totals=report.get("subagent_totals") or _totals_from_models([]),
         unreadable=unreadable,
     )
+    _append_breakdown_summary(lines, report, markdown=False)
     _append_text_quota(lines, report.get("quota"))
 
     lines.append("")
@@ -4489,6 +5052,173 @@ def _extract_model_from_statusline_payload(payload: Mapping[str, Any]) -> Option
     return None
 
 
+SESSION_ID_ENV_VARS = ("ANTIGRAVITY_CONVERSATION_ID",)
+
+
+def pinned_session_id(env: Optional[Mapping[str, str]] = None) -> str:
+    """Return the current session's ID as the host reports it, or an empty string."""
+    environ = env if env is not None else os.environ
+    for key in SESSION_ID_ENV_VARS:
+        value = (environ.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def validate_app_data_dir(raw_dir: str, env: Optional[Mapping[str, str]] = None) -> str:
+    """Return the resolved directory, or raise ValueError if it is not an allowed root."""
+    if not raw_dir or "\x00" in raw_dir:
+        raise ValueError("app_data_dir must be a non-empty path without NUL bytes.")
+    candidate = Path(raw_dir).expanduser()
+    if not is_allowed_app_data_dir(candidate, env=env):
+        raise ValueError(
+            "app_data_dir is not a recognized Antigravity app data directory. "
+            "Set ANTIGRAVITY_APP_DATA_DIR or TOKEN_USAGE_ALLOWED_APP_DATA_DIRS "
+            "in the environment to allow a custom directory."
+        )
+    return str(candidate.resolve())
+
+
+def validate_transcript_path(
+    raw_path: str,
+    validated_app_dir: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Return the resolved transcript path, or raise ValueError if it is not allowed."""
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError("transcript_path must be a non-empty path without NUL bytes.")
+    try:
+        resolved = Path(raw_path).expanduser().resolve()
+    except OSError:
+        raise ValueError("transcript_path is not a permitted Antigravity transcript path.")
+
+    if resolved.name not in ("transcript.jsonl", "transcript_full.jsonl"):
+        raise ValueError(
+            "transcript_path must point to a transcript.jsonl or transcript_full.jsonl file "
+            "inside an allowed Antigravity brain directory."
+        )
+
+    cid, brain_dir = _derive_conversation_id_and_brain(resolved)
+    if cid is None or brain_dir is None or brain_dir.name != "brain":
+        raise ValueError(
+            "transcript_path must follow the Antigravity layout "
+            "<app_data_dir>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl."
+        )
+
+    _validate_conversation_id(cid)
+    brain_resolved = brain_dir.resolve()
+    if not resolved.is_relative_to(brain_resolved):
+        raise ValueError("transcript_path escapes its brain directory.")
+
+    app_root = brain_resolved.parent
+    if not is_allowed_app_data_dir(app_root, env=env):
+        raise ValueError(
+            "transcript_path must be located under a recognized Antigravity app data directory. "
+            "Set ANTIGRAVITY_APP_DATA_DIR or TOKEN_USAGE_ALLOWED_APP_DATA_DIRS "
+            "in the environment to allow a custom directory."
+        )
+    if validated_app_dir is not None:
+        if os.path.normcase(str(app_root)) != os.path.normcase(str(Path(validated_app_dir).resolve())):
+            raise ValueError("transcript_path does not reside inside the specified app_data_dir.")
+    return str(resolved)
+
+
+def check_excerpt_policy_root(policy: Any, env: Optional[Mapping[str, str]] = None) -> None:
+    """Raise ValueError if a policy to be saved names a transcript root that is not allowed.
+
+    Check only when saving: a stored policy that fails validation while being
+    loaded is treated as disabled, which would silently undo the user's choice.
+    The root is compared with a transcript's own directory, so accept any
+    directory inside an allowed root.
+    """
+    root = preferences.validate_prompt_excerpt_policy(policy)["transcript_root"]
+    if root is None:
+        return
+    path = Path(root)
+    if not any(is_allowed_app_data_dir(candidate, env=env) for candidate in (path, *path.parents)):
+        raise ValueError(
+            "prompt_excerpt_policy.transcript_root must be inside a recognized data directory. "
+            "Set TOKEN_USAGE_ALLOWED_APP_DATA_DIRS to allow a custom one."
+        )
+
+
+def session_only(env: Optional[Mapping[str, str]] = None) -> bool:
+    return preferences.env_flag("TOKEN_USAGE_CURRENT_SESSION_ONLY", env=env)
+
+
+def check_leaderboard_allowed(env: Optional[Mapping[str, str]] = None) -> None:
+    """Raise ValueError when the environment turns the leaderboard off."""
+    if preferences.env_flag("TOKEN_USAGE_DISABLE_LEADERBOARD", env=env):
+        raise ValueError("The leaderboard is disabled by TOKEN_USAGE_DISABLE_LEADERBOARD.")
+    if session_only(env):
+        raise ValueError("Cross-session queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY.")
+
+
+def pin_conversation(
+    conversation_id: Optional[str],
+    transcript_path: Optional[str],
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Return the conversation to report on, or raise ValueError if policy forbids it.
+
+    Under TOKEN_USAGE_CURRENT_SESSION_ONLY that is always the current session.
+    The MCP server and both command-line scripts call this.
+    """
+    if not session_only(env):
+        return conversation_id
+    pinned = pinned_session_id(env)
+    if not pinned:
+        raise ValueError(
+            "Cross-session queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY "
+            f"and {SESSION_ID_ENV_VARS[0]} is not set."
+        )
+    if transcript_path:
+        raise ValueError("Explicit transcript_path is disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY.")
+    if conversation_id and conversation_id.strip().lower() != pinned.lower():
+        raise ValueError(
+            "Cross-session conversation_id queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY."
+        )
+    return pinned
+
+
+def apply_cli_session_policy(
+    args: argparse.Namespace,
+    env: Optional[Mapping[str, str]] = None,
+) -> None:
+    """Limit a single-conversation command to the current session if policy says so."""
+    args.conversation_id = pin_conversation(args.conversation_id, args.transcript_path, env=env)
+    if session_only(env) and args.app_data_dir:
+        args.app_data_dir = validate_app_data_dir(args.app_data_dir, env=env)
+
+
+def _pin_statusline_session(
+    args: argparse.Namespace,
+    conversation_id: Optional[str],
+    transcript_path: Optional[str],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Apply the session policy to a status line request read from stdin.
+
+    The payload names the session, so it needs the same check as the
+    command-line options. A host may run the status line without the session
+    ID variable; that is accepted only when the command line names no
+    conversation, as pre-approved report commands always do.
+    """
+    if not session_only():
+        return conversation_id, transcript_path
+    if args.transcript_path:
+        raise ValueError("Explicit transcript_path is disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY.")
+    if args.app_data_dir:
+        args.app_data_dir = validate_app_data_dir(args.app_data_dir)
+    if pinned_session_id():
+        # Look the transcript up by ID: the payload's path could name another one.
+        return pin_conversation(conversation_id, None), None
+    if args.conversation_id or not (conversation_id or transcript_path):
+        raise ValueError("Cannot establish the current session.")
+    if transcript_path:
+        transcript_path = validate_transcript_path(transcript_path, validated_app_dir=args.app_data_dir)
+    return conversation_id, transcript_path
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Display total tokens and models consumed by an Antigravity conversation."
@@ -4510,6 +5240,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         choices=("markdown", "artifact", "text", "json", "statusline"),
         default="text",
         help="Output format (default: text).",
+    )
+    parser.add_argument(
+        "--breakdown",
+        nargs="?",
+        type=int,
+        const=_BREAKDOWN_DEFAULT_SENTINEL,
+        default=None,
+        metavar="N",
+        help=(
+            "Show where one conversation's cost went: per-tool costs, cost spikes "
+            f"and the costliest turns (N spikes and turns, 1-{MAX_BREAKDOWN_TOP})."
+        ),
     )
     parser.add_argument(
         "--no-subagents",
@@ -4616,24 +5358,94 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# File types --output may create.
+OUTPUT_SUFFIXES = (".html", ".md", ".txt", ".json")
+
+
+def _is_within(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _is_plugin_state(path: str, env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return True for the preferences or update status file.
+
+    Environment overrides can place either one in the reports directory. The
+    file system may ignore case, so compare without it.
+    """
+    import self_update
+
+    for state in (preferences.get_preferences_path(env=env), self_update.status_path("agy", env)):
+        if os.path.realpath(state).casefold() == path.casefold():
+            return True
+        try:
+            if os.path.samefile(state, path):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _write_output(rendered: str, output: str, env: Optional[Mapping[str, str]] = None) -> Path:
+    """Write a report for --output, refusing paths outside the reports directory.
+
+    Agents are often allowed to run this script without asking, so --output
+    must not be a way to overwrite files such as ~/.bashrc or this plugin's
+    own preferences. A report may only be a regular file with a report suffix
+    under the reports directory, reached without leaving it through a symlink.
+    Raises ValueError if the path is refused, and OSError if writing fails.
+    """
+    path = Path(os.path.abspath(os.path.expanduser(output)))
+    if path.suffix.lower() not in OUTPUT_SUFFIXES:
+        raise ValueError(f"--output must end in one of: {', '.join(OUTPUT_SUFFIXES)}")
+    root = os.path.realpath(preferences.get_reports_dir(env=env))
+    # abspath has already removed "..", and realpath resolves every symlink
+    # in the part of the path that exists, including the file itself.
+    if not _is_within(os.path.realpath(path), root):
+        raise ValueError(f"--output must be inside the reports directory {root}")
+    if _is_plugin_state(os.path.realpath(path), env):
+        raise ValueError(f"--output must not overwrite plugin state: {path}")
+    if not os.path.isdir(root):
+        os.makedirs(os.path.dirname(root), exist_ok=True)
+        os.makedirs(root, mode=0o700, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Check again in case a directory was swapped for a symlink meanwhile.
+    if not _is_within(os.path.realpath(path.parent), root):
+        raise ValueError(f"--output must be inside the reports directory {root}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        st = os.fstat(fh.fileno())
+        # A hard link would let the write reach a file outside the directory.
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise ValueError(f"--output must be a regular file with one link: {path}")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fh.fileno(), 0o600)  # The file may predate this mode.
+        fh.truncate(0)
+        fh.write(rendered.rstrip("\n") + "\n")
+    return path
+
+
+PREF_MUTATING_FLAGS = ("set_pref", "enable_statusline", "disable_statusline", "show_prefs")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
-    # A preference change edits persistent settings, so it must be a command
-    # of its own: a permission rule that allows a report command such as
-    # `token_usage.py --all *` must not also allow a settings change.
-    if (args.set_pref or args.enable_statusline or args.disable_statusline) and (
+    # A preference change or inspection must be a command of its own: a
+    # permission rule that allows a report command such as `token_usage.py
+    # --all *` must not also allow a settings change or preference dump.
+    if any(getattr(args, flag, None) for flag in PREF_MUTATING_FLAGS) and (
         args.conversation_id
         or args.transcript_path
         or args.all is not None
         or args.hours is not None
         or args.leaderboard
+        or args.breakdown is not None
         or args.statusline_stdin
         or getattr(args, "output", None)
     ):
         print(
-            "Error: --set-pref, --enable-statusline and --disable-statusline "
+            "Error: --set-pref, --show-prefs, --enable-statusline and --disable-statusline "
             "cannot be combined with report options.",
             file=sys.stderr,
         )
@@ -4663,7 +5475,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             updates["agy_statusline"] = False
         try:
             prefs = preferences.save_preferences(updates)
-        except (ValueError, OSError) as exc:
+        except (ValueError, PermissionError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
         sls = prefs.get("statusline_sync")
@@ -4706,6 +5518,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"show_sidebar_entrypoint : {prefs['show_sidebar_entrypoint']}")
             print(f"precision_speed_hooks   : {prefs['precision_speed_hooks']}")
             print(f"agy_statusline          : {prefs['agy_statusline']}")
+            print(f"prompt_excerpt_policy   : {json.dumps(prefs['prompt_excerpt_policy'])}")
             print(f"hooks.json              : {prefs['hooks_path']} (enabled={prefs['hooks_enabled_on_disk']}, writable={prefs['hooks_writable']})")
             print(
                 f"agy settings.json       : {prefs['statusline_settings_path']} "
@@ -4723,6 +5536,58 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     leaderboard_mode = bool(args.leaderboard or args.top is not None)
+    try:
+        if leaderboard_mode:
+            check_leaderboard_allowed()
+        if (args.all is not None or args.hours is not None) and session_only():
+            raise ValueError("Cross-session queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY.")
+        if not args.statusline_stdin:  # That mode is checked once its payload is read.
+            apply_cli_session_policy(args)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.breakdown is not None:
+        if (
+            leaderboard_mode
+            or args.all is not None
+            or args.hours is not None
+            or args.statusline_stdin
+            or args.format == "statusline"
+        ):
+            print(
+                "Error: --breakdown covers one conversation; it cannot be combined with "
+                "--leaderboard, --top, --all, --hours, --statusline-stdin or --format statusline.",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            report = analyze_conversation(
+                transcript_path=args.transcript_path,
+                conversation_id=args.conversation_id,
+                app_data_dir=args.app_data_dir,
+                include_subagents=not args.no_subagents,
+                include_quota=False,
+                max_context_tokens=args.max_context_tokens,
+                pricing_file=args.pricing_file,
+                full_breakdown=True,
+                breakdown_top=None if args.breakdown is _BREAKDOWN_DEFAULT_SENTINEL else args.breakdown,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        except (FileNotFoundError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if args.format == "markdown":
+            print(format_breakdown_markdown(report))
+        elif args.format == "artifact":
+            print(format_artifact(report))
+        elif args.format == "json":
+            print(format_json(report))
+        else:
+            print(format_breakdown_text(report))
+        return 0
     if leaderboard_mode:
         if args.all is not None and args.all != _ALL_DEFAULT_SENTINEL and args.hours is not None:
             print(
@@ -4847,6 +5712,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if isinstance(cid, str) and cid.strip():
                         conversation_id = cid.strip()
         try:
+            conversation_id, transcript_path = _pin_statusline_session(
+                args, conversation_id, transcript_path
+            )
             report = analyze_conversation(
                 transcript_path=transcript_path,
                 conversation_id=conversation_id,
@@ -4857,6 +5725,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 runtime_max_context_tokens=runtime_ctx["max_tokens"],
                 runtime_used_percent=runtime_ctx["used_percent"],
                 pricing_file=args.pricing_file,
+                include_breakdown=False,
             )
         except (FileNotFoundError, ValueError, OSError):
             print(
@@ -4888,6 +5757,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             include_quota=include_quota,
             max_context_tokens=args.max_context_tokens,
             pricing_file=args.pricing_file,
+            include_breakdown=args.format != "statusline",
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)

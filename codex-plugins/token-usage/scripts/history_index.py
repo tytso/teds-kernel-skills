@@ -39,7 +39,7 @@ if SCRIPT_DIR not in sys.path:
 import preferences  # noqa: E402
 import speed_telemetry  # noqa: E402
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 VALID_SORT_BY = frozenset({"tokens", "cost", "output", "calls", "cache_savings", "recent", "speed"})
 DEFAULT_LEADERBOARD_LIMIT = 10
 MAX_LEADERBOARD_LIMIT = 100
@@ -101,6 +101,7 @@ def _create_schema(con: sqlite3.Connection) -> None:
             pricing_version TEXT NOT NULL,
             created REAL NOT NULL,
             conversation_name TEXT,
+            title_source TEXT,
             source TEXT,
             missing INTEGER NOT NULL DEFAULT 0
         )
@@ -282,17 +283,19 @@ def _index_session(
     )
     con.execute("DELETE FROM records WHERE session_id = ?", (session_id,))
     con.executemany(f"INSERT INTO records ({columns}) VALUES ({placeholders})", rows)
+    raw_name = report.get("conversation_name_raw") if "conversation_name_raw" in report else report.get("conversation_name")
     con.execute(
         """
         INSERT INTO sessions (session_id, transcript_path, config_root, signature,
-                              pricing_version, created, conversation_name, source, missing)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                              pricing_version, created, conversation_name, title_source, source, missing)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
         ON CONFLICT(session_id) DO UPDATE SET
             transcript_path = excluded.transcript_path,
             config_root = excluded.config_root,
             signature = excluded.signature,
             pricing_version = excluded.pricing_version,
             conversation_name = excluded.conversation_name,
+            title_source = excluded.title_source,
             source = excluded.source,
             missing = 0
         """,
@@ -303,7 +306,8 @@ def _index_session(
             signature,
             pricing_fp,
             created,
-            report.get("conversation_name"),
+            raw_name,
+            report.get("conversation_name_source"),
             report.get("source"),
         ),
     )
@@ -608,20 +612,24 @@ def analyze_leaderboard(
         ):
             per_session.setdefault(row[0], []).append(row[1:])
 
+        prompt_titles_enabled = bool(preferences.load_preferences(env=env).get("prompt_titles", True))
         session_meta: Dict[str, Dict[str, Any]] = {}
         for row in con.execute(
-            f"SELECT r.session_id, s.conversation_name, s.source, s.missing, "
+            f"SELECT r.session_id, s.conversation_name, s.title_source, s.source, s.missing, "
             f"COUNT(DISTINCT r.subagent_id), "
             f"SUM(CASE WHEN r.duration_s IS NOT NULL THEN r.output_tokens ELSE 0 END), "
             f"SUM(r.duration_s) {frm} WHERE {where} GROUP BY r.session_id",
             params,
         ):
-            timed_out, timed_dur = int(row[5] or 0), float(row[6] or 0.0)
+            timed_out, timed_dur = int(row[6] or 0), float(row[7] or 0.0)
+            conv_name = row[1]
+            if not prompt_titles_enabled and row[2] == "prompt":
+                conv_name = ""
             session_meta[row[0]] = {
-                "conversation_name": row[1],
-                "source": row[2],
-                "transcript_missing": bool(row[3]),
-                "subagent_count": int(row[4] or 0),
+                "conversation_name": conv_name,
+                "source": row[3],
+                "transcript_missing": bool(row[4]),
+                "subagent_count": int(row[5] or 0),
                 "avg_tps": round(timed_out / timed_dur, 1) if timed_dur > 0 else None,
             }
 

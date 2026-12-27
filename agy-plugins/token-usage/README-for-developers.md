@@ -32,7 +32,7 @@ packages required).
   routing (App side panel vs. Artifacts fallback vs. plain Markdown).
 - `ui/app.html` — Self-contained HTML/CSS/JS MCP App served as
   `ui://token-usage/app.html` (`text/html;profile=mcp-app`) with an `aux_pane`
-  entrypoint (**Session | Leaderboard** switcher) and a toggleable `global`
+  entrypoint (**Session | Breakdown | Leaderboard** switcher) and a toggleable `global`
   left-sidebar entrypoint. Includes a **Subagents** toggle, an opt-in **Live**
   watch toggle (no background polling by default), on-demand **Refresh**, and a
   **⚙** Preferences popover.
@@ -47,6 +47,9 @@ packages required).
   `$PLUGIN_DATA` (or `~/.gemini/config/`) enabling sub-50ms warm cross-session
   leaderboard scans, Active Days / Streak / Peak Day KPIs, and daily activity
   heatmap data.
+- `scripts/cost_attribution.py` — Cost breakdown engine: splits a session's
+  per-call cost across tools and finds the calls and turns where cost spiked.
+  Shared byte-for-byte with the other variants.
 - `scripts/speed_telemetry.py` & `scripts/telemetry_hook.py` — 3-tier
   progressive generation speed (tok/s) pipeline:
   1. **Tier 1 (passive, default, zero overhead)**: Estimates effective tok/s
@@ -71,6 +74,7 @@ packages required).
   (supporting time-phased rates, billing channels, and placeholder ID
   resolution) and per-model maximum context window limits.
 - `tests/test_token_usage.py` — Unit tests.
+- `tests/test_cost_attribution.py` — Tests for the breakdown engine (shared).
 
 ## Accounting & Rendering Details
 
@@ -79,6 +83,21 @@ packages required).
   `total = input + cache_read + cache_write + output`. `thinking_tokens` are
   already included in `output_tokens` and displayed for reference without
   double-counting.
+- **Cost breakdown** (`get_token_usage_breakdown`, `--breakdown`): Computed
+  live from one conversation's transcript; nothing extra is stored. The reader
+  records, for each priced call, the tool calls the response made and the
+  content its request added (tool results, prompts, the previous response),
+  sized from its text. `cost_attribution.py` splits each call's uncached input
+  and cache-write cost across that content (scaled to the measured tokens), its
+  output cost across the tools it called, and its cache-read cost across what is
+  still in the context, so the buckets add up to the total. A spike is a call
+  costing at least 3× the median of the previous 20 calls of the same agent and
+  at least $0.02 more; its cause is the first of compaction, cache miss (model
+  switch, idle gap—agy logs no cache TTL, so no TTL is claimed—or invalidation),
+  large tool result, long response, new input or large context. Hints are short:
+  a file basename, the first word of a command, a URL hostname, an MCP server
+  name, or a safe subagent role identifier. Agy subagents are read from their
+  own transcripts, and `CHECKPOINT` compaction steps reset the context ledger.
 - **Pricing & KaTeX safety**: Unknown/unpriced models are never assigned
   placeholder rates; partial cost totals are suffixed with `+`. In Markdown and
   Artifacts output, literal `$` is escaped as `\$` for KaTeX safety.
@@ -100,7 +119,7 @@ packages required).
 
 ## MCP Server Reference (`token-usage-mcp`)
 
-The local stdio server exposes six tools and one UI resource:
+The local stdio server exposes seven tools and one UI resource:
 
 ### Tools
 
@@ -116,6 +135,14 @@ The local stdio server exposes six tools and one UI resource:
   - `format` *(`"markdown"` | `"artifact"` | `"json"` | `"text"`, default `"markdown"`)*:
     Output format.
 
+- **`get_token_usage_breakdown`** *(read-only)*: Per-tool cost, cost spikes
+  and costliest turns for one conversation. Takes `conversation_id`,
+  `transcript_path`, `app_data_dir`, `include_subagents`, `top` (1–50 spikes
+  and turns; default 5 spikes, 10 turns) and `format` (`"markdown"` |
+  `"artifact"` | `"text"` | `"json"`). The JSON report's `breakdown` holds
+  `buckets`, `spikes`, `turns` and a per-call `series` (capped at 2000 points).
+  In the Antigravity App it opens the side panel (`aux_pane`) on the Breakdown
+  tab.
 - **`get_token_usage_leaderboard`**
   - `window` *(string, default `"all"`)*: `"all"`, `"<N>d"` (`"7d"`, `"30d"`,
     `"90d"`), `"24h"`, `"5h"`, `"weekly"`, or positive hours.
@@ -192,6 +219,10 @@ python3 scripts/token_usage.py --all 5h
 python3 scripts/token_usage.py --all weekly
 python3 scripts/token_usage.py --all --hours 5h --format text
 
+# Cost breakdown: per-tool cost, spikes and costliest turns (N = spikes/turns)
+python3 scripts/token_usage.py --breakdown
+python3 scripts/token_usage.py --breakdown 10 --format markdown
+
 # Historical cross-session leaderboard
 python3 scripts/token_usage.py --leaderboard
 python3 scripts/token_usage.py --leaderboard --top 20 --sort cost --all 30d
@@ -229,6 +260,13 @@ testing from a workspace checkout, point to your checkout's `scripts/statusline.
   index (falls back to `~/.gemini/config/`).
 - `TOKEN_USAGE_HIDE_SIDEBAR=1`: Hides the `global` left-sidebar leaderboard
   entrypoint (equivalent to `show_sidebar_entrypoint=false`).
+- `TOKEN_USAGE_DISABLE_LEADERBOARD=1`: Hides the leaderboard tool and makes
+  `--leaderboard` fail.
+- `TOKEN_USAGE_CURRENT_SESSION_ONLY=1`: Limits the MCP tools, both command-line
+  scripts and the status line to the conversation in
+  `ANTIGRAVITY_CONVERSATION_ID`, and turns off the leaderboard and `--all`.
+- `TOKEN_USAGE_DISABLE_PREFS_WRITE=1`: Hides both settings tools and blocks
+  preference and security-setting writes.
 - `TOKEN_USAGE_DISABLE_SELF_UPDATE=1`: Hides `update_token_usage_plugin` and the
   Update button (the version check still works).
 - `TOKEN_USAGE_UPDATE_REPO` / `TOKEN_USAGE_UPDATE_REF`: Update from another

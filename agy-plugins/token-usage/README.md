@@ -11,7 +11,7 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
 ## Features
 
 - **Interactive side panel & leaderboard**: Open a dedicated **Token Usage**
-  side panel with **Session** and **Leaderboard** tabs, or jump straight to the
+  side panel with **Session**, **Breakdown** and **Leaderboard** tabs, or jump straight to the
   full-page Historical Leaderboard from the left sidebar. Toggle subagents on
   or off, refresh on demand, or turn on optional live updates while a turn is
   running.
@@ -19,6 +19,12 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
   output, and total tokens for every model used in a conversation (including
   spawned subagents), along with call counts, cache hit rate, estimated
   API-equivalent USD cost, and estimated cache savings.
+- **Where the cost went**: See which tools (Read, Bash, Grep, each MCP
+  server) cost the most, which calls made the cost jump (a large file read, a
+  cache that expired after an idle gap, a model switch, a compaction) and
+  which turns were the most expensive, for the current conversation or any
+  conversation on the leaderboard. Open it from the **Breakdown** tab or by asking in chat. The per-tool split is an estimate:
+  tool results are sized from their text.
 - **Context window usage**: Track your current conversation's context window
   size against the active model's maximum capacity with a visual fill bar, plus
   a warning at 80% or higher so you know when to run `/compact`.
@@ -68,7 +74,8 @@ shows your installed version and checks GitHub for a newer one; click
 
 The update downloads the new version from GitHub, checks it with
 `agy plugin validate --strict`, then reinstalls the plugin. If the install
-fails, the previous version is put back. Your preferences are kept. Progress
+fails, the previous version is put back. The download is not signed, so an
+update trusts the plugin's GitHub repository. Your preferences are kept. Progress
 and errors are written to `~/.gemini/config/token-usage-update/update.log`.
 
 To update by hand instead, uninstall the old version and reinstall:
@@ -90,6 +97,8 @@ Run `/token-usage` in chat, or ask in plain language:
 > Show the total tokens, models consumed, and remaining quota for this conversation.
 
 > Show my all-time token usage leaderboard and heaviest conversations.
+
+> Which tools cost the most in this conversation, and why did the cost jump?
 
 - In the **Antigravity App**, this opens or updates the **Token Usage** side
   panel and updates `token_usage.md` in the **Artifacts** tab.
@@ -177,6 +186,13 @@ conversations by cost over the last 30 days:
 token_usage.py --leaderboard --top 20 --sort cost --all 30d
 ```
 
+To see which tools cost the most and where the cost jumped in the current
+conversation, use `--breakdown` (add a number to list more spikes and turns):
+
+```bash
+token_usage.py --breakdown --format markdown
+```
+
 There are more options and functionality supported by `token_usage.py`. To see
 the complete list, use the `--help` option. For example, if you want the report
 in an alternate format (including Markdown), or if you want to enable or
@@ -198,6 +214,12 @@ appropriate command-line options.
 
 - **Completed turns**: Token counts reflect completed turns; the currently
   streaming response is included as soon as the turn finishes.
+- **Cost breakdown**: The model provider reports tokens per request, not per
+  tool, so the breakdown estimates each tool's share. It sizes the content a
+  request added (tool results, prompts, the previous response) from its text,
+  scales those sizes to the request's measured new tokens, and splits each
+  later request's cache-read cost across what is still in the context. The
+  per-tool costs add up to the session's estimated cost.
 - **Estimated costs**: USD figures are API-equivalent estimates derived from
   token counts and do not represent subscription quota drawdowns. If any model
   does not have published pricing, totals are marked with `+` rather than
@@ -207,6 +229,12 @@ appropriate command-line options.
 - **Inaccessible subagents**: If a subagent's logs cannot be read (for example
   due to sandbox permissions), it is listed under **Inaccessible Subagents**
   without failing the rest of the report.
+- **Restricting the plugin**: Set these environment variables to `1` before
+  starting Antigravity:
+  - `TOKEN_USAGE_CURRENT_SESSION_ONLY` reports only on the current conversation.
+  - `TOKEN_USAGE_DISABLE_PREFS_WRITE` stops the plugin, and anything that
+    asks it to, from changing its preferences or security settings.
+  - `TOKEN_USAGE_DISABLE_SELF_UPDATE` turns off updates from within the plugin.
 - **Privacy**: Token counts, costs and the leaderboard are computed locally
   from files on this computer, and the plugin never reads your credentials.
   Two features reach beyond this computer:

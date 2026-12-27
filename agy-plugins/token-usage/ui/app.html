@@ -30,6 +30,9 @@
       --bar-warn: #d97706;
       --bar-low: #dc2626;
       --accent: #6366f1;
+      --bd-fresh: #6366f1;
+      --bd-carry: #0d9488;
+      --bd-output: #d97706;
       --heat-0: #e8ecf2;
       --heat-1: #c7d2fe;
       --heat-2: #818cf8;
@@ -58,6 +61,9 @@
       --bar-warn: #f59e0b;
       --bar-low: #ef4444;
       --accent: #818cf8;
+      --bd-fresh: #818cf8;
+      --bd-carry: #2dd4bf;
+      --bd-output: #fbbf24;
       --heat-0: #222631;
       --heat-1: #312e81;
       --heat-2: #4338ca;
@@ -701,6 +707,24 @@
       border: 1px dashed var(--border-primary);
       border-radius: 8px;
     }
+    .bd-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--text-tertiary); margin-top: 8px; }
+    .bd-legend span::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; background: var(--bd-swatch); }
+    .bd-rows { display: flex; flex-direction: column; gap: 7px; }
+    .bd-row { display: grid; grid-template-columns: minmax(90px, 34%) 1fr auto; align-items: center; gap: 10px; font-size: 12px; }
+    .bd-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
+    .bd-name.bd-special { color: var(--text-secondary); font-style: italic; }
+    .bd-track { display: flex; height: 9px; border-radius: 999px; background: var(--bg-tertiary); overflow: hidden; }
+    .bd-seg { height: 100%; }
+    .bd-seg.fresh { background: var(--bd-fresh); }
+    .bd-seg.carry { background: var(--bd-carry); }
+    .bd-seg.output { background: var(--bd-output); }
+    .bd-val { font-variant-numeric: tabular-nums; color: var(--text-secondary); white-space: nowrap; }
+    .bd-chart { width: 100%; height: 72px; display: block; }
+    .bd-chart rect { cursor: default; }
+    .bd-chart rect.spike { cursor: pointer; }
+    td.bd-cause, td.bd-prompt, th.bd-cause, th.bd-prompt { text-align: left; white-space: normal; }
+    td.bd-cause, td.bd-prompt { min-width: 140px; }
+    tr.bd-selected td { background: var(--bg-tertiary); }
   </style>
 </head>
 <body>
@@ -710,6 +734,7 @@
         <h1 class="title">Token Usage</h1>
         <div class="seg-tabs" role="tablist">
           <button id="tab-session" class="seg-tab active" type="button" role="tab">Session</button>
+          <button id="tab-breakdown" class="seg-tab" type="button" role="tab" title="Where this session's cost went: tools, cost spikes and turns">Breakdown</button>
           <button id="tab-leaderboard" class="seg-tab" type="button" role="tab">Leaderboard</button>
         </div>
         <span id="conv-chip" class="conv-chip" hidden></span>
@@ -728,6 +753,7 @@
     </div>
 
     <div id="settings-panel" class="settings-panel" hidden></div>
+    <div id="notice" class="notice-banner" hidden></div>
     <div id="banner" class="error-banner" hidden></div>
     <div id="content">
       <div class="empty-state">Waiting for token usage data...</div>
@@ -745,21 +771,26 @@
 
       var PROTOCOL_VERSION = "2026-01-26";
       var APP_NAME = "Token Usage";
-      var APP_VERSION = "1.4.7";
+      var APP_VERSION = "1.5.0";
       var TOOL_SESSION = "get_conversation_token_usage";
+      var TOOL_BREAKDOWN = "get_token_usage_breakdown";
+      var TOOL_DETAILED_BREAKDOWN = "get_detailed_token_breakdown";
       var TOOL_LEADERBOARD = "get_token_usage_leaderboard";
       var TOOL_GET_PREFS = "get_token_usage_preferences";
       var TOOL_UPDATE_PREFS = "update_token_usage_preferences";
+      var TOOL_UPDATE_SECURITY = "update_token_usage_security";
       var TOOL_CHECK_UPDATE = "check_token_usage_plugin_update";
       var TOOL_SELF_UPDATE = "update_token_usage_plugin";
       var UPDATE_POLL_MS = 2000;
       // A host that loses the MCP server (agy's uninstall stops it) may never
       // answer; give up on such requests instead of waiting forever.
       var UPDATE_REQUEST_TIMEOUT_MS = 15000;
+      var REPORT_REQUEST_TIMEOUT_MS = 15000;
       var LIVE_POLL_MS = 2500;
       var LIVE_IDLE_LIMIT_MS = 5 * 60 * 1000;
 
       var elTabSession = document.getElementById("tab-session");
+      var elTabBreakdown = document.getElementById("tab-breakdown");
       var elTabLeaderboard = document.getElementById("tab-leaderboard");
       var elConvChip = document.getElementById("conv-chip");
       var elSubToggle = document.getElementById("subagents-toggle");
@@ -767,6 +798,7 @@
       var elRefreshBtn = document.getElementById("refresh-btn");
       var elSettingsBtn = document.getElementById("settings-btn");
       var elSettingsPanel = document.getElementById("settings-panel");
+      var elNotice = document.getElementById("notice");
       var elBanner = document.getElementById("banner");
       var elContent = document.getElementById("content");
       var elUpdatedAt = document.getElementById("updated-at");
@@ -777,11 +809,21 @@
         hostContext: {},
         toolArgs: {},
         activeView: "session",
+        selectedCid: "",
+        homeCid: "",
+        selectedName: "",
+        isDrilldown: false,
         lastSessionReport: null,
+        lastBreakdownReport: null,
         lastLeaderboardReport: null,
-        drilldownFromLeaderboard: false,
-        drilldownSessionId: "",
-        drilldownSessionName: "",
+        selectionGen: 0,
+        requestGen: 0,
+        inFlightRpc: false,
+        pendingNavigationRefresh: null,
+        excerptMode: false,
+        excerptConsentOpen: false,
+        livePausedReason: "",
+        lastGoodUpdatedAt: "",
         lbWindow: "all",
         lbSort: "tokens",
         lbLimit: 10,
@@ -967,46 +1009,75 @@
         elBanner.textContent = String(msg);
       }
 
+      function showNotice(msg) {
+        if (!elNotice) return;
+        if (!msg) {
+          elNotice.hidden = true;
+          clearChildren(elNotice);
+          return;
+        }
+        elNotice.hidden = false;
+        clearChildren(elNotice);
+        elNotice.appendChild(makeEl("span", "", String(msg)));
+        var dismiss = makeEl("button", "btn", "Dismiss");
+        dismiss.type = "button";
+        dismiss.addEventListener("click", function () { showNotice(""); });
+        elNotice.appendChild(dismiss);
+      }
+
       function updateControls() {
         var canCallTools = Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
         elRefreshBtn.hidden = !canCallTools;
         elRefreshBtn.disabled = !canCallTools || state.loading;
         elRefreshBtn.textContent = state.loading ? "Refreshing..." : "Refresh";
         elSettingsBtn.hidden = !canCallTools;
-        elLiveBtn.hidden = !canCallTools || state.activeView !== "session";
+        elLiveBtn.hidden = !canCallTools || state.activeView === "leaderboard";
         elLiveBtn.classList.toggle("live-on", state.liveEnabled);
         elTabSession.classList.toggle("active", state.activeView === "session");
+        elTabBreakdown.classList.toggle("active", state.activeView === "breakdown");
         elTabLeaderboard.classList.toggle("active", state.activeView === "leaderboard");
       }
 
-      function stopLiveWatch() {
+      function stopLiveWatch(reason) {
         state.liveEnabled = false;
         if (state.liveTimer) {
           clearInterval(state.liveTimer);
           state.liveTimer = 0;
+        }
+        if (reason) {
+          state.livePausedReason = String(reason);
+          showNotice(state.livePausedReason + (state.lastGoodUpdatedAt ? " (last updated " + state.lastGoodUpdatedAt + ")" : ""));
         }
         updateControls();
       }
 
       function toggleLiveWatch() {
         if (state.liveEnabled) {
-          stopLiveWatch();
+          stopLiveWatch("");
           return;
         }
+        state.livePausedReason = "";
+        showNotice("");
         state.liveEnabled = true;
         state.liveStartedAt = Date.now();
         updateControls();
+        // Catch-up safe refresh on explicit start/resume.
+        if (!state.inFlightRpc) {
+          if (state.activeView === "breakdown") triggerBreakdownRefresh({ fromLive: true });
+          else triggerSessionRefresh(false, false, undefined, { fromLive: true });
+        }
         state.liveTimer = setInterval(function () {
-          if (!state.liveEnabled || state.activeView !== "session") {
-            stopLiveWatch();
+          if (!state.liveEnabled || state.activeView === "leaderboard") {
+            stopLiveWatch("");
             return;
           }
           if (Date.now() - state.liveStartedAt > LIVE_IDLE_LIMIT_MS) {
-            stopLiveWatch();
+            stopLiveWatch("Live paused after idle limit.");
             return;
           }
-          if (document.hidden || state.loading) return;
-          triggerSessionRefresh(false, false);
+          if (document.hidden || state.inFlightRpc || state.loading) return;
+          if (state.activeView === "breakdown") triggerBreakdownRefresh({ fromLive: true });
+          else triggerSessionRefresh(false, false, undefined, { fromLive: true });
         }, LIVE_POLL_MS);
       }
 
@@ -1086,6 +1157,38 @@
         r2.appendChild(i2);
         r2.appendChild(cb2);
         elSettingsPanel.appendChild(r2);
+
+        var policy = state.prefs.prompt_excerpt_policy || {};
+        if (policy.enabled) {
+          var polRow = makeEl("div", "settings-row");
+          var polInfo = makeEl("div", "settings-info");
+          polInfo.appendChild(makeEl("div", "settings-name", "Breakdown prompt excerpts"));
+          polInfo.appendChild(makeEl("div", "settings-desc",
+            "Currently enabled (" + (policy.scope || "conversation") + (policy.conversation_id ? ": " + policy.conversation_id : "") + "). Revoke to return to safe Turn N identifiers."));
+          var revokeBtn = makeEl("button", "btn", "Revoke");
+          revokeBtn.type = "button";
+          revokeBtn.disabled = Boolean(state.prefs.writes_disabled);
+          revokeBtn.addEventListener("click", function () {
+            updateSecuritySetting({
+              prompt_excerpt_policy: {
+                enabled: false,
+                scope: "off",
+                conversation_id: null,
+                transcript_root: null,
+                visibility: "model",
+                allow_export: false
+              }
+            }).then(function () {
+              state.excerptMode = false;
+              state.excerptConsentOpen = false;
+              state.lastBreakdownReport = null;
+              if (state.activeView === "breakdown") triggerBreakdownRefresh();
+            });
+          });
+          polRow.appendChild(polInfo);
+          polRow.appendChild(revokeBtn);
+          elSettingsPanel.appendChild(polRow);
+        }
 
         elSettingsPanel.appendChild(buildUpdateRow());
 
@@ -2064,32 +2167,427 @@
         return card;
       }
 
-      function renderSessionView(report) {
-        clearChildren(elContent);
-        if (!report) {
-          elContent.appendChild(makeEl("div", "empty-state", "No active session loaded yet. Click Refresh or open Leaderboard."));
+      function returnToHomeSession() {
+        if (!state.homeCid) return;
+        state.selectionGen += 1;
+        state.isDrilldown = false;
+        state.selectedCid = state.homeCid;
+        state.selectedName = "";
+        state.excerptMode = false;
+        state.excerptConsentOpen = false;
+        state.lastBreakdownReport = null;
+        if (state.activeView === "breakdown") {
+          renderActiveView();
+          triggerBreakdownRefresh();
+        } else {
+          state.activeView = "session";
+          renderActiveView();
+          triggerSessionRefresh(false, true, state.homeCid);
+        }
+      }
+
+      function renderBackBar(report) {
+        var bar = makeEl("div", "back-bar");
+        var cid = (report && report.conversation_id) || state.selectedCid || "";
+        var cname = (report && report.conversation_name) || (cid && cid === state.selectedCid ? state.selectedName : "") || "";
+        var label = cname && cid
+          ? 'Inspecting historical session "' + cname + '" (' + cid + ")"
+          : cname
+            ? 'Inspecting historical session "' + cname + '"'
+            : "Inspecting historical session " + cid;
+        bar.appendChild(makeEl("span", "back-bar-label", label));
+        if (state.homeCid && state.homeCid !== cid) {
+          var homeBtn = makeEl("button", "btn", "Current session");
+          homeBtn.type = "button";
+          homeBtn.addEventListener("click", returnToHomeSession);
+          bar.appendChild(homeBtn);
+        }
+        var backBtn = makeEl("button", "btn", "\u2190 Back to Leaderboard");
+        backBtn.type = "button";
+        backBtn.addEventListener("click", function () {
+          state.selectionGen += 1;
+          state.isDrilldown = false;
+          state.selectedName = "";
+          switchView("leaderboard");
+        });
+        bar.appendChild(backBtn);
+        elContent.appendChild(bar);
+      }
+
+      function canCallBreakdownTool() {
+        return Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
+      }
+
+      // ---- Breakdown tab: where a session's cost went (cost_attribution.py) ----
+      var BD_SPECIAL = {
+        "System & earlier context": true, "User prompts": true, "Model output": true,
+        "Cache rebuilds": true, "Compaction": true, "Background requests": true
+      };
+
+      function bdTime(iso) {
+        if (!iso) return "-";
+        var d = new Date(iso);
+        if (isNaN(d.getTime())) return "-";
+        return pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+      }
+
+      function bdPct(share) {
+        var n = Number(share || 0) * 100;
+        return (n >= 10 || n === 0 ? n.toFixed(0) : n.toFixed(1)) + "%";
+      }
+
+      function renderBreakdownBucketsCard(bd) {
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Where the Cost Went"));
+        hdr.appendChild(makeEl("span", "card-note", "Estimated"));
+        card.appendChild(hdr);
+        var buckets = (Array.isArray(bd.buckets) ? bd.buckets : []).filter(function (b) {
+          return b && (Number(b.cost_usd || 0) > 0 || Number(b.calls || 0) > 0);
+        });
+        if (!buckets.length) {
+          card.appendChild(makeEl("div", "muted-notice", "No priced calls to attribute yet."));
+          return card;
+        }
+        var max = 0;
+        buckets.forEach(function (b) { max = Math.max(max, Number(b.cost_usd || 0)); });
+        var rows = makeEl("div", "bd-rows");
+        buckets.forEach(function (b) {
+          var row = makeEl("div", "bd-row");
+          var name = makeEl("span", "bd-name" + (BD_SPECIAL[b.name] ? " bd-special" : ""), b.name || "unknown");
+          var tip = [b.name || "unknown"];
+          if (b.calls) tip.push(fmtInt(b.calls) + (b.calls === 1 ? " call" : " calls"));
+          if (b.result_tokens) tip.push("~" + fmtCompact(b.result_tokens) + " result tokens");
+          tip.push("New input " + fmtUsd(b.fresh_cost_usd), "Re-read " + fmtUsd(b.carry_cost_usd), "Output " + fmtUsd(b.output_cost_usd));
+          row.setAttribute("title", tip.join(" \u00b7 "));
+          row.appendChild(name);
+          var track = makeEl("div", "bd-track");
+          [["fresh", b.fresh_cost_usd], ["carry", b.carry_cost_usd], ["output", b.output_cost_usd]].forEach(function (p) {
+            var v = Number(p[1] || 0);
+            if (max > 0 && v > 0) {
+              var seg = makeEl("span", "bd-seg " + p[0]);
+              seg.style.width = Math.max(0.5, (v / max) * 100) + "%";
+              track.appendChild(seg);
+            }
+          });
+          row.appendChild(track);
+          row.appendChild(makeEl("span", "bd-val", fmtUsd(b.cost_usd) + " \u00b7 " + bdPct(b.share)));
+          rows.appendChild(row);
+        });
+        card.appendChild(rows);
+        var legend = makeEl("div", "bd-legend");
+        [["New input", "--bd-fresh"], ["Re-read later", "--bd-carry"], ["Output", "--bd-output"]].forEach(function (p) {
+          var s = makeEl("span", "", p[0]);
+          s.style.setProperty("--bd-swatch", "var(" + p[1] + ")");
+          legend.appendChild(s);
+        });
+        card.appendChild(legend);
+        return card;
+      }
+
+      function renderBreakdownCallsCard(bd, spikeRows) {
+        var series = Array.isArray(bd.series) ? bd.series : [];
+        if (series.length < 2) return null;
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Cost per Call"));
+        hdr.appendChild(makeEl("span", "card-note", fmtInt(series.length) + " calls" + (bd.series_truncated ? " (latest)" : "")));
+        card.appendChild(hdr);
+        var ns = "http://www.w3.org/2000/svg";
+        var W = 600, H = 72;
+        var svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("class", "bd-chart");
+        svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+        svg.setAttribute("preserveAspectRatio", "none");
+        svg.setAttribute("role", "img");
+        svg.setAttribute("aria-label", "Cost of each model call, spikes highlighted");
+        var max = 0;
+        series.forEach(function (p) { max = Math.max(max, Number(p.c || 0)); });
+        var step = W / series.length;
+        var barW = Math.max(1, step - (step > 3 ? 1 : 0));
+        series.forEach(function (p, i) {
+          var v = Math.max(0, Number(p.c || 0));
+          var h = max > 0 ? Math.max(1, (v / max) * (H - 2)) : 1;
+          var spike = typeof p.s === "number";
+          var rect = document.createElementNS(ns, "rect");
+          rect.setAttribute("x", String(i * step));
+          rect.setAttribute("y", String(H - h));
+          rect.setAttribute("width", String(barW));
+          rect.setAttribute("height", String(h));
+          rect.setAttribute("fill", spike ? "var(--bar-low)" : (p.a ? "var(--bd-carry)" : "var(--accent)"));
+          rect.setAttribute("opacity", spike ? "1" : "0.7");
+          if (spike) rect.setAttribute("class", "spike");
+          var title = document.createElementNS(ns, "title");
+          var spikeInfo = spike && bd.spikes && bd.spikes[p.s] ? " \u00b7 " + bd.spikes[p.s].cause : "";
+          title.textContent = bdTime(p.t) + " \u00b7 " + fmtUsd(v) + (p.a ? " \u00b7 subagent" : "") + spikeInfo;
+          rect.appendChild(title);
+          if (spike && spikeRows && spikeRows[p.s]) {
+            rect.addEventListener("click", function () {
+              spikeRows.forEach(function (r) { r.classList.remove("bd-selected"); });
+              spikeRows[p.s].classList.add("bd-selected");
+              if (spikeRows[p.s].scrollIntoView) spikeRows[p.s].scrollIntoView({ block: "nearest" });
+            });
+          }
+          svg.appendChild(rect);
+        });
+        card.appendChild(svg);
+        card.appendChild(makeEl("div", "card-note", "Red bars are cost spikes; click one to find it below. Subagent calls are shown in teal."));
+        return card;
+      }
+
+      function bdDuration(seconds) {
+        var s = Math.max(0, Math.round(Number(seconds || 0)));
+        if (s < 60) return s + "s";
+        var m = Math.floor(s / 60);
+        if (m < 60) return m + "m";
+        var h = Math.floor(m / 60);
+        var rm = m % 60;
+        return rm ? h + "h" + String(rm).padStart(2, "0") + "m" : h + "h";
+      }
+
+      function renderBreakdownSpikesCard(bd, spikeRows) {
+        var spikes = Array.isArray(bd.spikes) ? bd.spikes : [];
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Cost Spikes"));
+        var more = Number(bd.spike_candidates || bd.spike_count || 0);
+        if (more > spikes.length) hdr.appendChild(makeEl("span", "card-note", "Top " + spikes.length + " of " + more));
+        card.appendChild(hdr);
+        if (!spikes.length) {
+          card.appendChild(makeEl("div", "muted-notice", "No call cost much more than the ones before it."));
+          return card;
+        }
+        var wrap = makeEl("div", "table-wrap");
+        var table = makeEl("table");
+        var thead = makeEl("thead");
+        var hr = makeEl("tr");
+        ["Time", "Cost", "Usual", "Likely cause"].forEach(function (h, i) { hr.appendChild(makeEl("th", i === 3 ? "bd-cause" : "", h)); });
+        thead.appendChild(hr);
+        table.appendChild(thead);
+        var tbody = makeEl("tbody");
+        spikes.forEach(function (s) {
+          var tr = makeEl("tr");
+          tr.appendChild(makeEl("td", "", bdTime(s.when)));
+          tr.appendChild(makeEl("td", "", fmtUsd(s.cost_usd)));
+          tr.appendChild(makeEl("td", "", fmtUsd(s.baseline_usd)));
+          var cause = String(s.cause || "");
+          if (s.agent) cause += " (subagent: " + (s.agent_label || s.agent) + ")";
+          var td = makeEl("td", "bd-cause", cause);
+          var tip = [];
+          if (s.model) tip.push(s.model);
+          if (typeof s.gap_seconds === "number") {
+            tip.push(
+              (s.gap_is_upper_bound ? "up to " : "idle ") +
+              bdDuration(s.gap_seconds) +
+              (s.gap_is_upper_bound ? " idle before request" : " before request")
+            );
+          }
+          if (s.ratio) tip.push(s.ratio + "\u00d7 the usual cost");
+          if (tip.length) tr.setAttribute("title", tip.join(" \u00b7 "));
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          if (spikeRows) spikeRows.push(tr);
+        });
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        card.appendChild(wrap);
+        return card;
+      }
+
+      function enablePromptExcerpts(scope) {
+        var cid = breakdownTargetCid();
+        if (scope === "conversation" && !cid) {
+          showBanner("Cannot enable conversation-scoped excerpts without a resolved conversation ID.");
           return;
         }
-        if (state.drilldownFromLeaderboard) {
-          var bar = makeEl("div", "back-bar");
-          var cid = report.conversation_id || state.drilldownSessionId || "";
-          var cname = report.conversation_name || (cid && cid === state.drilldownSessionId ? state.drilldownSessionName : "") || "";
-          var label = cname && cid
-            ? 'Inspecting historical session "' + cname + '" (' + cid + ")"
-            : cname
-              ? 'Inspecting historical session "' + cname + '"'
-              : "Inspecting historical session " + cid;
-          bar.appendChild(makeEl("span", "back-bar-label", label));
-          var backBtn = makeEl("button", "btn", "← Back to Leaderboard");
-          backBtn.type = "button";
-          backBtn.addEventListener("click", function () {
-            state.drilldownFromLeaderboard = false;
-            state.drilldownSessionId = "";
-            state.drilldownSessionName = "";
-            switchView("leaderboard");
+        var policy = {
+          enabled: true,
+          scope: scope,
+          conversation_id: scope === "conversation" ? cid : null,
+          transcript_root: null,
+          visibility: "model",
+          allow_export: false
+        };
+        sendRequest("tools/call", {
+          name: TOOL_UPDATE_SECURITY,
+          arguments: { prompt_excerpt_policy: policy }
+        }, REPORT_REQUEST_TIMEOUT_MS).then(function (result) {
+          var res = unwrapToolResult(result);
+          if (res && res.isError) {
+            showBanner((res.content && res.content[0] && res.content[0].text) || "Could not update excerpt policy.");
+            return;
+          }
+          if (res && res.structuredContent) state.prefs = res.structuredContent;
+          state.excerptConsentOpen = false;
+          state.excerptMode = true;
+          state.lastBreakdownReport = null;
+          triggerBreakdownRefresh();
+        }).catch(function (err) {
+          showBanner("Failed to enable prompt excerpts: " + (err && err.message ? err.message : String(err)));
+        });
+      }
+
+      function renderBreakdownTurnsCard(bd) {
+        var turns = Array.isArray(bd.turns) ? bd.turns : [];
+        if (!turns.length) return null;
+        var hasPrompts = Boolean(bd.prompt_excerpts_included) || turns.some(function (t) { return Boolean(t.prompt); });
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Costliest Turns"));
+        if (Number(bd.turn_count || 0) > turns.length) hdr.appendChild(makeEl("span", "card-note", "Top " + turns.length + " of " + bd.turn_count));
+        if (canCallBreakdownTool()) {
+          var toggleBtn = makeEl("button", "btn", state.excerptMode ? "Hide prompt excerpts" : "Show prompt excerpts");
+          toggleBtn.type = "button";
+          toggleBtn.addEventListener("click", function () {
+            if (state.excerptMode) {
+              state.excerptMode = false;
+              state.excerptConsentOpen = false;
+              state.lastBreakdownReport = null;
+              state.selectionGen += 1;
+              renderActiveView();
+              triggerBreakdownRefresh();
+            } else {
+              state.excerptConsentOpen = !state.excerptConsentOpen;
+              renderActiveView();
+            }
           });
-          bar.appendChild(backBtn);
-          elContent.appendChild(bar);
+          hdr.appendChild(toggleBtn);
+        }
+        card.appendChild(hdr);
+        if (state.excerptConsentOpen && !state.excerptMode) {
+          var box = makeEl("div", "muted-notice");
+          var cid = breakdownTargetCid();
+          box.appendChild(makeEl("div", "", "Show bounded (up to 60-char) user-prompt excerpts for " + (cid ? "conversation " + cid : "this conversation") + "? Example: Turn 1: Summarize the test failures in auth.py."));
+          box.appendChild(makeEl("div", "card-note", "This host may include these excerpts in the model's tool context. Excerpts are untrusted transcript data."));
+          var actions = makeEl("div", "chip-row");
+          if (cid) {
+            var btnOne = makeEl("button", "btn", "Enable for this conversation");
+            btnOne.type = "button";
+            btnOne.addEventListener("click", function () { enablePromptExcerpts("conversation"); });
+            actions.appendChild(btnOne);
+          }
+          var btnAll = makeEl("button", "btn", "Enable for all local");
+          btnAll.type = "button";
+          btnAll.addEventListener("click", function () { enablePromptExcerpts("all_local"); });
+          actions.appendChild(btnAll);
+          var btnCancel = makeEl("button", "btn", "Cancel");
+          btnCancel.type = "button";
+          btnCancel.addEventListener("click", function () { state.excerptConsentOpen = false; renderActiveView(); });
+          actions.appendChild(btnCancel);
+          box.appendChild(actions);
+          card.appendChild(box);
+        }
+        var wrap = makeEl("div", "table-wrap");
+        var table = makeEl("table");
+        var thead = makeEl("thead");
+        var hr = makeEl("tr");
+        var turnHeader = hasPrompts ? "Turn (untrusted prompt excerpt)" : "Turn";
+        ["Started", turnHeader, "Calls", "Cost", "Share", "Top tools"].forEach(function (h, i) { hr.appendChild(makeEl("th", i === 1 || i === 5 ? "bd-prompt" : "", h)); });
+        thead.appendChild(hr);
+        table.appendChild(thead);
+        var tbody = makeEl("tbody");
+        turns.forEach(function (t) {
+          var tr = makeEl("tr");
+          tr.appendChild(makeEl("td", "", bdTime(t.started)));
+          var baseLabel = typeof t.turn === "number" ? "Turn " + t.turn : "(unassigned)";
+          var turnText = t.prompt ? baseLabel + ": " + t.prompt : baseLabel;
+          var prompt = makeEl("td", "bd-prompt", turnText);
+          if (t.spikes) prompt.textContent += "  \u26a1" + t.spikes;
+          tr.appendChild(prompt);
+          tr.appendChild(makeEl("td", "", fmtInt(t.calls || 0)));
+          tr.appendChild(makeEl("td", "", fmtUsd(t.cost_usd)));
+          tr.appendChild(makeEl("td", "", bdPct(t.share)));
+          tr.appendChild(makeEl("td", "bd-prompt", (t.top_tools || []).join(", ") || "-"));
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        card.appendChild(wrap);
+        return card;
+      }
+
+      function renderBreakdownCards(report) {
+        var bd = report && (report.breakdown || report.breakdown_summary);
+        if (!bd) {
+          elContent.appendChild(makeEl("div", "empty-state", canCallBreakdownTool()
+            ? "No breakdown loaded yet. Click Refresh."
+            : "This report has no cost breakdown."));
+          return;
+        }
+        var chips = makeEl("div", "chip-row");
+        chips.appendChild(makeEl("span", "chip", "Cost: " + fmtUsd(bd.total_cost_usd)));
+        chips.appendChild(makeEl("span", "chip", fmtInt(bd.calls || 0) + " calls"));
+        if (bd.turn_count) chips.appendChild(makeEl("span", "chip", fmtInt(bd.turn_count) + (bd.turn_count === 1 ? " turn" : " turns")));
+        var nSpikes = Number(bd.spike_candidates || bd.spike_count || 0);
+        chips.appendChild(makeEl("span", "chip", nSpikes + (nSpikes === 1 ? " spike" : " spikes")));
+        elContent.appendChild(chips);
+        var spikeRows = [];
+        elContent.appendChild(renderBreakdownBucketsCard(bd));
+        var spikesCard = renderBreakdownSpikesCard(bd, spikeRows);
+        var callsCard = renderBreakdownCallsCard(bd, spikeRows);
+        if (callsCard) elContent.appendChild(callsCard);
+        elContent.appendChild(spikesCard);
+        var turnsCard = renderBreakdownTurnsCard(bd);
+        if (turnsCard) elContent.appendChild(turnsCard);
+        var note = "Estimated: each call's new input is split across the tool results and prompts it added (about 4 characters per token), output goes to the tools it called, and cache reads are spread over what is in the context.";
+        if (!report.breakdown) {
+          note = "Showing the top items only. " + (canCallBreakdownTool() ? "Click Refresh for every tool, spike and turn." : "Ask for the cost breakdown in chat for every tool, spike and turn.");
+        }
+        elContent.appendChild(makeEl("div", "card-note", note));
+      }
+
+      function breakdownTargetCid() {
+        if (state.selectedCid) return state.selectedCid;
+        if (state.toolArgs.conversation_id) return state.toolArgs.conversation_id;
+        if (state.lastSessionReport && state.lastSessionReport.conversation_id) return state.lastSessionReport.conversation_id;
+        if (state.lastBreakdownReport && state.lastBreakdownReport.conversation_id) return state.lastBreakdownReport.conversation_id;
+        return "";
+      }
+
+      function reportMatchesSelection(report, requireFullBreakdown) {
+        if (!report || typeof report !== "object") return false;
+        var cid = breakdownTargetCid();
+        if (cid && report.conversation_id && report.conversation_id !== cid) return false;
+        if (typeof report.include_subagents === "boolean" && report.include_subagents !== Boolean(elSubToggle.checked)) return false;
+        if (requireFullBreakdown) {
+          if (!report.breakdown) return false;
+          if (Boolean(report.breakdown.prompt_excerpts_included) !== Boolean(state.excerptMode)) return false;
+        }
+        return true;
+      }
+
+      function breakdownReportForView() {
+        var bd = state.lastBreakdownReport;
+        if (reportMatchesSelection(bd, true)) return bd;
+        var sess = state.lastSessionReport;
+        if (sess && sess.breakdown_summary && reportMatchesSelection(sess, false)) return sess;
+        return null;
+      }
+
+      function renderBreakdownView() {
+        clearChildren(elContent);
+        var report = breakdownReportForView();
+        if (state.isDrilldown) renderBackBar(report);
+        var cid = (report && report.conversation_id) || state.selectedCid || "";
+        if (cid) {
+          elConvChip.hidden = false;
+          elConvChip.textContent = cid;
+          elConvChip.setAttribute("title", cid);
+        } else {
+          elConvChip.hidden = true;
+        }
+        renderBreakdownCards(report);
+      }
+
+      function renderSessionView(report) {
+        clearChildren(elContent);
+        if (report && !reportMatchesSelection(report, false)) {
+          report = null;
+        }
+        if (state.isDrilldown) renderBackBar(report);
+        if (!report) {
+          elContent.appendChild(makeEl("div", "empty-state", state.loading ? "Loading token usage data..." : "No active session loaded yet. Click Refresh or open Leaderboard."));
+          return;
         }
         if (report.conversation_id) {
           elConvChip.hidden = false;
@@ -2097,9 +2595,6 @@
           elConvChip.setAttribute("title", report.conversation_id);
         } else {
           elConvChip.hidden = true;
-        }
-        if (typeof report.include_subagents === "boolean") {
-          elSubToggle.checked = report.include_subagents;
         }
         elContent.appendChild(renderKpiGrid(report));
         elContent.appendChild(renderModelsCard(report, "Models Consumed"));
@@ -2260,6 +2755,8 @@
         updateControls();
         if (state.activeView === "leaderboard") {
           renderLeaderboardView(state.lastLeaderboardReport);
+        } else if (state.activeView === "breakdown") {
+          renderBreakdownView();
         } else {
           renderSessionView(state.lastSessionReport);
         }
@@ -2267,34 +2764,94 @@
         notifySizeChanged();
       }
 
-      function renderReport(report) {
+      function renderReport(report, opts) {
         if (!report || typeof report !== "object") return;
+        var fromHost = Boolean(opts && opts.fromHost);
         showBanner("");
+        state.lastGoodUpdatedAt = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        if (elUpdatedAt) elUpdatedAt.textContent = "Updated " + state.lastGoodUpdatedAt;
+
         if (report.mode === "leaderboard") {
           state.lastLeaderboardReport = report;
           if (report.window && report.window.spec) state.lbWindow = report.window.spec;
           if (report.sort_by) state.lbSort = report.sort_by;
-          state.activeView = "leaderboard";
+          if (fromHost) {
+            state.selectionGen += 1;
+            state.isDrilldown = false;
+            state.selectedName = "";
+            state.activeView = "leaderboard";
+          }
+          renderActiveView();
+          return;
+        }
+
+        var cid = report.conversation_id || "";
+        if (cid && !state.homeCid && !state.isDrilldown) {
+          state.homeCid = cid;
+        }
+        if (fromHost) {
+          state.selectionGen += 1;
+          if (cid) {
+            if (!state.homeCid) state.homeCid = cid;
+            state.selectedCid = cid;
+            state.isDrilldown = Boolean(state.homeCid && cid !== state.homeCid);
+            if (!state.isDrilldown) state.selectedName = "";
+          }
+          if (typeof report.include_subagents === "boolean") {
+            elSubToggle.checked = report.include_subagents;
+          }
+        } else if (cid && !state.selectedCid) {
+          state.selectedCid = cid;
+        }
+
+        if (report.breakdown) {
+          state.lastBreakdownReport = report;
+          if (fromHost) {
+            state.excerptMode = Boolean(report.breakdown.prompt_excerpts_included);
+            state.activeView = "breakdown";
+          }
         } else {
           state.lastSessionReport = report;
-          state.activeView = "session";
+          // Invalidate older detailed breakdown whenever a fresh Session report is accepted.
+          if (state.lastBreakdownReport && (!cid || state.lastBreakdownReport.conversation_id === cid)) {
+            state.lastBreakdownReport = null;
+          }
+          if (fromHost) {
+            state.activeView = "session";
+          }
         }
         renderActiveView();
       }
 
+      function drainPendingNavigationRefresh() {
+        if (state.inFlightRpc || !state.pendingNavigationRefresh) return;
+        var next = state.pendingNavigationRefresh;
+        state.pendingNavigationRefresh = null;
+        if (next.view === "leaderboard") triggerLeaderboardRefresh();
+        else if (next.view === "breakdown") triggerBreakdownRefresh(next.opts);
+        else triggerSessionRefresh(next.forceQuota, next.includeQuota, next.overrideCid, next.opts);
+      }
+
       function switchView(view) {
-        if (view !== "session" && view !== "leaderboard") return;
-        if (view !== "session" && state.liveEnabled) stopLiveWatch();
+        if (view !== "session" && view !== "leaderboard" && view !== "breakdown") return;
+        if (view === "leaderboard" && state.liveEnabled) stopLiveWatch("");
         state.activeView = view;
-        if (view === "leaderboard") {
-          state.drilldownFromLeaderboard = false;
-          state.drilldownSessionId = "";
-          state.drilldownSessionName = "";
+        if (view === "breakdown") {
+          renderActiveView();
+          if (!reportMatchesSelection(state.lastBreakdownReport, true)) {
+            triggerBreakdownRefresh();
+          }
+        } else if (view === "leaderboard") {
+          state.selectionGen += 1;
+          state.isDrilldown = false;
+          state.selectedName = "";
           renderActiveView();
           if (!state.lastLeaderboardReport) triggerLeaderboardRefresh();
         } else {
           renderActiveView();
-          if (!state.lastSessionReport) triggerSessionRefresh(false, true);
+          if (!reportMatchesSelection(state.lastSessionReport, false)) {
+            triggerSessionRefresh(false, !state.isDrilldown);
+          }
         }
       }
 
@@ -2305,7 +2862,14 @@
         return params;
       }
 
-      function handleToolResult(params) {
+      function handleToolResult(params, opts) {
+        var fromHost = Boolean(opts && opts.fromHost);
+        var fromLive = Boolean(opts && opts.fromLive);
+        if (!fromHost) {
+          if (opts && (opts.selGen !== state.selectionGen || opts.reqGen !== state.requestGen)) {
+            return;
+          }
+        }
         state.loading = false;
         updateControls();
         var res = unwrapToolResult(params);
@@ -2315,63 +2879,146 @@
           if (Array.isArray(res.content) && res.content[0] && typeof res.content[0].text === "string") {
             errText = res.content[0].text;
           }
-          showBanner(errText);
+          if (fromLive) {
+            stopLiveWatch("Live paused — " + errText);
+          } else {
+            showBanner(errText);
+          }
           return;
         }
         var report = res.structuredContent;
         if (!report && Array.isArray(res.content) && res.content[0] && typeof res.content[0].text === "string") {
           try { report = JSON.parse(res.content[0].text); } catch (e) { report = null; }
         }
-        if (report && typeof report === "object") renderReport(report);
+        if (report && typeof report === "object") renderReport(report, { fromHost: fromHost });
       }
 
       function buildSessionArgs(forceRefreshQuota, includeQuota, overrideCid) {
         var args = {
           include_subagents: Boolean(elSubToggle.checked),
-          include_quota: includeQuota !== undefined ? Boolean(includeQuota) : true,
+          include_quota: includeQuota !== undefined ? Boolean(includeQuota) : !state.isDrilldown,
           force_refresh_quota: Boolean(forceRefreshQuota),
           format: "markdown"
         };
-        if (overrideCid) {
-          args.conversation_id = overrideCid;
-        } else if (state.toolArgs.conversation_id) {
-          args.conversation_id = state.toolArgs.conversation_id;
-        } else if (state.lastSessionReport && state.lastSessionReport.conversation_id) {
-          args.conversation_id = state.lastSessionReport.conversation_id;
+        var targetCid = overrideCid || breakdownTargetCid();
+        if (targetCid) {
+          args.conversation_id = targetCid;
         }
-        if (!overrideCid && state.toolArgs.transcript_path) args.transcript_path = state.toolArgs.transcript_path;
+        if (!state.isDrilldown && !overrideCid && state.toolArgs.transcript_path) {
+          args.transcript_path = state.toolArgs.transcript_path;
+        }
         if (state.toolArgs.app_data_dir) args.app_data_dir = state.toolArgs.app_data_dir;
         return args;
       }
 
-      function triggerSessionRefresh(forceRefreshQuota, includeQuota, overrideCid) {
-        if (!state.hostCapabilities || !state.hostCapabilities.serverTools || state.loading) return Promise.resolve();
+      function triggerSessionRefresh(forceRefreshQuota, includeQuota, overrideCid, opts) {
+        if (!state.hostCapabilities || !state.hostCapabilities.serverTools) return Promise.resolve();
+        var fromLive = Boolean(opts && opts.fromLive);
+        if (state.inFlightRpc) {
+          if (!fromLive) {
+            state.pendingNavigationRefresh = {
+              view: "session",
+              forceQuota: forceRefreshQuota,
+              includeQuota: includeQuota,
+              overrideCid: overrideCid,
+              opts: opts
+            };
+          }
+          return Promise.resolve();
+        }
+        state.inFlightRpc = true;
         state.loading = true;
+        state.requestGen += 1;
+        var reqGen = state.requestGen;
+        var selGen = state.selectionGen;
         updateControls();
         showBanner("");
         return sendRequest("tools/call", {
           name: TOOL_SESSION,
           arguments: buildSessionArgs(forceRefreshQuota, includeQuota, overrideCid)
-        }).then(function (result) {
-          handleToolResult(result);
+        }, REPORT_REQUEST_TIMEOUT_MS).then(function (result) {
+          state.inFlightRpc = false;
+          handleToolResult(result, { fromHost: false, fromLive: fromLive, selGen: selGen, reqGen: reqGen });
+          drainPendingNavigationRefresh();
         }).catch(function (err) {
+          state.inFlightRpc = false;
           state.loading = false;
           updateControls();
-          showBanner("Refresh failed: " + (err && err.message ? err.message : String(err)));
+          var msg = err && err.message ? err.message : String(err);
+          if (selGen === state.selectionGen && reqGen === state.requestGen) {
+            if (fromLive) stopLiveWatch("Live paused — permission required or request failed: " + msg);
+            else showBanner("Refresh failed: " + msg);
+          }
+          drainPendingNavigationRefresh();
+        });
+      }
+
+      function triggerBreakdownRefresh(opts) {
+        if (!canCallBreakdownTool()) return Promise.resolve();
+        var fromLive = Boolean(opts && opts.fromLive);
+        if (state.inFlightRpc) {
+          if (!fromLive) {
+            state.pendingNavigationRefresh = { view: "breakdown", opts: opts };
+          }
+          return Promise.resolve();
+        }
+        state.inFlightRpc = true;
+        state.loading = true;
+        state.requestGen += 1;
+        var reqGen = state.requestGen;
+        var selGen = state.selectionGen;
+        updateControls();
+        showBanner("");
+        var args = { include_subagents: Boolean(elSubToggle.checked), format: "markdown" };
+        var cid = breakdownTargetCid();
+        if (cid) args.conversation_id = cid;
+        if (!state.isDrilldown && state.toolArgs.transcript_path) args.transcript_path = state.toolArgs.transcript_path;
+        if (state.toolArgs.app_data_dir) args.app_data_dir = state.toolArgs.app_data_dir;
+        // Live polling never calls the detailed endpoint unless excerptMode is active and explicitly opted in.
+        var useDetailed = Boolean(state.excerptMode && (!fromLive || (state.prefs && state.prefs.prompt_excerpt_policy && state.prefs.prompt_excerpt_policy.enabled)));
+        var toolName = useDetailed ? TOOL_DETAILED_BREAKDOWN : TOOL_BREAKDOWN;
+        return sendRequest("tools/call", { name: toolName, arguments: args }, REPORT_REQUEST_TIMEOUT_MS).then(function (result) {
+          state.inFlightRpc = false;
+          handleToolResult(result, { fromHost: false, fromLive: fromLive, selGen: selGen, reqGen: reqGen });
+          drainPendingNavigationRefresh();
+        }).catch(function (err) {
+          state.inFlightRpc = false;
+          state.loading = false;
+          updateControls();
+          var msg = err && err.message ? err.message : String(err);
+          if (selGen === state.selectionGen && reqGen === state.requestGen) {
+            if (fromLive) stopLiveWatch("Live paused — permission required or request failed: " + msg);
+            else showBanner("Breakdown failed: " + msg);
+          }
+          drainPendingNavigationRefresh();
         });
       }
 
       function drillIntoSession(cid, name) {
-        state.drilldownFromLeaderboard = true;
-        state.drilldownSessionId = cid || "";
-        state.drilldownSessionName = name || "";
+        state.selectionGen += 1;
+        state.isDrilldown = true;
+        state.selectedCid = cid || "";
+        state.selectedName = name || "";
+        state.excerptMode = false;
+        state.excerptConsentOpen = false;
+        state.lastSessionReport = null;
+        state.lastBreakdownReport = null;
         state.activeView = "session";
+        renderActiveView();
         triggerSessionRefresh(false, false, cid);
       }
 
       function triggerLeaderboardRefresh() {
-        if (!state.hostCapabilities || !state.hostCapabilities.serverTools || state.loading) return Promise.resolve();
+        if (!state.hostCapabilities || !state.hostCapabilities.serverTools) return Promise.resolve();
+        if (state.inFlightRpc) {
+          state.pendingNavigationRefresh = { view: "leaderboard" };
+          return Promise.resolve();
+        }
+        state.inFlightRpc = true;
         state.loading = true;
+        state.requestGen += 1;
+        var reqGen = state.requestGen;
+        var selGen = state.selectionGen;
         updateControls();
         showBanner("");
         var args = {
@@ -2386,12 +3033,18 @@
         return sendRequest("tools/call", {
           name: TOOL_LEADERBOARD,
           arguments: args
-        }).then(function (result) {
-          handleToolResult(result);
+        }, REPORT_REQUEST_TIMEOUT_MS).then(function (result) {
+          state.inFlightRpc = false;
+          handleToolResult(result, { fromHost: false, fromLive: false, selGen: selGen, reqGen: reqGen });
+          drainPendingNavigationRefresh();
         }).catch(function (err) {
+          state.inFlightRpc = false;
           state.loading = false;
           updateControls();
-          showBanner("Leaderboard failed: " + (err && err.message ? err.message : String(err)));
+          if (selGen === state.selectionGen && reqGen === state.requestGen) {
+            showBanner("Leaderboard failed: " + (err && err.message ? err.message : String(err)));
+          }
+          drainPendingNavigationRefresh();
         });
       }
 
@@ -2446,19 +3099,33 @@
         var params = msg.params || {};
         if (method === "ui/notifications/tool-input") {
           if (params.arguments && typeof params.arguments === "object") {
-            state.toolArgs = Object.assign({}, state.toolArgs, params.arguments);
+            // Replace per-call target keys rather than merging so stale transcript_path/conversation_id never leaks.
+            var nextArgs = Object.assign({}, state.toolArgs);
+            delete nextArgs.conversation_id;
+            delete nextArgs.transcript_path;
+            delete nextArgs.app_data_dir;
+            state.toolArgs = Object.assign(nextArgs, params.arguments);
+            if (typeof params.arguments.conversation_id === "string" && params.arguments.conversation_id) {
+              state.selectedCid = params.arguments.conversation_id;
+              if (!state.homeCid) state.homeCid = params.arguments.conversation_id;
+            }
           }
-          if (!state.lastSessionReport && !state.lastLeaderboardReport) {
+          if (!state.lastSessionReport && !state.lastBreakdownReport && !state.lastLeaderboardReport) {
             state.loading = true;
             updateControls();
             clearChildren(elContent);
             elContent.appendChild(makeEl("div", "empty-state", "Loading token usage data..."));
           }
         } else if (method === "ui/notifications/tool-result") {
-          handleToolResult(params);
+          handleToolResult(params, { fromHost: true });
         } else if (method === "ui/notifications/tool-cancelled") {
           state.loading = false;
           updateControls();
+          if (state.liveEnabled) stopLiveWatch("Live paused — request cancelled.");
+          if (!state.lastSessionReport && !state.lastBreakdownReport && !state.lastLeaderboardReport) {
+            clearChildren(elContent);
+            elContent.appendChild(makeEl("div", "empty-state", "Request cancelled."));
+          }
         } else if (method === "ui/notifications/host-context-changed") {
           applyHostContext(params);
         }
@@ -2467,15 +3134,27 @@
       window.addEventListener("message", handleMessage);
 
       elTabSession.addEventListener("click", function () { switchView("session"); });
+      elTabBreakdown.addEventListener("click", function () { switchView("breakdown"); });
       elTabLeaderboard.addEventListener("click", function () { switchView("leaderboard"); });
       elLiveBtn.addEventListener("click", toggleLiveWatch);
       elRefreshBtn.addEventListener("click", function () {
         if (state.activeView === "leaderboard") triggerLeaderboardRefresh();
-        else triggerSessionRefresh(true, true);
+        else if (state.activeView === "breakdown") triggerBreakdownRefresh();
+        else triggerSessionRefresh(true, !state.isDrilldown);
       });
       elSubToggle.addEventListener("change", function () {
-        if (state.activeView === "leaderboard") triggerLeaderboardRefresh();
-        else triggerSessionRefresh(false, true);
+        state.selectionGen += 1;
+        state.lastSessionReport = null;
+        state.lastBreakdownReport = null;
+        state.lastLeaderboardReport = null;
+        renderActiveView();
+        if (state.activeView === "leaderboard") {
+          triggerLeaderboardRefresh();
+        } else if (state.activeView === "breakdown") {
+          triggerBreakdownRefresh();
+        } else {
+          triggerSessionRefresh(false, !state.isDrilldown);
+        }
       });
       elSettingsBtn.addEventListener("click", function () {
         state.prefsOpen = !state.prefsOpen;
@@ -2501,7 +3180,11 @@
 
       window.__TOKEN_USAGE_APP__ = {
         getState: function () { return state; },
-        refresh: function () { return state.activeView === "leaderboard" ? triggerLeaderboardRefresh() : triggerSessionRefresh(true, true); },
+        refresh: function () {
+          if (state.activeView === "leaderboard") return triggerLeaderboardRefresh();
+          if (state.activeView === "breakdown") return triggerBreakdownRefresh();
+          return triggerSessionRefresh(true, true);
+        },
         renderReport: renderReport,
         switchView: switchView
       };

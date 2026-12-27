@@ -36,7 +36,7 @@ single-file vanilla HTML/CSS/JS panel.
   passing `${PLUGIN_ROOT}` / `${PLUGIN_DATA}` as `TOKEN_USAGE_PLUGIN_ROOT` /
   `TOKEN_USAGE_PLUGIN_DATA`.
 - `skills/token-usage/SKILL.md` — `$token-usage` skill instructions.
-- `ui/app.html` — The same Session | Leaderboard MCP App as the Claude plugin,
+- `ui/app.html` — The same Session | Breakdown | Leaderboard MCP App as the Claude plugin,
   served as `ui://token-usage/app-<version>.html` with the Live toggle,
   heatmap and ⚙ status line switch.
 - `scripts/mcp_server.py` — Local stdio MCP server and Codex TUI statusline
@@ -46,6 +46,9 @@ single-file vanilla HTML/CSS/JS panel.
   `json`, `statusline`), and standalone CLI.
 - `scripts/history_index.py` — Incremental local SQLite index for fast warm
   leaderboard scans.
+- `scripts/cost_attribution.py` — Cost breakdown engine: splits a session's
+  per-call cost across tools and finds the calls and turns where cost spiked.
+  Shared byte-for-byte with the other variants.
 - `scripts/speed_telemetry.py` — Generation speed (tok/s) from rollout
   timestamps.
 - `scripts/preferences.py` — Persists preferences and manages the
@@ -55,6 +58,7 @@ single-file vanilla HTML/CSS/JS panel.
 - `scripts/model_catalog.json` — Bundled OpenAI rates (USD per 1M tokens) and
   model context limits.
 - `tests/test_token_usage.py` — Unit tests.
+- `tests/test_cost_attribution.py` — Tests for the breakdown engine (shared).
 
 ## Accounting & Rendering Details
 
@@ -64,6 +68,20 @@ single-file vanilla HTML/CSS/JS panel.
   `input − cached − cache writes` and totals as `input + output`, which matches
   the thread total Codex itself reports. Rollouts from Codex versions that did
   not write these records fall back to the `token_count` events.
+- **Cost breakdown** (`get_token_usage_breakdown`, `--breakdown`): Computed
+  live from one thread's transcript; nothing extra is stored. The reader
+  records, for each priced call, the tool calls the response made and the
+  content its request added (tool results, prompts, the previous response),
+  sized from its text. `cost_attribution.py` splits each call's uncached input
+  and cache-write cost across that content (scaled to the measured tokens), its
+  output cost across the tools it called, and its cache-read cost across what is
+  still in the context, so the buckets add up to the total. A spike is a call
+  costing at least 3× the median of the previous 20 calls of the same agent and
+  at least $0.02 more; its cause is the first of compaction, cache miss (model
+  switch, idle gap (Codex logs no cache TTL, so no TTL is claimed), or invalidation), large tool result, long response,
+  new input or large context. Hints are short: a file basename, the first word
+  of a command, a URL hostname, an MCP server name, or a safe subagent role
+  identifier.
 - **Pricing**: Prices each response with `scripts/model_catalog.json`, reports
   savings from cached input, and marks partial totals with `+` when a model is
   unpriced (unknown models are never given placeholder prices). Cache writes
@@ -112,6 +130,13 @@ below); the panel calls it whenever ⚙ Preferences is open.
   - `include_quota` *(boolean, default `true`)*: Plan limits (cached for 30 s).
   - `force_refresh_quota` *(boolean, default `false`)*
   - `format` *(`"markdown"` | `"artifact"` | `"json"` | `"text"`)*
+- **`get_token_usage_breakdown`** *(read-only)*: Per-tool cost, cost spikes
+  and costliest turns for one thread
+  (code-mode `exec` calls are named after the inner tool). Takes `conversation_id`,
+  `transcript_path`, `app_data_dir`, `include_subagents`, `top` (1–50 spikes
+  and turns; default 5 spikes, 10 turns) and `format` (`"markdown"` |
+  `"artifact"` | `"text"` | `"json"`). The JSON report's `breakdown` holds
+  `buckets`, `spikes`, `turns` and a per-call `series` (capped at 2000 points).
 - **`get_token_usage_leaderboard`**: `window` (`"all"`, `"<N>d"`, hours,
   `"5h"`, `"weekly"`), `sort_by` (`tokens`, `cost`, `output`, `calls`,
   `cache_savings`, `speed`, `recent`), `limit` (1–100), `app_data_dir`,
@@ -155,10 +180,13 @@ below); the panel calls it whenever ⚙ Preferences is open.
 
 ### Server environment controls
 
-- `TOKEN_USAGE_DISABLE_LEADERBOARD=1` hides the leaderboard tool.
-- `TOKEN_USAGE_CURRENT_SESSION_ONLY=1` limits the conversation tool to the
-  thread in `CODEX_THREAD_ID` and hides the leaderboard.
-- `TOKEN_USAGE_DISABLE_PREFS_WRITE=1` hides the update tool and blocks writes.
+- `TOKEN_USAGE_DISABLE_LEADERBOARD=1` hides the leaderboard tool and makes
+  `--leaderboard` fail.
+- `TOKEN_USAGE_CURRENT_SESSION_ONLY=1` limits the MCP tools and both
+  command-line scripts to the thread in `CODEX_THREAD_ID`, and turns off the
+  leaderboard and `--all`.
+- `TOKEN_USAGE_DISABLE_PREFS_WRITE=1` hides both settings tools and blocks
+  preference and security-setting writes.
 - `TOKEN_USAGE_DISABLE_SELF_UPDATE=1` hides `update_token_usage_plugin` and the
   panel's Update button (the version check still works).
 - `TOKEN_USAGE_UPDATE_REPO` / `TOKEN_USAGE_UPDATE_REF` change the GitHub
@@ -181,8 +209,8 @@ python3 scripts/token_usage.py --format markdown
 python3 scripts/token_usage.py --format artifact
 python3 scripts/token_usage.py --format json
 python3 scripts/token_usage.py --format statusline
-# --output only writes under the plugin data directory; redirect stdout to
-# write anywhere else.
+# --output only writes under reports/ in the plugin data directory;
+# redirect stdout to write anywhere else.
 python3 scripts/token_usage.py --format html > token_usage.html
 
 # A specific thread, or another Codex home
@@ -200,6 +228,10 @@ python3 scripts/token_usage.py --all 30d
 python3 scripts/token_usage.py --all all
 python3 scripts/token_usage.py --all 5h
 python3 scripts/token_usage.py --all weekly
+
+# Cost breakdown: per-tool cost, spikes and costliest turns (N = spikes/turns)
+python3 scripts/token_usage.py --breakdown
+python3 scripts/token_usage.py --breakdown 10 --format markdown
 
 # Leaderboard
 python3 scripts/token_usage.py --leaderboard
