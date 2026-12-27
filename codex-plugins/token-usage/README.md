@@ -57,7 +57,7 @@ Start a new Codex session to load it. `codex plugin list` shows the plugin and
 
 In the panel, open **⚙** Preferences: the **Plugin Updates** row shows your
 installed version and checks GitHub for a newer one. Click
-**Update to vX.Y.Z**, then **Confirm update**. You can also ask in chat:
+**Update to vX.Y.Z** to install it. You can also ask in chat:
 
 > Check whether there is a newer version of the token-usage plugin, and update it.
 

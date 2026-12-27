@@ -230,6 +230,8 @@ testing from a workspace checkout, point to your checkout's `scripts/statusline.
 - `TOKEN_USAGE_UPDATE_REPO` / `TOKEN_USAGE_UPDATE_REF`: Update from another
   GitHub repository (`owner/name`) or branch/tag instead of
   `tytso/agy-token-usage` / `main`, e.g. to test a release before publishing it.
+  The panel's Update button then asks for confirmation, naming the source,
+  instead of updating in one click.
 - `TOKEN_USAGE_UPDATE_STATE_DIR`: Where the update status and log are kept
   (default `~/.gemini/config/token-usage-update`).
 - `TOKEN_USAGE_APP_HTML`: Path to an alternate HTML file served for

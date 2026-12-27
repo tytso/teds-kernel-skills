@@ -616,8 +616,9 @@
       font-size: 11px;
       color: var(--text-tertiary);
     }
-    .settings-desc.settings-error {
+    .settings-status.settings-error {
       color: var(--text-danger);
+      background: var(--bg-danger);
     }
 
     .settings-status {
@@ -817,7 +818,7 @@
 
       var PROTOCOL_VERSION = "2026-01-26";
       var APP_NAME = "Token Usage";
-      var APP_VERSION = "1.0.1";
+      var APP_VERSION = "1.0.3";
       var TOOL_NAME = "get_conversation_token_usage";
       var TOOL_LEADERBOARD = "get_token_usage_leaderboard";
       var TOOL_GET_PREFS = "get_token_usage_preferences";
@@ -1148,6 +1149,15 @@
         hdr.appendChild(closeBtn);
         elSettingsPanel.appendChild(hdr);
 
+        // A failed update goes first, where it cannot be missed.
+        var u = state.update;
+        var lastUpdate = u && !u.update_running && u.last_update;
+        if (lastUpdate && lastUpdate.state === "failed") {
+          var failure = updateFailureText(lastUpdate);
+          if (u.update_available && u.can_update) failure += " Click Update below to try again.";
+          elSettingsPanel.appendChild(makeEl("div", "settings-status settings-error", failure));
+        }
+
         if (!state.prefs) {
           elSettingsPanel.appendChild(makeEl("div", "muted-notice", state.prefsMessage || "Loading preferences..."));
           notifySizeChanged();
@@ -1190,6 +1200,12 @@
         return v ? "v" + String(v).replace(/^v/i, "") : "unknown";
       }
 
+      // What clicking Update does, shown before the click.
+      function updateActionText(u) {
+        return "Updating runs `codex plugin marketplace upgrade` and `codex plugin add` in the background. " +
+          "Start a new Codex session afterwards to load it.";
+      }
+
       function buildUpdateRow() {
         var u = state.update;
         var last = u && u.last_update;
@@ -1208,6 +1224,7 @@
         } else if (u.update_available) {
           desc = versionLabel(u.latest_version) + " is available (installed " + versionLabel(u.installed_version) + ").";
           if (!u.can_update && u.cannot_update_reason) desc += " " + u.cannot_update_reason;
+          else if (u.can_update) desc += " " + updateActionText(u);
         } else if (u.restart_required && u.running_version && u.running_version !== u.installed_version) {
           desc =
             "Installed " + versionLabel(u.installed_version) + " on disk (still running " +
@@ -1216,9 +1233,6 @@
           desc = "Installed " + versionLabel(u.installed_version) + " is the latest version.";
         }
         info.appendChild(makeEl("div", "settings-desc", desc));
-        if (!running && last && last.state === "failed") {
-          info.appendChild(makeEl("div", "settings-desc settings-error", updateFailureText(last)));
-        }
         if (u && u.repo) {
           info.appendChild(makeEl("div", "settings-desc", "Source: github.com/" + u.repo + " (" + (u.ref || "main") + ")"));
         }
@@ -1254,11 +1268,10 @@
             updBtn.type = "button";
             updBtn.disabled = state.updateBusy;
             updBtn.addEventListener("click", function () {
-              state.updateConfirm = true;
-              state.updateMessage =
-                "This runs `codex plugin marketplace upgrade` and `codex plugin add` in the background. " +
-                "Start a new Codex session afterwards to load " + versionLabel(u.latest_version) + ".";
-              renderSettingsPanel();
+              // The update always comes from the marketplace the plugin was
+              // installed from (TOKEN_USAGE_UPDATE_REPO/_REF only redirect the
+              // version check), so there is no source to confirm.
+              runPluginUpdate();
             });
             actions.appendChild(updBtn);
           }

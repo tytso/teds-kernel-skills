@@ -471,6 +471,12 @@ def check_for_update(
         "ref": ref,
         "repo_url": f"https://github.com/{repo}",
         "plugin_root": str(root),
+        # The agy panel updates in one click from the default source, but
+        # asks for confirmation when TOKEN_USAGE_UPDATE_REPO or _REF points
+        # the download at other code (a fork or a test branch).  Claude Code
+        # and Codex install from their marketplace, so for them the override
+        # only redirects the version check.
+        "source_overridden": (repo.lower(), ref) != (cfg["repo"].lower(), DEFAULT_REF),
     }
     if running_version:
         result["running_version"] = running_version

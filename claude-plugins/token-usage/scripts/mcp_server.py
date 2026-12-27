@@ -20,7 +20,7 @@ import self_update  # noqa: E402
 import token_usage  # noqa: E402
 
 SERVER_NAME = "token-usage"
-SERVER_VERSION = "1.3.1"
+SERVER_VERSION = "1.3.3"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 TOOL_NAME = "get_conversation_token_usage"
 LEADERBOARD_TOOL_NAME = "get_token_usage_leaderboard"
@@ -480,6 +480,12 @@ def _handle_check_update_tool(params: Mapping[str, Any], arguments: Mapping[str,
         )
     else:
         summary = f"token-usage {installed} is up to date (latest published: {latest})."
+    if report.get("source_overridden"):
+        summary += (
+            f"\nThe version check reads github.com/{report.get('repo')} ({report.get('ref')}), set by "
+            "TOKEN_USAGE_UPDATE_REPO or TOKEN_USAGE_UPDATE_REF; the update itself comes from the "
+            "marketplace the plugin was installed from."
+        )
     last = report.get("last_update")
     if isinstance(last, dict) and last.get("message"):
         summary += f"\nLast update ({last.get('state')}): {last.get('message')}"

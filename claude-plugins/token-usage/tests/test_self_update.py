@@ -175,6 +175,26 @@ class TestCheckForUpdate(SelfUpdateTestBase):
         self.assertTrue(report["update_available"])
         self.assertTrue(report["can_update"])
         self.assertFalse(report["update_running"])
+        self.assertFalse(report["source_overridden"])
+
+    def test_source_overridden_only_for_other_repo_or_ref(self) -> None:
+        def fetch(url: str, max_bytes: int) -> bytes:
+            return json.dumps({"name": "token-usage", "version": "1.5.0"}).encode()
+
+        default_repo = self_update.HOSTS[HOST]["repo"]
+        cases = [
+            ({"TOKEN_USAGE_UPDATE_REPO": f"https://github.com/{default_repo.upper()}.git"}, False),
+            ({"TOKEN_USAGE_UPDATE_REF": "main"}, False),
+            ({"TOKEN_USAGE_UPDATE_REF": "test-self-update"}, True),
+            ({"TOKEN_USAGE_UPDATE_REPO": "someone/fork"}, True),
+        ]
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                self_update.clear_check_cache()
+                report = self_update.check_for_update(
+                    HOST, self.root, env={**self.env, **extra}, fetch=fetch, runner=FakeRunner(self.listed)
+                )
+                self.assertEqual(report["source_overridden"], expected)
 
     def test_up_to_date(self) -> None:
         report = self_update.check_for_update(
@@ -758,6 +778,18 @@ class TestMcpTools(unittest.TestCase):
                     "last_update": {"state": "failed", "message": "boom"},
                 },
                 "Last update (failed): boom",
+            ),
+            (
+                {
+                    "installed_version": "1.4.0",
+                    "latest_version": "1.5.0",
+                    "update_available": True,
+                    "can_update": True,
+                    "repo": "someone/fork",
+                    "ref": "test-branch",
+                    "source_overridden": True,
+                },
+                "github.com/someone/fork (test-branch), set by TOKEN_USAGE_UPDATE_REPO or TOKEN_USAGE_UPDATE_REF",
             ),
         ]
         for fake, expected in cases:

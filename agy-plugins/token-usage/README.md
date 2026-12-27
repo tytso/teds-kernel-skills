@@ -60,7 +60,7 @@ agy plugin install https://github.com/tytso/agy-token-usage
 
 Open the **⚙** Preferences popover in the side panel. The **Plugin Updates** row
 shows your installed version and checks GitHub for a newer one; click
-**Update to vX.Y.Z**, then **Confirm update**. You can also ask in chat:
+**Update to vX.Y.Z** to install it. You can also ask in chat:
 
 > Check whether there is a newer version of the token-usage plugin, and update it.
 
