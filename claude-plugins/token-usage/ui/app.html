@@ -818,7 +818,7 @@
 
       var PROTOCOL_VERSION = "2026-01-26";
       var APP_NAME = "Token Usage";
-      var APP_VERSION = "1.3.3";
+      var APP_VERSION = "1.3.4";
       var TOOL_NAME = "get_conversation_token_usage";
       var TOOL_LEADERBOARD = "get_token_usage_leaderboard";
       var TOOL_GET_PREFS = "get_token_usage_preferences";
@@ -1306,12 +1306,13 @@
         if (!canCallTools()) return Promise.resolve();
         state.updateBusy = true;
         renderSettingsPanel();
-        return sendRequest("tools/call", { name: TOOL_CHECK_UPDATE, arguments: { force: Boolean(force) } }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
+        return sendRequest("tools/call", { name: TOOL_CHECK_UPDATE, arguments: { force: Boolean(force), format: "json" } }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
           state.updateBusy = false;
           var unwrapped = unwrapToolResult(res);
-          if (unwrapped && !unwrapped.isError && unwrapped.structuredContent) {
+          var report = unwrapped && !unwrapped.isError ? payloadFromResult(unwrapped) : null;
+          if (report) {
             state.updatePollErrors = 0;
-            applyUpdateReport(unwrapped.structuredContent);
+            applyUpdateReport(report);
           } else if (state.updateWatching) {
             state.updatePollErrors += 1;
             if (state.updatePollErrors < 3) {
@@ -1365,11 +1366,11 @@
         state.updateBusy = true;
         state.updateMessage = "Starting update...";
         renderSettingsPanel();
-        sendRequest("tools/call", { name: TOOL_SELF_UPDATE, arguments: {} }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
+        sendRequest("tools/call", { name: TOOL_SELF_UPDATE, arguments: { format: "json" } }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
           state.updateBusy = false;
           state.updateConfirm = false;
           var unwrapped = unwrapToolResult(res);
-          var sc = (unwrapped && unwrapped.structuredContent) || {};
+          var sc = payloadFromResult(unwrapped) || {};
           if (!unwrapped || unwrapped.isError || !sc.started) {
             state.updateMessage = "Update not started: " + (sc.error || "unknown error");
             renderSettingsPanel();
@@ -1393,9 +1394,26 @@
         });
       }
 
+      // The Claude desktop host drops structuredContent and _meta from the results
+      // of calls the panel makes, so the panel asks for format "json" and falls back
+      // to parsing the text content.
+      function payloadFromResult(res, metaKey) {
+        if (!res) return null;
+        if (res.structuredContent) return res.structuredContent;
+        if (metaKey && res._meta && res._meta[metaKey]) return res._meta[metaKey];
+        var text = resultText(res, "");
+        if (text.charAt(0) !== "{") return null;
+        try {
+          var parsed = JSON.parse(text);
+          return parsed && typeof parsed === "object" ? parsed : null;
+        } catch (e) {
+          return null;
+        }
+      }
+
       function prefsFromResult(res) {
         if (!res || res.isError) return null;
-        return res.structuredContent || (res._meta && res._meta["token-usage/preferences"]) || null;
+        return payloadFromResult(res, "token-usage/preferences");
       }
 
       function resultText(res, fallback) {
@@ -1407,7 +1425,7 @@
 
       function loadPreferences() {
         if (!canCallTools()) return Promise.resolve();
-        return sendRequest("tools/call", { name: TOOL_GET_PREFS, arguments: {} }).then(function (raw) {
+        return sendRequest("tools/call", { name: TOOL_GET_PREFS, arguments: { format: "json" } }).then(function (raw) {
           var res = unwrapToolResult(raw);
           var p = prefsFromResult(res);
           if (p) {
@@ -1426,11 +1444,11 @@
         if (!canCallTools()) return;
         state.prefsMessage = "Saving...";
         renderSettingsPanel();
-        sendRequest("tools/call", { name: TOOL_UPDATE_PREFS, arguments: updates }).then(function (raw) {
+        sendRequest("tools/call", { name: TOOL_UPDATE_PREFS, arguments: Object.assign({ format: "json" }, updates) }).then(function (raw) {
           var res = unwrapToolResult(raw);
           var p = prefsFromResult(res);
           if (p) state.prefs = p;
-          var text = resultText(res, res && res.isError ? "Failed to save preference." : "");
+          var text = p ? p.message || "" : resultText(res, res && res.isError ? "Failed to save preference." : "");
           state.prefsMessage = text.split("\n")[0];
           renderSettingsPanel();
         }).catch(function (err) {

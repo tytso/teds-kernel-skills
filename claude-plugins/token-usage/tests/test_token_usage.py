@@ -1075,8 +1075,35 @@ class TestMcpLeaderboardAndPreferences(unittest.TestCase):
         res = _mcp_call(mcp_server.UPDATE_PREFS_TOOL_NAME, {"statusline": False})
         self.assertIn("removed", res["content"][0]["text"])
         self.assertNotIn("statusLine", json.loads((self.cfg / "settings.json").read_text(encoding="utf-8")))
-        for bad in ({}, {"statusline": "true"}, {"other": True}):
+        for bad in ({}, {"statusline": "true"}, {"other": True}, {"statusline": True, "format": "xml"}):
             self.assertTrue(_mcp_call(mcp_server.UPDATE_PREFS_TOOL_NAME, bad)["isError"], bad)
+
+    def test_preference_tools_json_format(self) -> None:
+        # The Claude desktop host keeps only the text of results from panel calls.
+        res = _mcp_call(mcp_server.GET_PREFS_TOOL_NAME, {"format": "json"})
+        self.assertFalse(res["isError"])
+        self.assertFalse(json.loads(res["content"][0]["text"])["statusline"])
+        res = _mcp_call(mcp_server.UPDATE_PREFS_TOOL_NAME, {"statusline": True, "format": "json"})
+        payload = json.loads(res["content"][0]["text"])
+        self.assertTrue(payload["statusline"])
+        self.assertIn("installed", payload["message"])
+        _mcp_call(mcp_server.UPDATE_PREFS_TOOL_NAME, {"statusline": False})
+        self.assertTrue(_mcp_call(mcp_server.GET_PREFS_TOOL_NAME, {"format": "xml"})["isError"])
+
+    def test_update_tools_json_format(self) -> None:
+        fake = {"installed_version": "1.4.0", "latest_version": "1.5.0", "update_available": True, "can_update": True}
+        with mock.patch.object(mcp_server.self_update, "check_for_update", return_value=fake):
+            check = _mcp_call(mcp_server.CHECK_UPDATE_TOOL_NAME, {"format": "json"})
+        payload = json.loads(check["content"][0]["text"])
+        self.assertTrue(payload["update_available"])
+        self.assertIn("1.5.0 is available", payload["message"])
+        with mock.patch.object(
+            mcp_server.self_update, "start_update", return_value={"started": False, "error": "nope"}
+        ):
+            refused = _mcp_call(mcp_server.SELF_UPDATE_TOOL_NAME, {"format": "json"})
+        self.assertTrue(refused["isError"])
+        self.assertEqual(json.loads(refused["content"][0]["text"])["error"], "nope")
+        self.assertTrue(_mcp_call(mcp_server.CHECK_UPDATE_TOOL_NAME, {"format": "xml"})["isError"])
 
     def test_cli_default_format_is_text(self) -> None:
         args = token_usage._build_arg_parser().parse_args([])
