@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Security and portability regression tests for claude-plugins/token-usage."""
 
 from __future__ import annotations

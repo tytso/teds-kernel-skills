@@ -1,10 +1,12 @@
 ---
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 name: writing-kunit-tests
 description: >-
   Design, implement, verify, or review KUnit unit tests for the Linux kernel.
   Use when writing new KUnit tests, expanding existing KUnit test suites,
   adding regression tests with KUnit, or reviewing KUnit test patches.
+license: MIT
 ---
 
 # Write KUnit tests

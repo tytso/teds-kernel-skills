@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Regression tests for codex-plugins/token-usage, using synthetic rollouts."""
 
 from __future__ import annotations

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Lightweight, fail-open Antigravity lifecycle hook for millisecond speed telemetry.
 
 Handles PreInvocation and Stop hook events, appending compact JSONL timing

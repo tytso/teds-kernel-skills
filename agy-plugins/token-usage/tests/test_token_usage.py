@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Unit and integration tests for agy-plugins/token-usage v1.4.0."""
 
 from __future__ import annotations

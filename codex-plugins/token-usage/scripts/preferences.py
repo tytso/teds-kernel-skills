@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Persistent preferences and status line setup for the token-usage plugin.
 
 The plugin's MCP server is a Codex statusline provider. Codex uses it once

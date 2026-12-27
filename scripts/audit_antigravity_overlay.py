@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Audit model-catalog/overlays/antigravity.json for staleness, drift, and coverage gaps.
 
 Checks performed:

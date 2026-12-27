@@ -1,4 +1,6 @@
 ---
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 name: kvm-xfstests
 description: >-
   Builds, boots, and tests Linux kernels in a lightweight QEMU/KVM virtual
@@ -11,6 +13,7 @@ description: >-
   custom QEMU scripts, disk images, or initramfs archives from scratch.
   Don't use for pure KUnit unit tests that run under UML without block
   devices, or for AI code review submission (use sashiko).
+license: MIT
 ---
 
 # Kernel & Filesystem VM Testing with `kvm-xfstests`

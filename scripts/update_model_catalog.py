@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Update model-catalog/canonical_models.json from authoritative & structured feeds.
 
 Sources (in priority order):

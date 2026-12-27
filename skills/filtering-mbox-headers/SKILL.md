@@ -1,6 +1,9 @@
 ---
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 name: filtering-mbox-headers
 description: "Filters out non-essential RFC 822 email headers (such as Received, DKIM-Signature, ARC-*, List-*, and X-*) from Unix mbox files, retaining only From, To, Subject, Date, Cc, and Message-ID alongside message bodies. Use when asked to filter, clean, or strip headers from an mbox file, or before reading, summarizing, or analyzing .mbox or mailing list archive files to avoid wasting context tokens on header bloat."
+license: MIT
 compatibility: "Requires python3 (standard library only)"
 ---
 

@@ -1,4 +1,6 @@
 ---
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 name: token-usage
 description: >-
   Displays the total number of tokens consumed (uncached input, cache read,
@@ -15,6 +17,7 @@ description: >-
   conversations used the most tokens, which models were used, how much quota
   remains, to enable/disable the token-usage status line or plugin
   preferences, or to check for or install a token-usage plugin update.
+license: MIT
 ---
 
 # Token Usage

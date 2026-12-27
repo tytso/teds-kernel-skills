@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Check GitHub for a newer token-usage plugin release and update in place.
 
 This module is shared, byte-for-byte, by the Antigravity (agy), Claude Code

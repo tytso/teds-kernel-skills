@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Zero-dependency stdio MCP server exposing Antigravity conversation token usage,
 historical cross-session leaderboards, generation speed telemetry, and preferences.
 """
@@ -22,7 +24,7 @@ import self_update  # noqa: E402
 import token_usage  # noqa: E402
 
 SERVER_NAME = "token-usage"
-SERVER_VERSION = "1.4.4"
+SERVER_VERSION = "1.4.5"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 TOOL_NAME = "get_conversation_token_usage"
 LEADERBOARD_TOOL_NAME = "get_token_usage_leaderboard"

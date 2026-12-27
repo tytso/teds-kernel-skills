@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Generation speed telemetry (Tier 1 transcript estimates + Tier 2 hook timing).
 
 Computes per-step, per-model, and conversation-level effective generation speed

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Codex TUI status line provider: renders token, cost and limit usage.
 
 Codex reads a statusline provider through MCP: the plugin's MCP server

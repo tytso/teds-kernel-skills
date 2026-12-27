@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Persistent user preferences and hooks.json sync for the token-usage plugin."""
 
 from __future__ import annotations

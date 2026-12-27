@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Generation speed telemetry (effective output tokens/sec) for Codex.
 
 Codex writes a millisecond `timestamp` on every rollout line and a

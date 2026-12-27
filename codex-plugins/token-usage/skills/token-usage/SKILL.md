@@ -1,4 +1,6 @@
 ---
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 name: token-usage
 description: >-
   Displays the total number of tokens consumed (uncached input, cache read,
@@ -12,6 +14,7 @@ description: >-
   expensive threads, for generation speed (tok/s), or to enable or disable
   the token-usage status line, or to check for or install a token-usage
   plugin update.
+license: MIT
 ---
 
 # Token Usage

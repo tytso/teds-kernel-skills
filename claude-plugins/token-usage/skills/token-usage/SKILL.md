@@ -1,4 +1,6 @@
 ---
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 name: token-usage
 description: >-
   Displays the total number of tokens consumed (uncached input, cache read,
@@ -11,6 +13,7 @@ description: >-
   for a leaderboard of the heaviest or most expensive sessions, for generation
   speed (tok/s), to enable or disable the token-usage status line, or to
   check for or install a token-usage plugin update.
+license: MIT
 argument-hint: "[artifact | all [WINDOW] | leaderboard [WINDOW] [SORT] [N] [artifact] | statusline on|off]"
 allowed-tools:
   - mcp__plugin_token-usage_token-usage-mcp__get_conversation_token_usage

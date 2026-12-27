@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Parse Codex thread rollouts and report token/model/cost usage.
 
 Zero-dependency Python 3 (3.9+) module and CLI that computes uncached input,

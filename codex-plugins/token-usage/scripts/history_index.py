@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
 """Incremental SQLite history index and cross-session leaderboard for Codex.
 
 The index stores every counted response of every local thread as a priced
