@@ -287,8 +287,17 @@ The quota percentages *do* include all of these, because quota is per account.
 - **Inaccessible subagents**: If a subagent's transcript is missing or
   unreadable, it is listed under **Inaccessible Subagents** without failing the
   rest of the report.
-- **Privacy**: Everything is computed locally from files on this computer. The
-  plugin makes no network calls and never reads your credentials.
+- **Privacy**: Token counts, costs and the leaderboard are computed locally
+  from transcripts on this computer, and the plugin never reads your
+  credentials. Two features reach beyond this computer:
+  - **Plan limits**: The plugin runs `claude -p /usage`, which asks Anthropic
+    for your plan limits using Claude Code's own sign-in. It makes no model
+    call and costs no tokens.
+  - **Updates**: Opening ⚙ Preferences, or asking whether an update is
+    available, fetches the plugin's published `plugin.json` from GitHub
+    (`raw.githubusercontent.com`), at most once every 15 minutes. The request
+    sends no usage data. Installing an update runs `claude plugin` commands,
+    which download from the marketplace you installed from.
 
 ---
 

@@ -205,6 +205,16 @@ appropriate command-line options.
 - **Inaccessible subagents**: If a subagent's logs cannot be read (for example
   due to sandbox permissions), it is listed under **Inaccessible Subagents**
   without failing the rest of the report.
+- **Privacy**: Token counts, costs and the leaderboard are computed locally
+  from files on this computer, and the plugin never reads your credentials.
+  Two features reach beyond this computer:
+  - **Quota**: The plugin runs `agy usage --json`, which asks Google for your
+    remaining quota using Antigravity's own sign-in.
+  - **Updates**: Opening ⚙ Preferences, or asking whether an update is
+    available, fetches the plugin's published `plugin.json` from GitHub
+    (`raw.githubusercontent.com`), at most once every 15 minutes. The request
+    sends no usage data. Installing an update downloads the new version from
+    GitHub.
 
 ---
 

@@ -45,9 +45,10 @@ packages required).
   - an opt-in **Live** toggle. It refreshes the session every 5 seconds
     without quota checks, and stops after 10 minutes or on the first error.
   - a **⚙** popover that turns the plugin's status line on or off.
-- `scripts/mcp_server.py` — Local stdio MCP server (no network calls). Reads
-  local transcripts, caches quota results in memory for 30 seconds, serves the
-  MCP App resource, and exposes usage, leaderboard, and preference tools.
+- `scripts/mcp_server.py` — Local stdio MCP server. Reads local transcripts,
+  runs `claude -p /usage` for quota and caches the results in memory for 30
+  seconds, serves the MCP App resource, and exposes usage, leaderboard,
+  preference and update tools.
 - `scripts/token_usage.py` — Core transcript parser, token/cost/context
   accounting, quota query wrapper, formatters (`text`, `markdown`, `artifact`,
   `html`, `json`, `statusline`), and standalone CLI.
@@ -110,9 +111,12 @@ packages required).
 
 ## MCP Server Reference (`token-usage-mcp`)
 
-The plugin registers a local stdio MCP server. It makes no network calls. It
-reads local transcripts and writes only its own history index and, when asked,
-the status line entry in your settings.
+The plugin registers a local stdio MCP server. It reads local transcripts and
+writes only its own history index and, when asked, the status line entry in
+your settings. Only two things leave this computer: quota checks run
+`claude -p /usage`, which asks Anthropic for the plan limits, and
+`check_token_usage_plugin_update` fetches a manifest from GitHub (see below).
+The panel calls the latter whenever ⚙ Preferences is open.
 
 ### Tools
 

@@ -201,8 +201,13 @@ hosts (SSH, `--remote`) are counted on that host — run the script there.
   guessing a price.
 - **Reasoning tokens**: Shown for reference and never double-counted in
   totals.
-- **Privacy**: Everything is computed locally from files on this computer. The
-  plugin makes no network calls and never reads your credentials.
+- **Privacy**: Token counts, costs, the leaderboard and plan limits are all
+  read from files on this computer, and the plugin never reads your
+  credentials. The one exception is updates: opening ⚙ Preferences, or asking
+  whether an update is available, fetches the plugin's published `plugin.json`
+  from GitHub (`raw.githubusercontent.com`), at most once every 15 minutes.
+  The request sends no usage data. Installing an update runs `codex plugin`
+  commands, which download from the marketplace you installed from.
 
 ---
 

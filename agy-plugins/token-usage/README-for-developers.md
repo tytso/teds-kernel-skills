@@ -33,9 +33,10 @@ packages required).
   left-sidebar entrypoint. Includes a **Subagents** toggle, an opt-in **Live**
   watch toggle (no background polling by default), on-demand **Refresh**, and a
   **⚙** Preferences popover.
-- `scripts/mcp_server.py` — Local stdio MCP server (no network calls). Reads
-  local transcripts, caches `agy usage --json` in memory for 30 seconds, serves
-  the MCP App resource, and exposes usage, leaderboard, and preference tools.
+- `scripts/mcp_server.py` — Local stdio MCP server. Reads local transcripts,
+  runs `agy usage --json` for quota and caches the results in memory for 30
+  seconds, serves the MCP App resource, and exposes usage, leaderboard,
+  preference and update tools.
 - `scripts/token_usage.py` — Core transcript parser, token/cost/context
   accounting, quota query wrapper, formatters (`markdown`, `artifact`, `json`,
   `text`, `statusline`), and standalone CLI.

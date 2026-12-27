@@ -36,8 +36,8 @@ single-file vanilla HTML/CSS/JS panel.
 - `ui/app.html` — The same Session | Leaderboard MCP App as the Claude plugin,
   served as `ui://token-usage/app-<version>.html` with the Live toggle,
   heatmap and ⚙ status line switch.
-- `scripts/mcp_server.py` — Local stdio MCP server (no network calls) and
-  Codex TUI statusline provider.
+- `scripts/mcp_server.py` — Local stdio MCP server and Codex TUI statusline
+  provider. Its only network call is the GitHub version check.
 - `scripts/token_usage.py` — Rollout parser, token/cost/context accounting,
   plan-limit reader, formatters (`text`, `markdown`, `artifact`, `html`,
   `json`, `statusline`), and standalone CLI.
@@ -91,10 +91,12 @@ single-file vanilla HTML/CSS/JS panel.
 
 ## MCP Server Reference (`token-usage-mcp`)
 
-The plugin registers a local stdio MCP server. It makes no network calls; it
-reads local rollouts and writes only its own preferences and
+The plugin registers a local stdio MCP server. It reads local rollouts and
+writes only its own preferences and
 [history index](#leaderboard-history-index) and, when asked, the status line
-entry in `config.toml`.
+entry in `config.toml`. Its only network call is
+`check_token_usage_plugin_update`, which fetches a manifest from GitHub (see
+below); the panel calls it whenever ⚙ Preferences is open.
 
 ### Tools
 
