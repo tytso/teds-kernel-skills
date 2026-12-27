@@ -4521,10 +4521,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip fetching 5-hour and weekly rolling quota from `agy usage --json`.",
     )
-    parser.add_argument(
-        "--agy-bin",
-        help="Optional explicit path to the `agy` CLI executable for quota queries.",
-    )
+    # There is deliberately no option naming the `agy` executable. Agents
+    # are often allowed to run this script without asking, so such an option
+    # would let a prompt-injected command run any program. Set $AGY_BIN to
+    # override it.
     parser.add_argument(
         "--max-context-tokens",
         type=int,
@@ -4619,6 +4619,25 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+
+    # A preference change edits persistent settings, so it must be a command
+    # of its own: a permission rule that allows a report command such as
+    # `token_usage.py --all *` must not also allow a settings change.
+    if (args.set_pref or args.enable_statusline or args.disable_statusline) and (
+        args.conversation_id
+        or args.transcript_path
+        or args.all is not None
+        or args.hours is not None
+        or args.leaderboard
+        or args.statusline_stdin
+        or getattr(args, "output", None)
+    ):
+        print(
+            "Error: --set-pref, --enable-statusline and --disable-statusline "
+            "cannot be combined with report options.",
+            file=sys.stderr,
+        )
+        return 2
 
     if args.enable_statusline and args.disable_statusline:
         print(
@@ -4734,7 +4753,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 app_data_dir=args.app_data_dir,
                 include_subagents=not args.no_subagents,
                 include_quota=include_quota,
-                agy_bin=args.agy_bin,
                 pricing_file=args.pricing_file,
                 use_cache=not args.no_cache,
             )
@@ -4781,7 +4799,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 app_data_dir=args.app_data_dir,
                 include_subagents=not args.no_subagents,
                 include_quota=include_quota,
-                agy_bin=args.agy_bin,
                 max_context_tokens=args.max_context_tokens,
                 pricing_file=args.pricing_file,
             )
@@ -4869,7 +4886,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             app_data_dir=args.app_data_dir,
             include_subagents=not args.no_subagents,
             include_quota=include_quota,
-            agy_bin=args.agy_bin,
             max_context_tokens=args.max_context_tokens,
             pricing_file=args.pricing_file,
         )

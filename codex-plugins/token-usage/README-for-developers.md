@@ -176,7 +176,9 @@ python3 scripts/token_usage.py --format markdown
 python3 scripts/token_usage.py --format artifact
 python3 scripts/token_usage.py --format json
 python3 scripts/token_usage.py --format statusline
-python3 scripts/token_usage.py --format html --output token_usage.html
+# --output only writes under the plugin data directory; redirect stdout to
+# write anywhere else.
+python3 scripts/token_usage.py --format html > token_usage.html
 
 # A specific thread, or another Codex home
 python3 scripts/token_usage.py --thread-id <thread-id>

@@ -529,5 +529,54 @@ class TestTimeWindows(unittest.TestCase):
         self.assertEqual(args.format, "text")
 
 
+class TestPreApprovedCommandLimits(unittest.TestCase):
+    """Limits that keep a pre-approved token_usage.py run harmless."""
+
+    def test_preference_change_refuses_report_options(self) -> None:
+        # Otherwise an allow rule for `token_usage.py --all *` would also
+        # allow `--all 24 --enable-statusline`.
+        for argv in (
+            ["--all", "24", "--enable-statusline"],
+            ["--leaderboard", "--disable-statusline"],
+            ["--conversation-id", "x", "--set-pref", "statusline=true"],
+        ):
+            with mock.patch("preferences.save_preferences") as save, mock.patch("sys.stderr"):
+                self.assertEqual(token_usage.main(argv), 2, argv)
+            save.assert_not_called()
+
+    def test_output_confined_to_plugin_data_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            victim = outside / "victim.html"
+            victim.write_text("keep", encoding="utf-8")
+            (data / "sub").mkdir(parents=True)
+            (data / "link.html").symlink_to(victim)
+            (data / "escape").symlink_to(outside)
+            os.link(victim, data / "hard.html")
+            with mock.patch.dict(os.environ, {"TOKEN_USAGE_PLUGIN_DATA": str(data)}):
+                for target in (
+                    victim,
+                    data / "sub" / "report.sh",
+                    data / ".." / "outside" / "victim.html",
+                    data / "link.html",
+                    data / "escape" / "victim.html",
+                    data / "hard.html",
+                ):
+                    with mock.patch("sys.stderr"):
+                        self.assertEqual(token_usage._emit("evil", str(target)), 2, target)
+                self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+                self.assertFalse((data / "sub" / "report.sh").exists())
+
+                good = data / "new" / "report.html"
+                with mock.patch("sys.stdout"):
+                    self.assertEqual(token_usage._emit("<p>ok</p>", str(good)), 0)
+                self.assertEqual(good.read_text(encoding="utf-8"), "<p>ok</p>\n")
+                with mock.patch("sys.stdout"):
+                    self.assertEqual(token_usage._emit("again", str(good)), 0)
+                self.assertEqual(good.read_text(encoding="utf-8"), "again\n")
+
+
 if __name__ == "__main__":
     unittest.main()

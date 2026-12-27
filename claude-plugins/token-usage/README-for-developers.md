@@ -93,8 +93,9 @@ packages required).
 - **Quota**: Runs Claude Code's own `/usage` command non-interactively
   (`claude -p /usage`) and parses its text, including model-specific weekly
   limits. `/usage` makes no model call, so it costs no tokens, and the plugin
-  never reads credentials. Set `TOKEN_USAGE_CLAUDE_BIN` (or pass
-  `--claude-bin`) if `claude` is not on `PATH`.
+  never reads credentials. Set `TOKEN_USAGE_CLAUDE_BIN` if `claude` is not on
+  `PATH`. There is no command-line option for this: the skill pre-approves
+  running the script, so one would let an injected prompt run any program.
 - **Subagent aggregation**: Reads the subagent transcripts Claude Code stores
   with the session, including nested ones, and rolls them into combined totals
   with a main-vs-subagent table. Missing or unreadable transcripts are reported
@@ -208,8 +209,9 @@ python3 scripts/token_usage.py --format artifact
 python3 scripts/token_usage.py --format json
 python3 scripts/token_usage.py --format statusline
 
-# Self-contained HTML snapshot
-python3 scripts/token_usage.py --format html --output token_usage.html
+# Self-contained HTML snapshot. --output only writes under the plugin data
+# directory ($CLAUDE_PLUGIN_DATA); redirect stdout to write anywhere else.
+python3 scripts/token_usage.py --format html > token_usage.html
 
 # A specific session, or a different Claude config directory
 python3 scripts/token_usage.py --conversation-id <session-id>

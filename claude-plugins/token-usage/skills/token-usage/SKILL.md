@@ -20,7 +20,12 @@ allowed-tools:
   - mcp__plugin_token-usage_token-usage-mcp__get_token_usage_leaderboard
   - mcp__plugin_token-usage_token-usage-mcp__get_token_usage_preferences
   - mcp__plugin_token-usage_token-usage-mcp__check_token_usage_plugin_update
-  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" *)
+  # Only the read-only report commands below. Status line and preference
+  # changes edit settings.json, so they still ask, and the script refuses to
+  # combine them with these report options.
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --conversation-id *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --all *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --leaderboard *)
 ---
 
 # Token Usage

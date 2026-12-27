@@ -167,7 +167,7 @@ token_usage.py --leaderboard --top 20 --sort cost --all 30d
 There are more options and functionality supported by `token_usage.py`. To see
 the complete list, use the `--help` option. For example, if you want the report
 in an alternate format (including Markdown, JSON, or a standalone HTML
-dashboard via `--format html --output token_usage.html`), or if you want to
+dashboard via `--format html > token_usage.html`), or if you want to
 enable or disable the token-usage status line, all of this can be done with
 the appropriate command-line options.
 

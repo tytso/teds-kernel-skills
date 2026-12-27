@@ -18,6 +18,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3987,7 +3988,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output",
         metavar="FILE",
-        help="Write the report to FILE (creating parent directories) and print its path.",
+        help="Write the report to FILE under the plugin data directory and print its path.",
     )
     parser.add_argument(
         "--no-subagents",
@@ -3999,10 +4000,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip fetching 5-hour and weekly rolling quota from `claude -p /usage`.",
     )
-    parser.add_argument(
-        "--claude-bin",
-        help="Optional explicit path to the `claude` CLI executable for quota queries.",
-    )
+    # There is deliberately no option naming the `claude` executable. The
+    # skill pre-approves running this script, so such an option would let a
+    # prompt-injected command run any program. Set $TOKEN_USAGE_CLAUDE_BIN to override it.
     parser.add_argument(
         "--max-context-tokens",
         type=int,
@@ -4093,14 +4093,57 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# File types --output may create.
+OUTPUT_SUFFIXES = (".html", ".md", ".txt", ".json")
+
+
+def _is_within(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _write_output(rendered: str, output: str) -> Path:
+    """Write a report for --output, refusing paths outside the plugin data dir.
+
+    Agents are often allowed to run this script without asking, so --output
+    must not be a way to overwrite files such as ~/.bashrc. A report may only
+    be a regular file with a report suffix under the plugin data directory,
+    reached without leaving it through a symlink. Raises ValueError if the
+    path is refused, and OSError if writing fails.
+    """
+    import preferences
+
+    path = Path(os.path.abspath(os.path.expanduser(output)))
+    if path.suffix.lower() not in OUTPUT_SUFFIXES:
+        raise ValueError(f"--output must end in one of: {', '.join(OUTPUT_SUFFIXES)}")
+    root = os.path.realpath(preferences.get_plugin_data_dir())
+    # abspath has already removed "..", and realpath resolves every symlink
+    # in the part of the path that exists, including the file itself.
+    if not _is_within(os.path.realpath(path), root):
+        raise ValueError(f"--output must be inside the plugin data directory {root}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Check again in case a directory was swapped for a symlink meanwhile.
+    if not _is_within(os.path.realpath(path.parent), root):
+        raise ValueError(f"--output must be inside the plugin data directory {root}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        st = os.fstat(fh.fileno())
+        # A hard link would let the write reach a file outside the directory.
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise ValueError(f"--output must be a regular file with one link: {path}")
+        fh.truncate(0)
+        fh.write(rendered + "\n")
+    return path
+
+
 def _emit(rendered: str, output: Optional[str]) -> int:
     if not output:
         print(rendered)
         return 0
-    path = Path(output).expanduser()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(rendered + "\n", encoding="utf-8")
+        path = _write_output(rendered, output)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     except OSError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -4210,7 +4253,6 @@ def _run_leaderboard(args: argparse.Namespace) -> int:
             app_data_dir=args.app_data_dir,
             include_subagents=not args.no_subagents,
             include_quota=not args.no_quota,
-            claude_bin=args.claude_bin,
             pricing_file=args.pricing_file,
             use_cache=not args.no_cache,
         )
@@ -4248,6 +4290,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
 
+    # A preference change edits persistent settings, so it must be a command
+    # of its own: a permission rule that allows a report command such as
+    # `token_usage.py --all *` must not also allow a settings change.
+    if (args.set_pref or args.enable_statusline or args.disable_statusline) and (
+        args.conversation_id
+        or args.transcript_path
+        or args.all is not None
+        or args.hours is not None
+        or args.leaderboard
+        or args.statusline_stdin
+        or getattr(args, "output", None)
+    ):
+        print(
+            "Error: --set-pref, --enable-statusline and --disable-statusline "
+            "cannot be combined with report options.",
+            file=sys.stderr,
+        )
+        return 2
+
     if args.show_prefs or args.set_pref or args.enable_statusline or args.disable_statusline:
         return _run_preferences(args)
 
@@ -4278,7 +4339,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 app_data_dir=args.app_data_dir,
                 include_subagents=not args.no_subagents,
                 include_quota=include_quota,
-                claude_bin=args.claude_bin,
                 max_context_tokens=args.max_context_tokens,
                 pricing_file=args.pricing_file,
             )
@@ -4362,7 +4422,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             app_data_dir=args.app_data_dir,
             include_subagents=not args.no_subagents,
             include_quota=include_quota,
-            claude_bin=args.claude_bin,
             max_context_tokens=args.max_context_tokens,
             pricing_file=args.pricing_file,
         )

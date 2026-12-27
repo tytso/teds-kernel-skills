@@ -1333,5 +1333,28 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertEqual(args.format, "text")
 
 
+class TestPreApprovedCommandLimits(unittest.TestCase):
+    """Limits that keep a pre-approved token_usage.py run harmless."""
+
+    def test_preference_change_refuses_report_options(self) -> None:
+        # Otherwise an allow rule for `token_usage.py --all *` would also
+        # allow `--all 24 --enable-statusline`.
+        for argv in (
+            ["--all", "24", "--enable-statusline"],
+            ["--leaderboard", "--disable-statusline"],
+            ["--conversation-id", "x", "--set-pref", "statusline=true"],
+        ):
+            with mock.patch("preferences.save_preferences") as save, mock.patch("sys.stderr"):
+                self.assertEqual(token_usage.main(argv), 2, argv)
+            save.assert_not_called()
+
+    def test_no_executable_path_option(self) -> None:
+        # Naming the CLI on the command line would let a pre-approved
+        # invocation run any program.
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit) as ctx:
+            token_usage.main(["--agy-bin", "/bin/sh", "--no-quota"])
+        self.assertEqual(ctx.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
