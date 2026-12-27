@@ -34,7 +34,8 @@ up in that mirror, where the other variants don't exist.
   one copy, then copy it to the other two.
 - Run every variant's test suite (`python3 -m unittest discover -s tests`
   from each variant directory). Validate with `agy plugin validate --strict`
-  and `claude plugin validate`.
+  and `claude plugin validate`. `scripts/run_all_tests.sh` runs all of these
+  and the other repository checks in one go; run it after every change.
 
 ### Design new features for Antigravity first
 
