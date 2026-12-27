@@ -21,6 +21,9 @@ This is the Claude counterpart of
   (`.claude-plugin/marketplace.json`, marketplace name `teds-token-usage`), so
   users can install with `/plugin marketplace add` and `/plugin install`.
 
+Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](https://github.com/tytso/teds-kernel-skills/issues)
+and pull requests to [https://github.com/tytso/teds-kernel-skills/pulls](https://github.com/tytso/teds-kernel-skills/pulls).
+
 ## Architecture & File Layout
 
 Zero external runtime dependencies: pure Python 3 standard library (Python

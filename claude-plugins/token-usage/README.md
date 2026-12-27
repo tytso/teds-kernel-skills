@@ -6,6 +6,8 @@ fast models are generating, which models and subagents were called, how
 full your context window is, and how much of your 5-hour and weekly
 quota remains — right inside Claude Code.
 
+Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](https://github.com/tytso/teds-kernel-skills/issues).
+
 ## Features
 
 - **Interactive panel & leaderboard**: In the Claude desktop app, open a

@@ -21,6 +21,9 @@ see [Differences from the Antigravity plugin](#differences-from-the-antigravity-
   The mirror contains only this plugin and doubles as its marketplace
   (`.agents/plugins/marketplace.json`, marketplace name `teds-token-usage`).
 
+Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](https://github.com/tytso/teds-kernel-skills/issues)
+and pull requests to [https://github.com/tytso/teds-kernel-skills/pulls](https://github.com/tytso/teds-kernel-skills/pulls).
+
 ## Architecture & File Layout
 
 Zero external runtime dependencies: Python 3.9+ standard library and a

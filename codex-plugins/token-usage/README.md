@@ -6,6 +6,8 @@ generating, which models and subagent threads were called, how full
 your context window is, and how much of your 5-hour and weekly plan
 limits remain — right inside Codex.
 
+Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](https://github.com/tytso/teds-kernel-skills/issues).
+
 ## Features
 
 - **Live status line**: Show the model, thread tokens, estimated cost, context

@@ -15,6 +15,9 @@ plugin. For end-user installation and usage instructions, see
   kept in sync via `git subtree split` (`.github/workflows/mirror-token-usage.yaml`)
   so users can install the plugin directly with `agy plugin install`.
 
+Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](https://github.com/tytso/teds-kernel-skills/issues)
+and pull requests to [https://github.com/tytso/teds-kernel-skills/pulls](https://github.com/tytso/teds-kernel-skills/pulls).
+
 ## Architecture & File Layout
 
 Zero external runtime dependencies: pure Python 3 standard library (Python
