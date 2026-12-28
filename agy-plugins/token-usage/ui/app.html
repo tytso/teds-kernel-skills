@@ -1172,13 +1172,14 @@
             updateSecuritySetting({
               prompt_excerpt_policy: {
                 enabled: false,
-                scope: "off",
+                scope: "none",
                 conversation_id: null,
                 transcript_root: null,
                 visibility: "model",
                 allow_export: false
               }
-            }).then(function () {
+            }).then(function (res) {
+              if (res && res.isError) return;
               state.excerptMode = false;
               state.excerptConsentOpen = false;
               state.lastBreakdownReport = null;
@@ -1419,15 +1420,15 @@
       }
 
       function updatePreference(updates) {
-        if (!state.hostCapabilities || !state.hostCapabilities.serverTools) return;
+        if (!state.hostCapabilities || !state.hostCapabilities.serverTools) return Promise.resolve(null);
         state.prefsMessage = "Saving...";
         renderSettingsPanel();
-        sendRequest("tools/call", { name: TOOL_UPDATE_PREFS, arguments: updates }).then(function (res) {
+        return sendRequest("tools/call", { name: TOOL_UPDATE_PREFS, arguments: updates }).then(function (res) {
           var unwrapped = unwrapToolResult(res);
           if (!unwrapped || unwrapped.isError) {
             state.prefsMessage = "Failed to save preference.";
             renderSettingsPanel();
-            return;
+            return unwrapped || { isError: true };
           }
           var p = unwrapped.structuredContent || {};
           state.prefs = p;
@@ -1453,9 +1454,46 @@
           }
           state.prefsMessage = notes.join(" ");
           renderSettingsPanel();
+          return unwrapped;
         }).catch(function (err) {
           state.prefsMessage = "Save error: " + (err && err.message ? err.message : String(err));
           renderSettingsPanel();
+          return { isError: true };
+        });
+      }
+
+      function updateSecuritySetting(updates) {
+        if (!state.hostCapabilities || !state.hostCapabilities.serverTools) return Promise.resolve(null);
+        state.prefsMessage = "Saving security settings...";
+        renderSettingsPanel();
+        return sendRequest("tools/call", {
+          name: TOOL_UPDATE_SECURITY,
+          arguments: updates
+        }, REPORT_REQUEST_TIMEOUT_MS).then(function (result) {
+          var res = unwrapToolResult(result);
+          if (!res || res.isError) {
+            var errMsg = (res && res.content && res.content[0] && res.content[0].text) || "Failed to save security setting.";
+            state.prefsMessage = errMsg;
+            showBanner(errMsg);
+            renderSettingsPanel();
+            return res || { isError: true };
+          }
+          if (res.structuredContent) {
+            state.prefs = res.structuredContent;
+            if (!state.prefs.prompt_excerpt_policy || !state.prefs.prompt_excerpt_policy.enabled) {
+              state.excerptMode = false;
+              state.lastBreakdownReport = null;
+            }
+          }
+          state.prefsMessage = (res.content && res.content[0] && res.content[0].text) || "Security settings saved.";
+          renderSettingsPanel();
+          return res;
+        }).catch(function (err) {
+          var msg = "Save error: " + (err && err.message ? err.message : String(err));
+          state.prefsMessage = msg;
+          showBanner(msg);
+          renderSettingsPanel();
+          return { isError: true };
         });
       }
 
@@ -2408,22 +2446,12 @@
           visibility: "model",
           allow_export: false
         };
-        sendRequest("tools/call", {
-          name: TOOL_UPDATE_SECURITY,
-          arguments: { prompt_excerpt_policy: policy }
-        }, REPORT_REQUEST_TIMEOUT_MS).then(function (result) {
-          var res = unwrapToolResult(result);
-          if (res && res.isError) {
-            showBanner((res.content && res.content[0] && res.content[0].text) || "Could not update excerpt policy.");
-            return;
-          }
-          if (res && res.structuredContent) state.prefs = res.structuredContent;
+        updateSecuritySetting({ prompt_excerpt_policy: policy }).then(function (res) {
+          if (!res || res.isError) return;
           state.excerptConsentOpen = false;
           state.excerptMode = true;
           state.lastBreakdownReport = null;
           triggerBreakdownRefresh();
-        }).catch(function (err) {
-          showBanner("Failed to enable prompt excerpts: " + (err && err.message ? err.message : String(err)));
         });
       }
 

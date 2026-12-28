@@ -1285,13 +1285,14 @@
             updateSecuritySetting({
               prompt_excerpt_policy: {
                 enabled: false,
-                scope: "off",
+                scope: "none",
                 conversation_id: null,
                 transcript_root: null,
                 visibility: "model",
                 allow_export: false
               }
-            }).then(function () {
+            }).then(function (res) {
+              if (res && res.isError) return;
               state.excerptMode = false;
               state.excerptConsentOpen = false;
               state.lastBreakdownReport = null;

@@ -5187,7 +5187,7 @@ def apply_cli_session_policy(
 ) -> None:
     """Limit a single-conversation command to the current session if policy says so."""
     args.conversation_id = pin_conversation(args.conversation_id, args.transcript_path, env=env)
-    if session_only(env) and args.app_data_dir:
+    if session_only(env) and args.app_data_dir is not None:
         args.app_data_dir = validate_app_data_dir(args.app_data_dir, env=env)
 
 
@@ -5205,14 +5205,14 @@ def _pin_statusline_session(
     """
     if not session_only():
         return conversation_id, transcript_path
-    if args.transcript_path:
+    if args.transcript_path is not None:
         raise ValueError("Explicit transcript_path is disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY.")
-    if args.app_data_dir:
+    if args.app_data_dir is not None:
         args.app_data_dir = validate_app_data_dir(args.app_data_dir)
     if pinned_session_id():
         # Look the transcript up by ID: the payload's path could name another one.
         return pin_conversation(conversation_id, None), None
-    if args.conversation_id or not (conversation_id or transcript_path):
+    if args.conversation_id is not None or not (conversation_id or transcript_path):
         raise ValueError("Cannot establish the current session.")
     if transcript_path:
         transcript_path = validate_transcript_path(transcript_path, validated_app_dir=args.app_data_dir)
@@ -5221,7 +5221,8 @@ def _pin_statusline_session(
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Display total tokens and models consumed by an Antigravity conversation."
+        description="Display total tokens and models consumed by an Antigravity conversation.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--conversation-id",
@@ -5312,7 +5313,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sort",
         choices=sorted(history_index.VALID_SORT_BY),
-        default="tokens",
+        default=None,
         help="Leaderboard ranking metric (default: tokens).",
     )
     parser.add_argument(
@@ -5425,6 +5426,31 @@ def _write_output(rendered: str, output: str, env: Optional[Mapping[str, str]] =
 
 
 PREF_MUTATING_FLAGS = ("set_pref", "enable_statusline", "disable_statusline", "show_prefs")
+PREF_ALLOWED_FLAGS = frozenset(PREF_MUTATING_FLAGS) | frozenset({"format"})
+
+
+def _has_pref_flags(args: argparse.Namespace) -> bool:
+    for flag in PREF_MUTATING_FLAGS:
+        val = getattr(args, flag, None)
+        if isinstance(val, bool):
+            if val:
+                return True
+        elif val is not None:
+            return True
+    return False
+
+
+def _has_non_pref_args(args: argparse.Namespace) -> bool:
+    """Return True if any CLI option outside PREF_ALLOWED_FLAGS was explicitly passed."""
+    for key, val in vars(args).items():
+        if key in PREF_ALLOWED_FLAGS:
+            continue
+        if isinstance(val, bool):
+            if val:
+                return True
+        elif val is not None:
+            return True
+    return False
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -5434,19 +5460,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     # A preference change or inspection must be a command of its own: a
     # permission rule that allows a report command such as `token_usage.py
     # --all *` must not also allow a settings change or preference dump.
-    if any(getattr(args, flag, None) for flag in PREF_MUTATING_FLAGS) and (
-        args.conversation_id
-        or args.transcript_path
-        or args.all is not None
-        or args.hours is not None
-        or args.leaderboard
-        or args.breakdown is not None
-        or args.statusline_stdin
-        or getattr(args, "output", None)
-    ):
+    if _has_pref_flags(args) and _has_non_pref_args(args):
         print(
             "Error: --set-pref, --show-prefs, --enable-statusline and --disable-statusline "
-            "cannot be combined with report options.",
+            "cannot be combined with other options (except --format).",
             file=sys.stderr,
         )
         return 2
@@ -5458,7 +5475,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
 
-    if args.set_pref or args.enable_statusline or args.disable_statusline:
+    if args.set_pref is not None or args.enable_statusline or args.disable_statusline:
         updates: Dict[str, Any] = {}
         for item in args.set_pref or []:
             if "=" not in item:
@@ -5595,7 +5612,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        if args.conversation_id or args.transcript_path or args.statusline_stdin:
+        if (
+            args.conversation_id is not None
+            or args.transcript_path is not None
+            or args.statusline_stdin
+        ):
             print(
                 "Error: --leaderboard / --top cannot be combined with "
                 "--conversation-id, --transcript-path, or --statusline-stdin.",
@@ -5613,7 +5634,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             report = analyze_leaderboard(
                 window_spec=lb_window,
-                sort_by=args.sort,
+                sort_by=args.sort or "tokens",
                 limit=lb_limit,
                 app_data_dir=args.app_data_dir,
                 include_subagents=not args.no_subagents,
@@ -5648,7 +5669,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        if args.conversation_id or args.transcript_path or args.statusline_stdin:
+        if (
+            args.conversation_id is not None
+            or args.transcript_path is not None
+            or args.statusline_stdin
+        ):
             print(
                 "Error: --all / --hours cannot be combined with "
                 "--conversation-id, --transcript-path, or --statusline-stdin.",

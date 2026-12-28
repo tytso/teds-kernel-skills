@@ -1307,7 +1307,7 @@
             updateSecuritySetting({
               prompt_excerpt_policy: {
                 enabled: false,
-                scope: "off",
+                scope: "none",
                 conversation_id: null,
                 transcript_root: null,
                 visibility: "model",
@@ -1663,19 +1663,21 @@
       }
 
       function updatePreference(updates) {
-        if (!canCallTools()) return;
+        if (!canCallTools()) return Promise.resolve(null);
         state.prefsMessage = "Saving...";
         renderSettingsPanel();
-        sendRequest("tools/call", { name: TOOL_UPDATE_PREFS, arguments: Object.assign({ format: "json" }, updates) }).then(function (raw) {
+        return sendRequest("tools/call", { name: TOOL_UPDATE_PREFS, arguments: Object.assign({ format: "json" }, updates) }).then(function (raw) {
           var res = unwrapToolResult(raw);
           var p = prefsFromResult(res);
           if (p) state.prefs = p;
           var text = p ? p.message || "" : resultText(res, res && res.isError ? "Failed to save preference." : "");
           state.prefsMessage = saveErrorText(text.split("\n")[0], updates);
           renderSettingsPanel();
+          return res;
         }).catch(function (err) {
           state.prefsMessage = "Save error: " + (err && err.message ? err.message : String(err));
           renderSettingsPanel();
+          return { isError: true };
         });
       }
 

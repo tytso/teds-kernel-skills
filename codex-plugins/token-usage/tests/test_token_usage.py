@@ -541,10 +541,50 @@ class TestPreApprovedCommandLimits(unittest.TestCase):
             ["--all", "24", "--enable-statusline"],
             ["--leaderboard", "--disable-statusline"],
             ["--conversation-id", "x", "--set-pref", "statusline=true"],
+            ["--conversation-id", "", "--show-prefs"],
+            ["--transcript-path", "", "--enable-statusline"],
+            ["--output", "", "--set-pref", "statusline=true"],
+            ["--app-data-dir", "", "--show-prefs"],
+            ["--pricing-file", "", "--show-prefs"],
+            ["--sort", "tokens", "--show-prefs"],
+            ["--no-quota", "--show-prefs"],
+            ["--top", "5", "--show-prefs"],
+            ["--max-context-tokens", "0", "--show-prefs"],
         ):
             with mock.patch("preferences.save_preferences") as save, mock.patch("sys.stderr"):
                 self.assertEqual(token_usage.main(argv), 2, argv)
             save.assert_not_called()
+
+    def test_abbreviated_flags_rejected(self) -> None:
+        for argv in (["--show"], ["--set", "statusline=true"]):
+            with mock.patch("sys.stderr"), self.assertRaises(SystemExit) as ctx:
+                token_usage.main(argv)
+            self.assertEqual(ctx.exception.code, 2, argv)
+
+    def test_isolated_python_imports_siblings(self) -> None:
+        import subprocess
+
+        script = Path(token_usage.__file__).resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "preferences.py").write_text("raise RuntimeError('poison')\n", encoding="utf-8")
+            env = dict(os.environ, PYTHONPATH=tmp)
+            proc = subprocess.run(
+                [sys.executable, "-I", str(script), "--help"],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_ui_security_setting_and_preference_promises(self) -> None:
+        html_path = Path(token_usage.__file__).resolve().parent.parent / "ui" / "app.html"
+        content = html_path.read_text(encoding="utf-8")
+        self.assertIn("function updateSecuritySetting(updates)", content)
+        self.assertNotIn('scope: "off"', content)
+        self.assertIn('scope: "none"', content)
+        self.assertIn('return sendRequest("tools/call", { name: TOOL_UPDATE_PREFS', content)
 
     def test_output_confined_to_reports_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
