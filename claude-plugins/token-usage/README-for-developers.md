@@ -56,8 +56,15 @@ packages required).
   accounting, quota query wrapper, formatters (`text`, `markdown`, `artifact`,
   `html`, `json`, `statusline`), and standalone CLI.
 - `scripts/history_index.py` — Incremental local SQLite index for fast warm
-  cross-session leaderboard scans (see
+  cross-session leaderboard scans and unified rollup exports (see
   [Leaderboard history index](#leaderboard-history-index)).
+- `scripts/unified_rollup.py` — Shared Format 1 cross-profile / cross-harness
+  SQLite rollup writer, hardened reader, sticky 500k cold-archive rollover, and
+  aggregator. Shared byte-for-byte across all three variants.
+- `scripts/token_usage_admin.py` — Standalone interactive terminal wizard and
+  admin CLI (`enable-unified`, `disable-unified`, `set-label`, `set-host`,
+  `export-rollup`, `list-rollups`, `delete-rollup`, `print-rollup-env`,
+  `prepare-uninstall`, `install-cli`).
 - `scripts/cost_attribution.py` — Cost breakdown engine: splits a session's
   per-call cost across tools and finds the calls and turns where cost spiked.
   Shared byte-for-byte with the other variants.
@@ -72,6 +79,8 @@ packages required).
   per-model maximum context window limits.
 - `tests/test_token_usage.py` — Unit tests.
 - `tests/test_cost_attribution.py` — Tests for the breakdown engine (shared).
+- `tests/test_unified_rollup.py` — Tests for Format 1 rollups, archival,
+  hardening, and concurrency (shared).
 
 ## Accounting & Rendering Details
 
@@ -163,22 +172,31 @@ The panel calls the latter whenever ⚙ Preferences is open.
 - **`get_token_usage_leaderboard`**
   - `window` *(string, default `"all"`)*: `"all"`, `"<N>d"` (`"7d"`, `"30d"`),
     hours (`"48"` or `"48h"`), `"5h"`, or `"weekly"`.
+  - `scope` *(`"harness"` | `"unified"`, default `"harness"`)*: `"harness"` for
+    this Claude Code profile only; `"unified"` to combine opted-in local
+    profiles and harnesses (requires `unified_rollup` opt-in and cannot be
+    combined with an explicit `app_data_dir`).
   - `sort_by` *(`"tokens"` | `"cost"` | `"output"` | `"calls"` | `"cache_savings"` | `"speed"` | `"recent"`, default `"tokens"`)*
   - `limit` *(integer `1..100`, default `10`)*
-  - `app_data_dir`, `include_subagents` *(default `true`)*, `include_quota`
-    *(default `false`)*, `force_refresh_quota`, `use_cache` *(default `true`)*,
-    and `format` *(as above)*.
+  - `app_data_dir`, `include_subagents` *(default `true`; passing `false` with
+    `scope="unified"` is rejected with an error, and the panel UI locks the
+    toggle on)*, `include_quota` *(default `false`)*, `force_refresh_quota`,
+    `use_cache` *(default `true`)*, and `format` *(as above)*.
 
 - **`get_token_usage_preferences`** / **`update_token_usage_preferences`**
   *(`statusline`, `prompt_titles`: boolean; `format`: `text` or `json`)*:
-  Inspect or change the plugin's preferences. The update tool installs or
-  removes the status line. The skill does not pre-approve it, so Claude Code
-  asks before it runs.
+  Inspect or change the plugin's preferences. `get_token_usage_preferences`
+  also returns `admin_commands`, `host_config`, `unified_rollup`,
+  `profile_label`, and `rollup_dir`. The update tool installs or removes the
+  status line. The skill does not pre-approve it, so Claude Code asks before it
+  runs.
 
 - **`update_token_usage_security`** *(`prompt_excerpt_policy`: object;
-  `panel_permissions`, `detailed_panel_permissions`: boolean; `format`: `text`
-  or `json`)*: Turn prompt excerpts and the panel's allow rules on or off. The
-  skill does not pre-approve it either.
+  `panel_permissions`, `detailed_panel_permissions`, `unified_rollup`: boolean;
+  `profile_label`: string; `delete_stale_source`: `{harness, source_id}`;
+  `format`: `text` or `json`)*: Turn prompt excerpts, panel allow rules, and
+  unified rollup on or off, set a profile label, or evict a non-own peer rollup
+  stale > 7 days. The skill does not pre-approve it either.
 
 The leaderboard response includes Active Days / Streak / Peak Day figures, a
 daily series and, for windows up to 35 days, a `bucket_series` in 15-minute,
@@ -186,8 +204,10 @@ hourly or 6-hour buckets (`activity.granularity` says which).
 
 The full report is returned as `structuredContent` only to hosts that
 advertise MCP Apps support, because Claude Code shows the model
-`structuredContent` in place of the formatted text. It is always available in
-`_meta["token-usage/report"]`.
+`structuredContent` in place of the formatted text. On non-JSON responses
+(`format != "json"`), it is also attached in `_meta["token-usage/report"]`;
+when `format="json"` is requested, the tool returns compact JSON text only to
+avoid duplicating the payload.
 
 ### Server environment controls
 
@@ -213,9 +233,10 @@ advertise MCP Apps support, because Claude Code shows the model
     and compares its `version` with the installed one (cached for a day;
     `force: true` bypasses the cache). Also reports `can_update` /
     `cannot_update_reason` and `last_update`, the status of the latest update run.
-  - Publish an update by bumping `version` in `.claude-plugin/plugin.json` (and
-    `SERVER_VERSION` in `scripts/mcp_server.py`): only a higher version is
-    offered as an update.
+  - Publish an update by bumping `version` in `.claude-plugin/plugin.json`,
+    `PLUGIN_VERSION` in `scripts/preferences.py` (which `SERVER_VERSION` in
+    `scripts/mcp_server.py` imports), and `APP_VERSION` in `ui/app.html`: only
+    a higher version is offered as an update.
 
 - **`update_token_usage_plugin`** *(destructive)*
   - Starts a detached helper (a private copy of `scripts/self_update.py`) that runs
@@ -279,10 +300,18 @@ python3 scripts/token_usage.py --all --hours 5h --format markdown
 python3 scripts/token_usage.py --conversation-id <session-id> --breakdown
 python3 scripts/token_usage.py --breakdown 10 --format markdown
 
-# Cross-session leaderboard (all time by default, or any --all window)
+# Cross-session leaderboard (add --unified for cross-harness / multi-profile)
 python3 scripts/token_usage.py --leaderboard
+python3 scripts/token_usage.py --leaderboard --unified --all 30d
 python3 scripts/token_usage.py --leaderboard --top 20 --sort cost --all 30d
 python3 scripts/token_usage.py --leaderboard --format markdown --no-quota
+
+# Standalone admin CLI & interactive wizard (Unified, host.json, uninstall)
+python3 scripts/token_usage_admin.py
+python3 scripts/token_usage_admin.py enable-unified --label "Work"
+python3 scripts/token_usage_admin.py list-rollups
+python3 scripts/token_usage_admin.py print-rollup-env
+python3 scripts/token_usage_admin.py prepare-uninstall --yes
 
 # Preferences and the Claude Code status line
 python3 scripts/token_usage.py --show-prefs
@@ -314,8 +343,9 @@ updating the plugin never adds rules.
 - `update_token_usage_security(panel_permissions=true)`, or
   `scripts/detailed_report.py --enable-panel-permissions`, adds rules for
   `get_conversation_token_usage`, `get_token_usage_breakdown`,
-  `get_token_usage_leaderboard`, `get_token_usage_preferences` and
-  `check_token_usage_plugin_update`.
+  `get_token_usage_leaderboard` (which also covers `scope="unified"` reads of
+  opted-in local peer rollups once `unified_rollup` is enabled),
+  `get_token_usage_preferences` and `check_token_usage_plugin_update`.
 - `detailed_panel_permissions=true`, or `--enable-detailed-panel-permissions`,
   adds one for `get_detailed_token_breakdown`. It is refused unless
   `prompt_excerpt_policy` is enabled.
@@ -414,7 +444,57 @@ The directory is created with mode `0700` and the database with mode `0600`.
   delete the database file.
 - `--no-cache` builds the leaderboard in memory from the transcripts on disk.
 
+## Unified Cross-Profile & Cross-Harness Roll-up
+
+- **Profile isolation**: When `CLAUDE_CONFIG_DIR` points to a non-default
+  directory, preferences, `host.json`, `history_index.sqlite3`, and
+  `allowed_config_roots()` are strictly isolated to that profile (default
+  `~/.claude` and Cowork directories are excluded).
+- **Per-profile `host.json`**: CLI-only overrides (`cli_bin`,
+  `disable_self_update`, `model_catalog`) stored at `<state_dir>/host.json`
+  (`0600` in `0700` dir; managed via `scripts/token_usage_admin.py set-host`).
+  Precedence: `env var > host.json > default`. Validation is per key so one
+  stale path does not drop valid sibling overrides; symlinks, non-`0600` files,
+  or unparseable JSON are ignored fail-closed.
+- **Format 1 SQLite rollup (`scripts/unified_rollup.py`)**: Stored as
+  `<harness>.<source_id>.sqlite3` (`0600` in `0700` dir, `journal_mode = OFF`,
+  zero WAL/SHM sidecars) where `source_id = sha256(host_id || canonical_root)[:16]`.
+  Contains exactly two `WITHOUT ROWID` tables: `meta` (`format_version`,
+  `harness`, `source_id`, `plugin_version`, `generated_at`, `verified_at`,
+  `source_watermark`, `source_seq`, `first_activity`, `last_activity`,
+  `pricing_catalog_version` — `"custom"` when custom — `pricing_fingerprint`,
+  optional `profile_label`/`host_label`, and `archived_*` scalars once archival
+  occurs) and `buckets` (per-session 15-minute UTC timing, randomized opaque
+  `session_num`, total tokens, output tokens, call counts, priced call counts,
+  and USD cost; never prompts, titles, paths, model names, or real UUIDs).
+- **Sticky 500k cold archive rollover**: Active files cap at 500,000 rows;
+  older days roll into
+  `archive/<harness>.<source_id>.<YYYYMMDD>_<YYYYMMDD>.sqlite3` and stay
+  reflected in sticky `archived_*` totals until `disable-unified` /
+  `delete-rollup` removes both active and archive files (note: a session active
+  both before and after `archived_before` is counted once in `archived_sessions`
+  and once in active buckets).
+- **Freshness & background refresh**: The own profile is read live; peer files
+  track `verified_at` (stale `> 1h` for short windows `<= 24h`, `> 24h` for
+  longer windows; non-own peers stale `> 7d` can be evicted via
+  `delete_stale_source`). The MCP server spawns short-lived
+  `python3 -I scripts/token_usage_admin.py --export-rollup --background`
+  children (startup 4s, jittered 15–18m, detached EOF) while foreground
+  leaderboard reads fall back to committed WAL snapshots if `.index_refresh.lock`
+  is busy.
+- **Sharing `TOKEN_USAGE_ROLLUP_DIR` & V2 `rsync` rules**: Use
+  `scripts/token_usage_admin.py print-rollup-env` (or monorepo
+  `scripts/sync-rollup-env.sh`, read-only by default, `--apply` for systemd
+  `environment.d` / macOS `launchctl`). When syncing rollups across hosts via
+  `rsync`, exclude `.host_id`, `.*.lock`, `.*.tmp*`, `archive/`, and `remotes/`,
+  and **never pass `--inplace`**.
+
 ## Environment Variables & Overrides
+
+- `TOKEN_USAGE_ROLLUP_DIR`: Explicit absolute path for the shared unified
+  rollup directory (`0700`).
+- `TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP=1`: Disables unified rollup reads and
+  exports completely.
 
 - `CLAUDE_CODE_SESSION_ID`: Current session, auto-detected when run inside
   Claude Code.

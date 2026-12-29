@@ -12,11 +12,13 @@ description: >-
   /token-usage or asks how many tokens, how much it cost, which tools or turns
   cost the most, why the cost jumped, which models, or how
   much quota remains for the current conversation or recent conversations,
-  for a leaderboard of the heaviest or most expensive sessions, for generation
-  speed (tok/s), to enable or disable the token-usage status line, or to
-  check for or install a token-usage plugin update.
+  for a leaderboard of the heaviest or most expensive sessions (or unified
+  cross-harness / cross-profile totals across opted-in agents), for generation
+  speed (tok/s), to enable or disable the token-usage status line, to
+  configure or uninstall token-usage, or to check for or install a token-usage
+  plugin update.
 license: MIT
-argument-hint: "[artifact | breakdown [N] | all [WINDOW] | leaderboard [WINDOW] [SORT] [N] [artifact] | statusline on|off]"
+argument-hint: "[artifact | breakdown [N] | all [WINDOW] | leaderboard [unified] [WINDOW] [SORT] [N] [artifact] | statusline on|off]"
 allowed-tools:
   - mcp__plugin_token-usage_token-usage-mcp__get_conversation_token_usage
   - mcp__plugin_token-usage_token-usage-mcp__get_token_usage_leaderboard
@@ -126,11 +128,16 @@ sections if the user wants the detail.
 ## Leaderboard (`leaderboard`)
 
 When the user asks for a leaderboard, their heaviest, most expensive, or
-fastest sessions, or all-time / 30-day / 7-day rankings:
+fastest sessions, all-time / 30-day / 7-day rankings, or combined totals across
+harnesses / profiles:
 
 1. Call `get_token_usage_leaderboard` with:
    - `window`: `"all"` (default), `"30d"`, `"7d"`, a number of hours, `"5h"`, or
      `"weekly"`
+   - `scope`: `"harness"` (default) for this Claude Code profile only, or
+     `"unified"` **only** when the user explicitly asks for unified /
+     cross-harness / cross-profile totals across opted-in agents (Antigravity,
+     Claude Code, Codex). Unified mode requires prior opt-in (`unified_rollup`).
    - `sort_by`: `"tokens"` (default), `"cost"`, `"output"`, `"calls"`,
      `"cache_savings"`, `"speed"`, or `"recent"`
    - `limit`: `10`, or the number the user asked for (at most 100)
@@ -139,6 +146,8 @@ fastest sessions, or all-time / 30-day / 7-day rankings:
 2. If the MCP tool is unavailable, run:
    ```bash
    python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --leaderboard --all all --sort tokens --top 10 --format markdown
+   # Add --unified for cross-harness / cross-profile totals:
+   python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --leaderboard --unified --all all --format markdown
    ```
    Add `--no-quota` when offline or sandboxed.
 3. Present the report verbatim. Sessions marked `†` are ones whose transcript
@@ -148,8 +157,8 @@ fastest sessions, or all-time / 30-day / 7-day rankings:
 When the user asks for the leaderboard as an artifact or dashboard (for
 example, on Remote Control, where no panel is shown):
 
-1. Write the page with the requested window, sort and size. It is a finished,
-   self-contained page: do not read or edit it.
+1. Write the page with the requested window, sort and size (add `--unified` if
+   requested). It is a finished, self-contained page: do not read or edit it.
    ```bash
    python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_usage.py" --leaderboard --all all --sort tokens --top 25 --format html --output "${CLAUDE_PLUGIN_DATA}/reports/leaderboard.html"
    ```
@@ -159,6 +168,20 @@ example, on Remote Control, where no panel is shown):
 3. Reply with one line: sessions, total tokens and estimated cost for the
    window, taken from `get_token_usage_leaderboard` with the same arguments
    rather than from the page.
+
+## Unified roll-up, configuration & uninstall
+
+- **Opting in / out of Unified roll-up or setting a profile label**: Only when
+  the user explicitly asks, call `update_token_usage_security` with
+  `unified_rollup: true` (or `false`, which deletes this profile's active and
+  archived rollup files), `profile_label: "<label>"`, or
+  `delete_stale_source: {"harness": "...", "source_id": "..."}` (for a peer
+  stale > 7 days).
+- **Configure or uninstall `token-usage`** (or when Claude Code auto mode
+  refuses a settings tool call): Call read-only `get_token_usage_preferences`
+  and print the pre-resolved terminal commands in `admin_commands` (`wizard`,
+  `prepare_uninstall`, `enable_unified`, etc.) so the user can run
+  `scripts/token_usage_admin.py` directly in their terminal.
 
 ## Status line (`statusline on` / `statusline off`)
 

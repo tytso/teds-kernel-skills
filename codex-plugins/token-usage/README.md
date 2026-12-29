@@ -35,6 +35,10 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
   weekly window by tokens, cost, output, calls, cache savings, speed, or
   recency. Includes Active Days, Streak, and Peak Day stats and an activity
   heatmap. Threads whose rollouts were deleted stay on the leaderboard.
+- **Optional unified cross-harness & multi-profile leaderboard**: Opt in to
+  combine token totals, estimated USD cost, daily/sub-day activity heatmaps,
+  and an 8-week ISO trend across Codex, Antigravity, Claude Code, and multiple
+  local profiles — without sharing prompts, titles, or file paths.
 - **5-hour & weekly plan limits**: Check remaining percentages, progress bars,
   and reset countdowns, plus your plan type and any credits, directly
   alongside your usage stats. Checking limits costs no tokens and makes no
@@ -86,21 +90,22 @@ Then start a new Codex session so the new version is loaded.
 
 ### Uninstalling
 
-If you enabled the status line, turn it off first (ask Codex to "disable the
-token-usage status line", or choose **Default status line** in `/statusline`).
-Then:
+Before uninstalling, run `prepare-uninstall` so your previous status line
+provider is restored in `config.toml` and any exported unified rollup files are
+deleted cleanly:
 
 ```bash
+python3 ~/.codex/plugins/cache/teds-token-usage/token-usage/<version>/scripts/token_usage_admin.py prepare-uninstall --yes
 codex plugin remove token-usage@teds-token-usage
-```
-
-```bash
 codex plugin marketplace remove teds-token-usage
 ```
 
-The plugin's data directory (`~/.codex/plugins/data/token-usage/`, holding its
-preferences and leaderboard history) is not removed; delete it by hand if you
-like.
+You can also ask Codex to *"uninstall token-usage"* to print the exact cleanup
+command for your profile, or open **⚙ Preferences → Terminal wizard &
+uninstall** in the panel. The plugin's data directory
+(`~/.codex/plugins/data/token-usage/`, holding its preferences and leaderboard
+history) is not removed automatically; pass `--remove-state` to
+`prepare-uninstall` or delete it by hand if you like.
 
 ## Usage
 
@@ -135,6 +140,50 @@ Options 2 and 3 update `~/.codex/config.toml` for you without touching any
 other setting. Your previous status line provider is preserved, so disabling
 it later (by asking in chat, or with `--disable-statusline`) restores what you
 had before.
+
+### 2b. Unified Cross-Harness Leaderboard & Admin CLI
+
+By default, every Codex profile stays strictly local and never writes to the
+shared rollup directory. To combine usage across Codex, Antigravity, Claude
+Code, or multiple `CODEX_HOME` profiles:
+
+1. **Opt in** in each profile you want to include — from **⚙ Preferences**
+   (**Unified leaderboard**), by asking Codex (*"Enable unified token-usage
+   rollup"*), or from a terminal:
+   ```bash
+   python3 ~/.codex/plugins/cache/teds-token-usage/token-usage/<version>/scripts/token_usage_admin.py enable-unified
+   ```
+2. **View combined totals** using the **This harness / Unified** toggle on the
+   Leaderboard tab (which also works locally inside offline `--format html`
+   snapshots), by asking in chat (*"Show my unified token usage across all
+   agents"*), or on the CLI:
+   ```bash
+   token_usage.py --leaderboard --unified --all 30d
+   ```
+3. **Interactive admin wizard & optional `token-usage-ctl` wrapper**: Run
+   `token_usage_admin.py` with no arguments for a guided menu covering Unified
+   opt-in, profile labels, per-profile `host.json` overrides (`cli_bin`,
+   `disable_self_update`, `model_catalog`), `TOKEN_USAGE_ROLLUP_DIR` setup
+   (`print-rollup-env`), `prepare-uninstall`, and installing an optional
+   `token-usage-ctl` launcher in `~/.local/bin` (with a self-contained cleanup
+   fallback if the plugin directory was already removed).
+4. **Opt out at any time**: Turning **Unified leaderboard** off (or running
+   `token_usage_admin.py disable-unified`) immediately deletes this profile's
+   active and archived rollup files.
+
+**What Unified rollup shares**: Each opted-in profile writes only a private
+(`0600`) SQLite file in a private (`0700`) rollup directory containing a
+`buckets` table (per-session 15-minute UTC timing, randomized opaque
+`session_num`, total tokens, output tokens, call counts, priced call counts,
+and estimated USD cost) and a `meta` table (`plugin_version`,
+`pricing_catalog_version` — recorded as `"custom"` when a custom catalog or
+pricing override is active — `first_activity`/`last_activity`, optional
+user-set `profile_label`, freshness timestamps, and sticky `archived_*` totals
+if over 500k rows roll over). It never writes prompts, thread titles, workspace
+paths, model names, or real thread UUIDs. Note that per-session
+`(bucket, session_num)` rows do reveal when each thread was active and its
+per-15-minute token volume and cost to other opted-in profiles reading the same
+rollup directory.
 
 ### 3. Command-Line Reports
 
@@ -234,6 +283,8 @@ hosts (SSH, `--remote`) are counted on that host — run the script there.
   - `TOKEN_USAGE_DISABLE_PREFS_WRITE` stops the plugin, and anything that
     asks it to, from changing its preferences or security settings.
   - `TOKEN_USAGE_DISABLE_SELF_UPDATE` turns off updates from within the plugin.
+  - `TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP` disables unified rollup reads and
+    exports completely.
 - **Privacy**: Token counts, costs, the leaderboard and plan limits are all read
   from files on this computer, and the plugin never reads your credentials. The
   one exception is updates: opening ⚙ Preferences, or asking whether an update

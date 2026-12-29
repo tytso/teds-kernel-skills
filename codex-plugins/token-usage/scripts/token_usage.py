@@ -60,7 +60,9 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import cost_attribution  # noqa: E402
+import preferences  # noqa: E402
 import speed_telemetry  # noqa: E402
+import unified_rollup  # noqa: E402
 DEFAULT_MODEL_CATALOG_PATH = SCRIPT_DIR / "model_catalog.json"
 DEFAULT_PRICING_CATALOG_PATH = DEFAULT_MODEL_CATALOG_PATH
 DEFAULT_APP_HTML_PATH = SCRIPT_DIR.parent / "ui" / "app.html"
@@ -421,11 +423,89 @@ def _merge_catalog_prefixes(
     return list(override) + [(k, v) for k, v in base if k not in override_keys]
 
 
+MAX_CATALOG_BYTES = 4 * 1024 * 1024
+
+
+def _read_bounded_catalog_json(
+    path: Path,
+    *,
+    strict_raise: bool = False,
+    allow_symlinks: bool = False,
+    check_host_owner_mode: bool = False,
+) -> Optional[Mapping[str, Any]]:
+    """Read a JSON model/pricing catalog enforcing regular file and 4 MiB cap."""
+    raw_str = str(path)
+    try:
+        if not allow_symlinks and os.name == "nt":
+            lst = os.lstat(raw_str)
+            if unified_rollup._is_reparse_or_symlink(lst):
+                if strict_raise:
+                    raise ValueError(f"Pricing file must not be a symlink or reparse point: {path}")
+                return None
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        if not allow_symlinks:
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(raw_str, flags)
+    except FileNotFoundError:
+        if strict_raise:
+            raise FileNotFoundError(f"Pricing file not found: {path}") from None
+        return None
+    except OSError as exc:
+        if strict_raise:
+            raise ValueError(f"Cannot open pricing file {path}: {exc}") from exc
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            if strict_raise:
+                raise ValueError(f"Pricing file must be a regular file: {path}")
+            return None
+        if check_host_owner_mode and hasattr(os, "getuid"):
+            if st.st_uid not in unified_rollup._trusted_system_uids() or not unified_rollup.is_safe_posix_mode(st):
+                if strict_raise:
+                    raise ValueError(f"Pricing file has unsafe owner or permissions: {path}")
+                return None
+        if st.st_size > MAX_CATALOG_BYTES:
+            if strict_raise:
+                raise ValueError(f"Pricing file exceeds {MAX_CATALOG_BYTES // (1024 * 1024)} MiB limit: {path}")
+            return None
+        chunks: List[bytes] = []
+        total = 0
+        while total <= MAX_CATALOG_BYTES:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_CATALOG_BYTES:
+            if strict_raise:
+                raise ValueError(f"Pricing file exceeds {MAX_CATALOG_BYTES // (1024 * 1024)} MiB limit: {path}")
+            return None
+        raw_text = b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        if strict_raise:
+            raise ValueError(f"Failed to read pricing file {path}: {exc}") from exc
+        return None
+    finally:
+        os.close(fd)
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        if strict_raise:
+            raise ValueError(f"Invalid JSON in pricing file {path}: {exc}") from exc
+        return None
+    if not isinstance(payload, Mapping):
+        if strict_raise:
+            raise ValueError(f"Pricing file {path} must contain a JSON object.")
+        return None
+    return payload
+
+
 def load_pricing_catalog(
     pricing_file: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Load the bundled model catalog merged with env/explicit catalog files."""
+    """Load the bundled model catalog merged with host.json, env, and explicit catalog files."""
     builtin = _load_builtin_pricing_catalog()
     pricing: Dict[str, Dict[str, Any]] = dict(builtin["pricing"])
     context_limits: Dict[str, int] = dict(builtin.get("context_limits") or {})
@@ -434,16 +514,50 @@ def load_pricing_catalog(
     usable_context_prefixes: List[Tuple[str, int]] = list(builtin.get("usable_context_prefixes") or [])
     channel: Optional[str] = builtin.get("channel")
     catalog_version: Optional[str] = builtin["catalog_version"]
+    is_custom_host_catalog = False
+    is_custom_catalog = False
 
     environ = env if env is not None else os.environ
+
+    # Precedence: explicit pricing_file > env vars > host.json model_catalog > bundled.
+    host_cat_path = preferences.get_host_model_catalog_path(env=environ)
+    if host_cat_path:
+        host_payload = _read_bounded_catalog_json(
+            Path(host_cat_path),
+            strict_raise=False,
+            allow_symlinks=False,
+            check_host_owner_mode=True,
+        )
+        if host_payload is not None:
+            parsed = _parse_pricing_payload(host_payload, source="pricing_file")
+            if (
+                parsed["pricing"]
+                or parsed["context_limits"]
+                or parsed["usable_context_limits"]
+                or parsed["context_prefixes"]
+                or parsed["usable_context_prefixes"]
+            ):
+                pricing.update(parsed["pricing"])
+                context_limits.update(parsed["context_limits"])
+                usable_context_limits.update(parsed["usable_context_limits"])
+                context_prefixes = _merge_catalog_prefixes(
+                    context_prefixes, parsed["context_prefixes"]
+                )
+                usable_context_prefixes = _merge_catalog_prefixes(
+                    usable_context_prefixes, parsed["usable_context_prefixes"]
+                )
+                if parsed["channel"]:
+                    channel = parsed["channel"]
+                if parsed["catalog_version"]:
+                    catalog_version = parsed["catalog_version"]
+                is_custom_host_catalog = True
+                is_custom_catalog = True
+
     for env_var in ("TOKEN_USAGE_MODEL_CATALOG", "TOKEN_USAGE_PRICING_FILE"):
         env_file = environ.get(env_var)
         if isinstance(env_file, str) and env_file.strip():
             env_path = Path(env_file.strip()).expanduser()
-            try:
-                env_payload = json.loads(env_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                env_payload = None
+            env_payload = _read_bounded_catalog_json(env_path, strict_raise=False, allow_symlinks=True)
             if isinstance(env_payload, Mapping):
                 parsed = _parse_pricing_payload(env_payload, source="pricing_file")
                 if (
@@ -466,21 +580,14 @@ def load_pricing_catalog(
                         channel = parsed["channel"]
                     if parsed["catalog_version"]:
                         catalog_version = parsed["catalog_version"]
+                    is_custom_catalog = True
 
     if pricing_file is not None:
         if not isinstance(pricing_file, str) or not pricing_file.strip():
             raise ValueError(f"Invalid pricing_file: {pricing_file!r}")
         explicit_path = Path(pricing_file.strip()).expanduser()
-        if not explicit_path.is_file():
-            raise FileNotFoundError(f"Pricing file not found: {explicit_path}")
-        try:
-            explicit_payload = json.loads(explicit_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid JSON in pricing file {explicit_path}: {exc}") from exc
-        if not isinstance(explicit_payload, Mapping):
-            raise ValueError(
-                f"Pricing file {explicit_path} must contain a JSON object."
-            )
+        explicit_payload = _read_bounded_catalog_json(explicit_path, strict_raise=True, allow_symlinks=True)
+        assert explicit_payload is not None
         parsed = _parse_pricing_payload(explicit_payload, source="pricing_file")
         if not parsed["pricing"]:
             raise ValueError(
@@ -499,6 +606,7 @@ def load_pricing_catalog(
             channel = parsed["channel"]
         if parsed["catalog_version"]:
             catalog_version = parsed["catalog_version"]
+        is_custom_catalog = True
 
     return {
         "pricing": pricing,
@@ -508,6 +616,8 @@ def load_pricing_catalog(
         "usable_context_prefixes": usable_context_prefixes,
         "channel": channel,
         "catalog_version": catalog_version,
+        "is_custom_host_catalog": is_custom_host_catalog,
+        "is_custom_catalog": is_custom_catalog,
     }
 
 
@@ -1341,12 +1451,17 @@ def _max_transcript_bytes(env: Optional[Mapping[str, str]] = None) -> int:
 
 
 def allowed_config_roots(env: Optional[Mapping[str, str]] = None) -> List[Path]:
-    """Return resolved Codex home directories permitted for MCP tool access."""
+    """Return resolved Codex home directories permitted for MCP tool access.
+
+    When CODEX_HOME isolates an alternate profile, scope strictly to [primary]
+    (+ explicit TOKEN_USAGE_ALLOWED_APP_DATA_DIRS), never appending ~/.codex.
+    """
     environ = env if env is not None else os.environ
-    raw_roots: List[Path] = [
-        _config_dir(app_data_dir=None, env=environ),
-        _resolve_home_dir(environ) / ".codex",
-    ]
+    primary = _config_dir(app_data_dir=None, env=environ)
+    if preferences.is_default_codex_profile(env=environ):
+        raw_roots: List[Path] = [primary, _resolve_home_dir(environ) / ".codex"]
+    else:
+        raw_roots = [primary]
     extra = environ.get("TOKEN_USAGE_ALLOWED_APP_DATA_DIRS")
     if isinstance(extra, str) and extra.strip():
         for part in extra.split(os.pathsep):
@@ -1388,14 +1503,11 @@ def _config_dir(
     app_data_dir: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Path:
-    """Return the Codex home: explicit dir, CODEX_HOME, or ~/.codex."""
+    """Return the Codex home: explicit dir, or validated CODEX_HOME / ~/.codex."""
     environ = env if env is not None else os.environ
     if app_data_dir:
         return Path(app_data_dir).expanduser()
-    env_dir = environ.get("CODEX_HOME")
-    if isinstance(env_dir, str) and env_dir.strip():
-        return Path(env_dir.strip()).expanduser()
-    return _resolve_home_dir(environ) / ".codex"
+    return preferences.get_codex_home(env=environ)
 
 
 def _config_dirs(
@@ -2350,17 +2462,14 @@ def _subagent_children(
 ) -> List[Dict[str, Any]]:
     """Find the rollouts of subagents a thread spawned.
 
-    A subagent's session_meta names its parent thread. Subagents start after
-    their parent, so only rollouts whose file name sorts after the parent's
-    are read. Codex's state database is consulted for links the rollouts lack.
+    A subagent's session_meta names its parent thread (backed by _HEAD_CACHE so
+    scanning all rollouts handles DST fall-back / clock skew cleanly). Codex's
+    state database is consulted for links the rollouts lack.
     """
     pid = parent_id.lower()
-    floor = _rollout_sort_key(parent_path) if parent_path is not None else ""
     children: Dict[str, Dict[str, Any]] = {}
     for config_dir in config_dirs:
         for path in _iter_rollouts(config_dir):
-            if floor and _rollout_sort_key(path) < floor:
-                continue
             if parent_path is not None and path == parent_path:
                 continue
             info = _spawn_info(_read_rollout_head(path))
@@ -2679,6 +2788,8 @@ def _analyze_session(
     config_dirs: Optional[List[Path]] = None,
     collect_events: bool = False,
     include_prompt_previews: bool = False,
+    prediscovered_children: Optional[Mapping[str, List[Dict[str, Any]]]] = None,
+    allow_prompt_titles: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Analyze one Codex thread rollout and the subagent threads it spawned.
 
@@ -2706,10 +2817,15 @@ def _analyze_session(
     for row in speed_records:
         row["subagent_id"] = None
 
+    def _children_for(pid: str, ppath: Optional[Path]) -> List[Dict[str, Any]]:
+        if prediscovered_children is not None:
+            return list(prediscovered_children.get(str(pid).lower(), ()))
+        return _subagent_children(dirs, pid, ppath)
+
     subagents: List[Dict[str, Any]] = []
     unreadable: List[Dict[str, Any]] = []
     if include_subagents:
-        queue: List[Dict[str, Any]] = _subagent_children(dirs, main_tx["thread_id"], tx_path)
+        queue: List[Dict[str, Any]] = _children_for(main_tx["thread_id"], tx_path)
         done: Set[str] = {str(main_tx["thread_id"]).lower()}
         while queue:
             child = queue.pop(0)
@@ -2729,7 +2845,7 @@ def _analyze_session(
             if sub_tx is None:
                 unreadable.append({"conversation_id": agent_id, "role": role, "error": error})
                 continue
-            queue.extend(_subagent_children(dirs, agent_id, path))
+            queue.extend(_children_for(agent_id, path))
             sub = _summarize_transcript([sub_tx], **kwargs)
             sub_speed_records = sub.pop("speed_records")
             if sub["totals"]["calls"] == 0:
@@ -2805,9 +2921,10 @@ def _analyze_session(
         runtime_used_percent=runtime_used_percent,
     )
 
-    import preferences as _prefs
+    if allow_prompt_titles is None:
+        import preferences as _prefs
 
-    allow_prompt_titles = bool(_prefs.load_preferences(env=env).get("prompt_titles", True))
+        allow_prompt_titles = bool(_prefs.load_preferences(env=env).get("prompt_titles", True))
     conv_name, conv_name_source, conv_name_raw = _conversation_name_with_source(
         _thread_titles(main_tx, dirs[0]),
         allow_prompt_title=allow_prompt_titles,
@@ -2991,10 +3108,9 @@ def _thread_families(
 ) -> Dict[str, Dict[str, Any]]:
     """Group rollouts into root threads and the subagent rollouts below them.
 
-    Returns {thread_id: {"path", "root", "files", "mtime"}}, where `files`
-    lists the root rollout and, with include_subagents, those of every
-    subagent whose parent rollout is on this computer, and `mtime` is the
-    newest of them. Without include_subagents every thread is its own root.
+    Returns {thread_id: {"path", "root", "files", "mtime", "children_by_parent"}},
+    where `children_by_parent` caches every discovered parent -> child link so
+    indexing M changed threads never re-runs `_iter_rollouts()` M times.
     """
     by_id: Dict[str, Tuple[Path, Path]] = {}
     for d in config_dirs:
@@ -3004,11 +3120,49 @@ def _thread_families(
             if known is None or _mtime(p) > _mtime(known[0]):
                 by_id[tid] = (p, d)
     parent_of: Dict[str, str] = {}
+    children_map: Dict[str, Dict[str, Dict[str, Any]]] = {}
     if include_subagents:
         for tid, (p, _) in by_id.items():
             info = _spawn_info(_read_rollout_head(p))
-            if info is not None and info["parent"] in by_id and info["parent"] != tid:
-                parent_of[tid] = info["parent"]
+            if info is not None and info["parent"] != tid:
+                pid = info["parent"]
+                if pid in by_id:
+                    parent_of[tid] = pid
+                children_map.setdefault(pid, {})[tid.lower()] = {
+                    "conversation_id": tid.lower(),
+                    "path": p,
+                    **info,
+                }
+        for d in config_dirs:
+            for parent_id, child_id in _state_db_query(
+                d, "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges", ()
+            ):
+                if not isinstance(parent_id, str) or not isinstance(child_id, str):
+                    continue
+                pid = parent_id.lower()
+                cid = child_id.lower()
+                if pid == cid:
+                    continue
+                if cid in by_id and pid in by_id and cid not in parent_of:
+                    parent_of[cid] = pid
+                if cid not in children_map.get(pid, {}):
+                    cpath = by_id[cid][0] if cid in by_id else None
+                    cinfo = _spawn_info(_read_rollout_head(cpath)) if cpath else None
+                    children_map.setdefault(pid, {})[cid] = {
+                        "conversation_id": cid,
+                        "path": cpath,
+                        "parent": pid,
+                        "role": cinfo["role"] if cinfo else None,
+                        "depth": cinfo["depth"] if cinfo else 1,
+                    }
+
+    children_by_parent: Dict[str, List[Dict[str, Any]]] = {
+        pid: sorted(
+            cmap.values(),
+            key=lambda c: (_rollout_sort_key(c["path"]) if c["path"] else "", c["conversation_id"]),
+        )
+        for pid, cmap in children_map.items()
+    }
 
     def _root(tid: str) -> str:
         hops = 0
@@ -3029,6 +3183,7 @@ def _thread_families(
                 "root": root_root,
                 "files": [root_path],
                 "mtime": _mtime(root_path),
+                "children_by_parent": children_by_parent,
             }
         if tid != root:
             fam["files"].append(path)
@@ -4440,12 +4595,156 @@ def _leaderboard_headline(report: Mapping[str, Any]) -> Tuple[str, str, List[Map
     return _strip_control_chars(window.get("label") or "All Time"), ranked, entries
 
 
+def _format_age_compact(age_seconds: Optional[int]) -> str:
+    if age_seconds is None or age_seconds < 0:
+        return "now"
+    if age_seconds < 60:
+        return f"{age_seconds}s ago"
+    if age_seconds < 3600:
+        return f"{age_seconds // 60}m ago"
+    if age_seconds < 86400:
+        return f"{age_seconds // 3600}h ago"
+    return f"{age_seconds // 86400}d ago"
+
+
+def _unified_source_status_text(src: Mapping[str, Any]) -> str:
+    if src.get("available"):
+        if src.get("is_own"):
+            return "live"
+        ver = str(src.get("verified_at") or "")
+        hhmm = ver[11:16] + " UTC" if len(ver) >= 16 else ""
+        age = _format_age_compact(src.get("age_seconds"))
+        parts = f"as of {hhmm}, {age}" if hhmm else age
+        if src.get("stale"):
+            parts += " (stale)"
+        return parts
+    reason = str(src.get("reason") or "unreadable")
+    if reason == "missing":
+        return "not enabled / no data"
+    if reason == "incompatible":
+        skew = src.get("version_skew")
+        return "newer format — update plugin" if skew == "newer" else "older format — update peer"
+    if reason == "too_large":
+        return "skipped (too large)"
+    if reason == "timeout":
+        return "skipped (timed out)"
+    return "skipped (unreadable)"
+
+
+def _own_display_label(unified: Mapping[str, Any], default: str = "Codex") -> str:
+    for s in unified.get("sources") or []:
+        if s.get("is_own") and s.get("display_label"):
+            return str(s["display_label"])
+    return default
+
+
+def _unified_coverage_notes(report: Mapping[str, Any], unified: Mapping[str, Any]) -> List[str]:
+    cov = unified.get("coverage") or {}
+    notes: List[str] = []
+    active = int(cov.get("active_sources") or 0)
+    notes.append(f"{active} source{'s' if active != 1 else ''} active")
+    if cov.get("clipped_at_archived_before") and cov.get("archived_before_min"):
+        notes.append(f"window clipped at archived_before {cov['archived_before_min']}")
+    elif cov.get("has_archived_history") and cov.get("archived_before_min"):
+        notes.append(f"includes archived history before {cov['archived_before_min']}")
+    if report.get("index_refresh_pending"):
+        notes.append("local index refresh in progress")
+    exp = unified.get("export") or {}
+    if exp.get("error"):
+        notes.append(f"export error: {_strip_control_chars(exp['error'])}")
+    if exp.get("warning"):
+        notes.append(_strip_control_chars(exp["warning"]))
+    return notes
+
+
+def _show_weekly_section(report: Mapping[str, Any], unified: Mapping[str, Any]) -> bool:
+    weeks = unified.get("weekly_series") or []
+    if len(weeks) < 2:
+        return False
+    win = report.get("window") or {}
+    if str(win.get("mode") or "all").lower() != "all":
+        hrs = win.get("hours")
+        if isinstance(hrs, (int, float)) and hrs <= 168.0:
+            return False
+    return True
+
+
+def _format_unified_cost(totals: Mapping[str, Any], *, markdown: bool) -> str:
+    partial = int(totals.get("unpriced_calls") or 0) > 0
+    return format_cost_usd(
+        totals.get("cost_usd"),
+        partial=partial,
+        escape_dollar=markdown,
+        unknown="-",
+    )
+
+
 def format_leaderboard_markdown(report: Mapping[str, Any]) -> str:
-    """Render a cross-session leaderboard as Markdown."""
+    """Render a cross-session (or Unified) leaderboard as Markdown."""
     label, ranked, entries = _leaderboard_headline(report)
+    window = report.get("window") or {}
     totals = report.get("combined_totals") or _totals_from_models([])
     models = report.get("combined_models") or []
-    lines: List[str] = [
+    unified = report.get("unified") if report.get("scope") == "unified" else None
+
+    if isinstance(unified, Mapping):
+        u_totals = unified.get("combined_totals") or {}
+        u_act = unified.get("activity") or {}
+        eff_win = unified.get("effective_window") or {}
+        own_label = _own_display_label(unified)
+        is_bounded = str(window.get("mode") or "all").lower() != "all"
+
+        lines: List[str] = [
+            f"### Unified Token Usage ({_escape_markdown_cell(label)})",
+            "",
+            f"- **Combined Total Tokens**: **{int(u_totals.get('total_tokens') or 0):,}**",
+            f"- **Combined Estimated Cost (API-equiv.)**: {_format_unified_cost(u_totals, markdown=True)}",
+            f"- **Combined Sessions**: {int(u_totals.get('sessions') or 0):,} ({int(u_totals.get('calls') or 0):,} calls)",
+            f"- **Coverage**: {_escape_markdown_cell('; '.join(_unified_coverage_notes(report, unified)))}",
+        ]
+        if is_bounded and eff_win.get("start_utc") and eff_win.get("end_utc_exclusive"):
+            lines.append(
+                f"- **Effective Window (15m UTC)**: {_md_code(eff_win['start_utc'], in_table=False)} to "
+                f"{_md_code(eff_win['end_utc_exclusive'], in_table=False)}"
+            )
+        u_act_line = _format_activity_line(u_act, markdown=True)
+        if u_act_line:
+            lines.append(f"- **Activity (UTC)**: {u_act_line}")
+
+        lines.extend(["", "#### Breakdown by Source", "", "| Source | Tokens | Est. Cost | Sessions | Status |", "| --- | ---: | ---: | ---: | --- |"])
+        for src in unified.get("sources") or []:
+            dl = _escape_markdown_cell(src.get("display_label") or src.get("harness_label") or src.get("harness") or "")
+            st_txt = _escape_markdown_cell(_unified_source_status_text(src))
+            st_tot = src.get("totals")
+            if src.get("available") and isinstance(st_tot, Mapping):
+                lines.append(
+                    f"| {dl} | {int(st_tot.get('total_tokens') or 0):,} | "
+                    f"{_format_unified_cost(st_tot, markdown=True)} | "
+                    f"{int(st_tot.get('sessions') or 0):,} | {st_txt} |"
+                )
+            else:
+                lines.append(f"| {dl} | - | - | - | {st_txt} |")
+
+        if _show_weekly_section(report, unified):
+            lines.extend(["", "#### Last 8 ISO Weeks (UTC)", "", "| Week | Range (UTC) | Tokens | Est. Cost | Active Days |", "| --- | --- | ---: | ---: | ---: |"])
+            for w in unified.get("weekly_series") or []:
+                wk = _escape_markdown_cell(w.get("week") or "") + (" *" if w.get("partial") else "")
+                rng = _escape_markdown_cell(f"{w.get('start_date', '')}..{w.get('end_date', '')}")
+                lines.append(
+                    f"| {wk} | {rng} | {int(w.get('tokens') or 0):,} | "
+                    f"{_format_unified_cost(w, markdown=True)} | {int(w.get('active_days') or 0)} |"
+                )
+
+        sess_heading = f"#### {_escape_markdown_cell(own_label)} Top Sessions" + (" (exact window)" if is_bounded else "")
+        lines.extend(["", sess_heading, ""])
+        _append_leaderboard_markdown_table(lines, entries)
+        if models:
+            lines.extend(["", f"#### {_escape_markdown_cell(own_label)} Models Consumed", ""])
+            _append_markdown_model_table(lines, models, totals)
+        _append_markdown_quota(lines, report.get("quota"))
+        return "\n".join(lines)
+
+    lines = [
         f"### Token Usage Leaderboard ({_escape_markdown_cell(label)})",
         "",
         f"- **Ranked By**: {_escape_markdown_cell(ranked)}",
@@ -4453,6 +4752,8 @@ def format_leaderboard_markdown(report: Mapping[str, Any]) -> str:
         f"- **Estimated Cost (API-equiv.)**: {_format_cost_summary(totals, markdown=True)}",
         f"- **Total Model Calls**: {totals['calls']:,} ({totals['cache_hit_rate']:.1f}% cache hit)",
     ]
+    if report.get("index_refresh_pending"):
+        lines.append("- **Index Status**: local index refresh in progress (serving cached snapshot)")
     act_line = _format_activity_line(report.get("activity") or {}, markdown=True)
     if act_line:
         lines.append(f"- **Activity**: {act_line}")
@@ -4466,16 +4767,78 @@ def format_leaderboard_markdown(report: Mapping[str, Any]) -> str:
 
 
 def format_leaderboard_artifact(report: Mapping[str, Any]) -> str:
-    """Render a cross-session leaderboard as a Markdown dashboard."""
+    """Render a cross-session (or Unified) leaderboard as a Markdown dashboard."""
     label, ranked, entries = _leaderboard_headline(report)
+    window = report.get("window") or {}
     totals = report.get("combined_totals") or _totals_from_models([])
     models = report.get("combined_models") or []
+    unified = report.get("unified") if report.get("scope") == "unified" else None
+
+    if isinstance(unified, Mapping):
+        u_totals = unified.get("combined_totals") or {}
+        u_act = unified.get("activity") or {}
+        eff_win = unified.get("effective_window") or {}
+        own_label = _own_display_label(unified)
+        is_bounded = str(window.get("mode") or "all").lower() != "all"
+
+        lines: List[str] = [
+            f"# Unified Token Usage ({_escape_markdown_cell(label)})",
+            "",
+            "| Metric | Value |",
+            "| --- | --- |",
+            f"| **Window** | {_escape_markdown_cell(label)} |",
+            f"| **Combined Total Tokens** | **{int(u_totals.get('total_tokens') or 0):,}** |",
+            f"| **Combined Estimated Cost** | {_format_unified_cost(u_totals, markdown=True)} |",
+            f"| **Combined Sessions** | {int(u_totals.get('sessions') or 0):,} ({int(u_totals.get('calls') or 0):,} calls) |",
+            f"| **Coverage** | {_escape_markdown_cell('; '.join(_unified_coverage_notes(report, unified)))} |",
+        ]
+        if is_bounded and eff_win.get("start_utc") and eff_win.get("end_utc_exclusive"):
+            lines.append(
+                f"| **Effective Window (15m UTC)** | {_md_code(eff_win['start_utc'])} to {_md_code(eff_win['end_utc_exclusive'])} |"
+            )
+        u_act_line = _format_activity_line(u_act, markdown=True)
+        if u_act_line:
+            lines.append(f"| **Activity (UTC)** | {u_act_line} |")
+
+        lines.extend(["", "## Breakdown by Source", "", "| Source | Tokens | Est. Cost | Sessions | Status |", "| --- | ---: | ---: | ---: | --- |"])
+        for src in unified.get("sources") or []:
+            dl = _escape_markdown_cell(src.get("display_label") or src.get("harness_label") or src.get("harness") or "")
+            st_txt = _escape_markdown_cell(_unified_source_status_text(src))
+            st_tot = src.get("totals")
+            if src.get("available") and isinstance(st_tot, Mapping):
+                lines.append(
+                    f"| {dl} | {int(st_tot.get('total_tokens') or 0):,} | "
+                    f"{_format_unified_cost(st_tot, markdown=True)} | "
+                    f"{int(st_tot.get('sessions') or 0):,} | {st_txt} |"
+                )
+            else:
+                lines.append(f"| {dl} | - | - | - | {st_txt} |")
+
+        if _show_weekly_section(report, unified):
+            lines.extend(["", "## Last 8 ISO Weeks (UTC)", "", "| Week | Range (UTC) | Tokens | Est. Cost | Active Days |", "| --- | --- | ---: | ---: | ---: |"])
+            for w in unified.get("weekly_series") or []:
+                wk = _escape_markdown_cell(w.get("week") or "") + (" *" if w.get("partial") else "")
+                rng = _escape_markdown_cell(f"{w.get('start_date', '')}..{w.get('end_date', '')}")
+                lines.append(
+                    f"| {wk} | {rng} | {int(w.get('tokens') or 0):,} | "
+                    f"{_format_unified_cost(w, markdown=True)} | {int(w.get('active_days') or 0)} |"
+                )
+
+        sess_heading = f"## {_escape_markdown_cell(own_label)} Top Sessions" + (" (exact window)" if is_bounded else "")
+        lines.extend(["", sess_heading, ""])
+        _append_leaderboard_markdown_table(lines, entries)
+        if models:
+            lines.extend(["", f"## {_escape_markdown_cell(own_label)} Models Consumed", ""])
+            _append_markdown_model_table(lines, models, totals)
+        _append_artifact_quota(lines, report.get("quota"))
+        return "\n".join(lines)
+
     compact_breakdown = (
         f"in {format_compact_tokens(totals['input_tokens'])}"
         f" · cache {format_compact_tokens(totals['cache_read_tokens'])}"
         f" · out {format_compact_tokens(totals['output_tokens'])}"
     )
-    lines: List[str] = [
+    lines = [
         f"# Token Usage Leaderboard ({_escape_markdown_cell(label)})",
         "",
         "| Metric | Value |",
@@ -4485,6 +4848,8 @@ def format_leaderboard_artifact(report: Mapping[str, Any]) -> str:
         f"| **Estimated Cost** | {_format_cost_summary(totals, markdown=True)} |",
         f"| **Total Model Calls** | {totals['calls']:,} ({totals['cache_hit_rate']:.1f}% cache hit) |",
     ]
+    if report.get("index_refresh_pending"):
+        lines.append("| **Index Status** | Local index refresh in progress (cached snapshot) |")
     act_line = _format_activity_line(report.get("activity") or {}, markdown=True)
     if act_line:
         lines.append(f"| **Activity** | {act_line} |")
@@ -4498,20 +4863,80 @@ def format_leaderboard_artifact(report: Mapping[str, Any]) -> str:
 
 
 def format_leaderboard_text(report: Mapping[str, Any]) -> str:
-    """Render a cross-session leaderboard as aligned plain text."""
+    """Render a cross-session (or Unified) leaderboard as aligned plain text."""
     label, ranked, entries = _leaderboard_headline(report)
+    window = report.get("window") or {}
     totals = report.get("combined_totals") or _totals_from_models([])
     models = report.get("combined_models") or []
-    lines: List[str] = [
-        f"Token Usage Leaderboard ({label})",
-        f"Ranked By       : {ranked}",
-        f"Grand Total     : {totals['total_tokens']:,} tokens ({totals['calls']:,} calls)",
-        f"Estimated Cost  : {_format_cost_summary(totals, markdown=False)}",
-    ]
-    act_line = _format_activity_line(report.get("activity") or {}, markdown=False)
-    if act_line:
-        lines.append(f"Activity        : {act_line}")
-    lines.append("")
+    unified = report.get("unified") if report.get("scope") == "unified" else None
+    is_bounded = str(window.get("mode") or "all").lower() != "all"
+
+    lines: List[str] = []
+    own_label = _own_display_label(unified) if isinstance(unified, Mapping) else "Codex"
+    if isinstance(unified, Mapping):
+        u_totals = unified.get("combined_totals") or {}
+        u_act = unified.get("activity") or {}
+        eff_win = unified.get("effective_window") or {}
+        lines.extend([
+            f"Unified Token Usage ({label})",
+            f"Combined Total  : {int(u_totals.get('total_tokens') or 0):,} tokens "
+            f"({int(u_totals.get('calls') or 0):,} calls, {int(u_totals.get('sessions') or 0):,} sessions)",
+            f"Estimated Cost  : {_format_unified_cost(u_totals, markdown=False)}",
+            f"Coverage        : {'; '.join(_unified_coverage_notes(report, unified))}",
+        ])
+        if is_bounded and eff_win.get("start_utc") and eff_win.get("end_utc_exclusive"):
+            lines.append(f"Effective (15m) : {eff_win['start_utc']} to {eff_win['end_utc_exclusive']}")
+        u_act_line = _format_activity_line(u_act, markdown=False)
+        if u_act_line:
+            lines.append(f"Activity (UTC)  : {u_act_line}")
+        lines.extend(["", "Breakdown by Source"])
+        s_headers = ["Source", "Tokens", "Est. Cost", "Sessions", "Status"]
+        s_rows: List[List[str]] = []
+        for src in unified.get("sources") or []:
+            dl = _strip_control_chars(src.get("display_label") or src.get("harness_label") or src.get("harness") or "")
+            st_txt = _strip_control_chars(_unified_source_status_text(src))
+            st_tot = src.get("totals")
+            if src.get("available") and isinstance(st_tot, Mapping):
+                s_rows.append([
+                    dl,
+                    f"{int(st_tot.get('total_tokens') or 0):,}",
+                    _format_unified_cost(st_tot, markdown=False),
+                    f"{int(st_tot.get('sessions') or 0):,}",
+                    st_txt,
+                ])
+            else:
+                s_rows.append([dl, "-", "-", "-", st_txt])
+        if s_rows:
+            sw = [max(len(s_headers[i]), *(len(r[i]) for r in s_rows)) for i in range(len(s_headers))]
+            lines.append("  ".join([s_headers[0].ljust(sw[0]), s_headers[1].rjust(sw[1]), s_headers[2].rjust(sw[2]), s_headers[3].rjust(sw[3]), s_headers[4].ljust(sw[4])]))
+            lines.append("  ".join("-" * w for w in sw))
+            for r in s_rows:
+                lines.append("  ".join([r[0].ljust(sw[0]), r[1].rjust(sw[1]), r[2].rjust(sw[2]), r[3].rjust(sw[3]), r[4].ljust(sw[4])]))
+
+        if _show_weekly_section(report, unified):
+            lines.extend(["", "Last 8 ISO Weeks (UTC)"])
+            for w in unified.get("weekly_series") or []:
+                wk = _strip_control_chars(w.get("week") or "") + ("*" if w.get("partial") else " ")
+                lines.append(
+                    f"  {wk} ({w.get('start_date', '')}..{w.get('end_date', '')}): "
+                    f"{int(w.get('tokens') or 0):>12,} tokens  {_format_unified_cost(w, markdown=False):>9}  "
+                    f"{int(w.get('active_days') or 0)}d"
+                )
+        lines.extend(["", f"{_strip_control_chars(own_label)} Top Sessions" + (" (exact window)" if is_bounded else "")])
+    else:
+        lines.extend([
+            f"Token Usage Leaderboard ({label})",
+            f"Ranked By       : {ranked}",
+            f"Grand Total     : {totals['total_tokens']:,} tokens ({totals['calls']:,} calls)",
+            f"Estimated Cost  : {_format_cost_summary(totals, markdown=False)}",
+        ])
+        if report.get("index_refresh_pending"):
+            lines.append("Index Status    : local index refresh in progress (serving cached snapshot)")
+        act_line = _format_activity_line(report.get("activity") or {}, markdown=False)
+        if act_line:
+            lines.append(f"Activity        : {act_line}")
+        lines.append("")
+
     if not entries:
         lines.append("No conversations with model usage found in this window.")
     else:
@@ -4533,7 +4958,12 @@ def format_leaderboard_text(report: Mapping[str, Any]) -> str:
             lines.extend(["", _MISSING_NOTE])
         lines.extend(["", _TITLE_NOTE])
     if models:
-        lines.extend(["", "Combined Models Consumed"])
+        mod_title = (
+            f"{_strip_control_chars(own_label)} Models Consumed"
+            if isinstance(unified, Mapping)
+            else "Combined Models Consumed"
+        )
+        lines.extend(["", mod_title])
         _append_text_model_table(lines, models, totals)
     _append_text_quota(lines, report.get("quota"))
     return "\n".join(lines)
@@ -4549,7 +4979,12 @@ def format_html(report: Mapping[str, Any]) -> str:
     override = os.environ.get("TOKEN_USAGE_APP_HTML")
     html_path = Path(override).expanduser() if override else DEFAULT_APP_HTML_PATH
     page = html_path.read_text(encoding="utf-8")
-    data = json.dumps(report, separators=(",", ":")).replace("<", "\\u003c")
+    data = (
+        json.dumps(report, separators=(",", ":"), allow_nan=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
     marker = "<script>"
     if marker not in page:
         raise ValueError(f"No <script> found in {html_path}")
@@ -4844,7 +5279,7 @@ def pin_conversation(
             "Cross-session queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY "
             f"and {SESSION_ID_ENV_VARS[0]} is not set."
         )
-    if transcript_path:
+    if transcript_path is not None:
         raise ValueError("Explicit transcript_path is disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY.")
     if conversation_id and conversation_id.strip().lower() != pinned.lower():
         raise ValueError(
@@ -5004,6 +5439,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Build the leaderboard without reading or writing the on-disk history index.",
     )
     parser.add_argument(
+        "--unified",
+        action="store_true",
+        help="With --leaderboard, combine opted-in local profiles and harnesses (read-only).",
+    )
+    parser.add_argument(
         "--show-prefs",
         action="store_true",
         help="Show plugin preferences and whether the status line is installed.",
@@ -5044,15 +5484,17 @@ def _is_within(path: str, root: str) -> bool:
 
 
 def _is_plugin_state(path: str, env: Optional[Mapping[str, str]] = None) -> bool:
-    """Return True for the preferences or update status file.
-
-    Environment overrides can place either one in the reports directory. The
-    file system may ignore case, so compare without it.
-    """
-    import preferences
+    """Return True for preferences, host.json, history index, or update status files."""
+    import history_index
     import self_update
 
-    for state in (preferences.get_preferences_path(env=env), self_update.status_path("codex", env)):
+    hc_env = preferences.host_config_env(env=env)
+    for state in (
+        preferences.get_preferences_path(env=env),
+        preferences.get_host_config_path(env=env),
+        history_index.get_index_db_path(env=env),
+        self_update.status_path("codex", hc_env),
+    ):
         if os.path.realpath(state).casefold() == path.casefold():
             return True
         try:
@@ -5113,7 +5555,7 @@ def _emit(rendered: str, output: Optional[str]) -> int:
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    except OSError as exc:
+    except (OSError, history_index.sqlite3.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     print(path)
@@ -5125,7 +5567,10 @@ def _print_prefs(prefs: Mapping[str, Any], as_json: bool) -> None:
         print(json.dumps(prefs, indent=2))
         return
     print(f"Preferences file : {prefs['prefs_path']}")
+    if prefs.get("prefs_warning"):
+        print(f"prefs warning    : {_strip_control_chars(prefs['prefs_warning'])}")
     print(f"statusline       : {prefs['statusline']}")
+    print(f"prompt_titles    : {prefs['prompt_titles']}")
     print(
         f"config.toml      : {prefs['statusline_settings_path']} "
         f"(installed={prefs['statusline_enabled_on_disk']}, writable={prefs['statusline_writable']})"
@@ -5133,6 +5578,23 @@ def _print_prefs(prefs: Mapping[str, Any], as_json: bool) -> None:
     current = prefs.get("statusline_command_on_disk")
     if current and not prefs.get("statusline_enabled_on_disk"):
         print(f"other provider   : {_strip_control_chars(current)}")
+    u_note = " (disabled by TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP)" if prefs.get("unified_rollup_disabled_by_env") else ""
+    print(f"unified_rollup   : {prefs.get('unified_rollup', False)}{u_note}")
+    if prefs.get("profile_label"):
+        print(f"profile_label    : {_strip_control_chars(prefs['profile_label'])}")
+    if prefs.get("rollup_dir"):
+        print(f"rollup_dir       : {prefs['rollup_dir']}")
+    if prefs.get("rollup_dir_warning"):
+        print(f"rollup warning   : {_strip_control_chars(prefs['rollup_dir_warning'])}")
+    hc = prefs.get("host_config") or {}
+    if hc.get("exists") or hc.get("warning"):
+        ov = hc.get("overrides") or {}
+        print(f"host.json        : {hc.get('path')} (overrides={list(sorted(ov.keys()))})")
+        if hc.get("warning"):
+            print(f"host.json warn   : {_strip_control_chars(hc['warning'])}")
+    admin_cmds = prefs.get("admin_commands") or {}
+    if admin_cmds.get("base"):
+        print(f"Admin CLI        : {admin_cmds['base']}")
     if prefs.get("writes_disabled"):
         print("writes           : disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE")
 
@@ -5166,7 +5628,7 @@ def _run_preferences(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    except OSError as exc:
+    except (OSError, history_index.sqlite3.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     sync = result.get("statusline_sync") or {}
@@ -5228,11 +5690,13 @@ def _run_leaderboard(args: argparse.Namespace) -> int:
             include_quota=not args.no_quota,
             pricing_file=args.pricing_file,
             use_cache=not args.no_cache,
+            scope="unified" if args.unified else "harness",
+            allow_export=False,
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    except OSError as exc:
+    except (OSError, history_index.sqlite3.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     rendered = {
@@ -5328,6 +5792,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             "--leaderboard, --all, --hours, --statusline-stdin or --format statusline.",
             file=sys.stderr,
         )
+        return 2
+
+    if args.unified and not args.leaderboard:
+        print("Error: --unified requires --leaderboard.", file=sys.stderr)
         return 2
 
     if args.leaderboard:

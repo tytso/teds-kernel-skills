@@ -48,6 +48,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -64,6 +65,13 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import grp
+    import pwd
+except ImportError:  # pragma: no cover - Windows
+    grp = None  # type: ignore[assignment]
+    pwd = None  # type: ignore[assignment]
 
 PLUGIN_NAME = "token-usage"
 DEFAULT_REF = "main"
@@ -92,6 +100,7 @@ HOSTS: Dict[str, Dict[str, Any]] = {
         "manifest": "plugin.json",
         "cli": "agy",
         "cli_env": ("AGY_BIN",),
+        "data_env": ("PLUGIN_DATA",),
         "data_subdir": (".gemini", "config", "token-usage-update"),
         "restart_hint": "Restart token-usage_token-usage-mcp (or Antigravity) when it finishes.",
     },
@@ -166,6 +175,13 @@ def self_update_disabled(env: Optional[Mapping[str, str]] = None) -> bool:
     return bool(raw) and raw.lower() not in ("0", "false", "no", "off")
 
 
+def self_update_disabled_reason(env: Optional[Mapping[str, str]] = None) -> str:
+    environ = _env(env)
+    if _env_str(environ, "_TOKEN_USAGE_HOST_DISABLE_SELF_UPDATE"):
+        return "Self-update is disabled by host.json (disable_self_update)."
+    return "Self-update is disabled by TOKEN_USAGE_DISABLE_SELF_UPDATE."
+
+
 def normalize_repo(raw: str) -> str:
     """Normalize and validate a GitHub 'owner/repo' string."""
     repo = raw.strip()
@@ -209,17 +225,55 @@ def update_source(host: str, env: Optional[Mapping[str, str]] = None) -> Tuple[s
     return repo, ref
 
 
+def _has_unsafe_path_chars(raw: str) -> bool:
+    if not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return True
+    if len(raw) >= 2 and raw[0] in ("\\", "/") and raw[1] in ("\\", "/"):
+        return True
+    if ":" in raw:
+        if not (len(raw) >= 3 and raw[0].isalpha() and raw[1] == ":" and raw[2] in ("\\", "/") and ":" not in raw[2:]):
+            return True
+    return False
+
+
+def _is_strict_abs_path(raw: str) -> bool:
+    if not raw or _has_unsafe_path_chars(raw):
+        return False
+    if os.name == "nt":
+        return len(raw) >= 3 and raw[0].isalpha() and raw[1] == ":" and raw[2] in ("\\", "/")
+    return raw.startswith("/")
+
+
+def _validated_dir_path(raw: Optional[str], env: Mapping[str, str]) -> Optional[Path]:
+    if not raw or "${" in raw or _has_unsafe_path_chars(raw):
+        return None
+    if raw == "~":
+        expanded = str(_home(env))
+    elif raw.startswith("~/") or raw.startswith("~\\"):
+        rest = raw[2:]
+        if rest.startswith(("/", "\\")):
+            return None
+        expanded = os.path.join(str(_home(env)), rest)
+    elif raw.startswith("~"):
+        return None
+    else:
+        expanded = raw
+    if not _is_strict_abs_path(expanded):
+        return None
+    return Path(expanded)
+
+
 def state_dir(host: str, env: Optional[Mapping[str, str]] = None) -> Path:
     environ = _env(env)
-    explicit = _env_str(environ, "TOKEN_USAGE_UPDATE_STATE_DIR")
-    if explicit:
-        return Path(explicit).expanduser()
+    explicit = _validated_dir_path(_env_str(environ, "TOKEN_USAGE_UPDATE_STATE_DIR"), environ)
+    if explicit is not None:
+        return explicit
     cfg = _host_config(host)
     for key in cfg.get("data_env", ()):
-        val = _env_str(environ, key)
-        # An unexpanded "${PLUGIN_DATA}" means the host did not substitute it.
-        if val and "${" not in val:
-            return Path(val).expanduser() / "update"
+        # An unexpanded "${PLUGIN_DATA}" or relative/unsafe path is rejected.
+        data_path = _validated_dir_path(_env_str(environ, key), environ)
+        if data_path is not None:
+            return data_path / "update"
     return _home(environ).joinpath(*cfg["data_subdir"])
 
 
@@ -227,17 +281,129 @@ def status_path(host: str, env: Optional[Mapping[str, str]] = None) -> Path:
     return state_dir(host, env) / "status.json"
 
 
-def find_cli(host: str, env: Optional[Mapping[str, str]] = None) -> Optional[str]:
-    """Locate the host's plugin CLI (agy / claude / codex)."""
+def _is_single_user_private_group(gid: int) -> bool:
+    if not hasattr(os, "getuid") or pwd is None or grp is None:
+        return False
+    if gid != os.getgid():
+        return False
+    try:
+        pw = pwd.getpwuid(os.getuid())
+        gr = grp.getgrgid(gid)
+    except KeyError:
+        return False
+    if gr.gr_name != pw.pw_name:
+        return False
+    return all(member == pw.pw_name for member in gr.gr_mem)
+
+
+def _is_safe_cli_mode(st: os.stat_result) -> bool:
+    if not hasattr(os, "getuid"):
+        return True
+    mode = st.st_mode
+    if (mode & 0o002) != 0:
+        return False
+    if (mode & 0o020) == 0:
+        return True
+    if st.st_uid == os.getuid() and _is_single_user_private_group(st.st_gid):
+        return True
+    if sys.platform == "darwin" and grp is not None:
+        try:
+            if grp.getgrgid(st.st_gid).gr_name in ("admin", "wheel"):
+                return True
+        except KeyError:
+            pass
+    return False
+
+
+def _trusted_binary_uids() -> set:
+    if not hasattr(os, "getuid"):
+        return {0}
+    uids = {os.getuid(), 0}
+    if sys.platform.startswith("linux"):
+        try:
+            uid_map = Path("/proc/self/uid_map").read_text(encoding="ascii")
+            root_mapped = any(
+                int(parts[1]) <= 0 < int(parts[1]) + int(parts[2])
+                for parts in (line.split() for line in uid_map.splitlines())
+                if len(parts) == 3
+            )
+            if not root_mapped:
+                overflow = 65534
+                try:
+                    overflow = int(Path("/proc/sys/kernel/overflowuid").read_text(encoding="ascii").strip())
+                except (OSError, ValueError):
+                    pass
+                uids.add(overflow)
+        except (OSError, ValueError):
+            pass
+    return uids
+
+
+def _validate_cli_binary_with_reason(raw: str) -> Tuple[Optional[str], Optional[str]]:
+    """Validate that a CLI binary path is an absolute, safe, regular executable.
+
+    Preserves `raw` (so multi-call shims like Volta/asdf/mise keep argv[0]),
+    allows user/root symlinks and Windows AppExecLink/Scoop shims, and permits
+    Linux UPG 0775 and macOS Homebrew admin/wheel binaries while rejecting
+    UNC paths, world-writable targets/parents, and untrusted owners.
+    """
+    if not isinstance(raw, str) or not raw or len(raw) > 1024:
+        return None, "invalid path"
+    if _has_unsafe_path_chars(raw):
+        return None, "unsafe path characters or UNC path"
+    if not _is_strict_abs_path(raw):
+        return None, "not an absolute path"
+    try:
+        resolved = os.path.realpath(raw)
+        if _has_unsafe_path_chars(resolved):
+            return None, "resolves to an unsafe or UNC path"
+        st = os.stat(resolved)
+    except OSError:
+        return None, "cannot stat binary"
+    if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
+        return None, "not an executable regular file"
+    if hasattr(os, "getuid"):
+        if st.st_uid not in _trusted_binary_uids():
+            return None, "owned by an untrusted user"
+        if not _is_safe_cli_mode(st):
+            return None, "unsafe permissions (group- or world-writable)"
+        for parent_dir in {os.path.dirname(os.path.abspath(raw)), os.path.dirname(resolved)}:
+            if not parent_dir:
+                continue
+            try:
+                pst = os.stat(parent_dir)
+            except OSError:
+                return None, "cannot stat parent directory"
+            if (pst.st_mode & 0o002) != 0 and not (pst.st_mode & stat.S_ISVTX):
+                return None, f"parent directory {parent_dir} is world-writable"
+    return raw, None
+
+
+def _validate_cli_binary(raw: str) -> Optional[str]:
+    """Validate that a CLI binary path is an absolute, safe, regular executable."""
+    validated, _reason = _validate_cli_binary_with_reason(raw)
+    return validated
+
+
+def _find_cli_with_reason(host: str, env: Optional[Mapping[str, str]] = None) -> Tuple[Optional[str], Optional[str]]:
+    """Locate the host's plugin CLI, returning (cli_path, rejection_diagnostic)."""
     environ = _env(env)
     cfg = _host_config(host)
+    rejected: Optional[str] = None
     for key in cfg["cli_env"]:
         explicit = _env_str(environ, key)
         if explicit:
-            return explicit
+            validated, reason = _validate_cli_binary_with_reason(explicit)
+            if validated:
+                return validated, None
+            # Explicit override was invalid/untrusted; do not silently run it.
+            return None, f"The `{cfg['cli']}` CLI at {explicit} (from {key}) was rejected ({reason})."
     found = shutil.which(cfg["cli"], path=environ.get("PATH"))
     if found:
-        return found
+        validated, reason = _validate_cli_binary_with_reason(found)
+        if validated:
+            return validated, None
+        rejected = f"The `{cfg['cli']}` CLI was found at {found} but rejected ({reason})."
     home = _home(environ)
     for candidate in (
         home / ".local" / "bin" / cfg["cli"],
@@ -246,8 +412,18 @@ def find_cli(host: str, env: Optional[Mapping[str, str]] = None) -> Optional[str
         Path("/usr/local/bin") / cfg["cli"],
     ):
         if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
+            validated, reason = _validate_cli_binary_with_reason(str(candidate))
+            if validated:
+                return validated, None
+            if rejected is None:
+                rejected = f"The `{cfg['cli']}` CLI was found at {candidate} but rejected ({reason})."
+    return None, rejected
+
+
+def find_cli(host: str, env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Locate the host's plugin CLI (agy / claude / codex)."""
+    cli, _reason = _find_cli_with_reason(host, env)
+    return cli
 
 
 def parse_version(value: Any) -> Optional[Tuple[Tuple[int, ...], int]]:
@@ -408,9 +584,13 @@ def managed_install(
     """
     environ = _env(env)
     cfg = _host_config(host)
-    cli = find_cli(host, environ)
+    cli, cli_reason = _find_cli_with_reason(host, environ)
     if not cli:
-        return False, f"The `{cfg['cli']}` CLI was not found on PATH (set {cfg['cli_env'][0]}).", {}
+        return (
+            False,
+            cli_reason or f"The `{cfg['cli']}` CLI was not found on PATH (set {cfg['cli_env'][0]}).",
+            {},
+        )
     root = Path(plugin_root).resolve()
 
     if host == "codex":
@@ -550,7 +730,7 @@ def check_for_update(
 
     if self_update_disabled(environ):
         result["can_update"] = False
-        result["cannot_update_reason"] = "Self-update is disabled by TOKEN_USAGE_DISABLE_SELF_UPDATE."
+        result["cannot_update_reason"] = self_update_disabled_reason(environ)
     else:
         ok, reason, _details = managed_install(host, root, environ, runner=runner)
         result["can_update"] = ok
@@ -587,7 +767,7 @@ def start_update(
     cfg = _host_config(host)
     root = Path(plugin_root).resolve()
     if self_update_disabled(environ):
-        return {"started": False, "error": "Self-update is disabled by TOKEN_USAGE_DISABLE_SELF_UPDATE."}
+        return {"started": False, "error": self_update_disabled_reason(environ)}
 
     try:
         repo, ref = update_source(host, environ)
@@ -660,7 +840,7 @@ def start_update(
         if details.get("scope"):
             cmd += ["--scope", str(details["scope"])]
 
-        child_env = dict(environ)
+        child_env = {k: v for k, v in environ.items() if not k.startswith("_TOKEN_USAGE_")}
         log_fh = open(log_path, "a", encoding="utf-8")  # noqa: SIM115 - handed to the child
         try:
             log_fh.write(f"\n=== {_now_iso()} update {host} from {repo}@{ref} ===\n")

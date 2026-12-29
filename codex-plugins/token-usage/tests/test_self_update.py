@@ -270,6 +270,84 @@ class TestCheckForUpdate(SelfUpdateTestBase):
         self.assertFalse(ok)
         self.assertIn("not found", reason)
 
+    def test_find_cli_rejects_relative_and_world_writable_binaries(self) -> None:
+        self.assertIsNone(self_update.find_cli(HOST, env={"HOME": str(self.home), "PATH": "/nonexistent", "AGY_BIN": "relative/agy"}))
+        if hasattr(os, "getuid"):
+            bad_bin = Path(self.tmp.name) / "world_writable_agy"
+            bad_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(bad_bin, 0o777)
+            self.assertIsNone(
+                self_update.find_cli(HOST, env={"HOME": str(self.home), "PATH": "/nonexistent", "AGY_BIN": str(bad_bin)})
+            )
+
+    @unittest.skipUnless(hasattr(os, "getuid"), "POSIX only")
+    def test_find_cli_upg_0775_symlinks_uid_map_and_windows_unc(self) -> None:
+        upg_bin = Path(self.tmp.name) / "upg_agy"
+        upg_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(upg_bin, 0o775)
+        shim_link = Path(self.tmp.name) / "shim_agy"
+        shim_link.symlink_to(upg_bin)
+
+        gid = os.lstat(upg_bin).st_gid
+        pw_rec = mock.MagicMock(pw_name="alice", pw_gid=gid)
+        grp_upg = mock.MagicMock(gr_name="alice", gr_mem=[])
+        grp_shared = mock.MagicMock(gr_name="shared", gr_mem=["bob"])
+        grp_admin = mock.MagicMock(gr_name="admin", gr_mem=["alice", "bob"])
+
+        # UPG 0775 binary accepted; symlink preserves raw path (for Volta/asdf/Homebrew shims).
+        with mock.patch.object(self_update, "pwd") as m_pwd, mock.patch.object(self_update, "grp") as m_grp:
+            m_pwd.getpwuid.return_value = pw_rec
+            m_grp.getgrgid.return_value = grp_upg
+            self.assertEqual(
+                self_update.find_cli(HOST, env={"HOME": str(self.home), "PATH": "/nonexistent", "AGY_BIN": str(upg_bin)}),
+                str(upg_bin),
+            )
+            self.assertEqual(
+                self_update.find_cli(HOST, env={"HOME": str(self.home), "PATH": "/nonexistent", "AGY_BIN": str(shim_link)}),
+                str(shim_link),
+            )
+            # Non-UPG multi-member group 0775 rejected on Linux.
+            m_grp.getgrgid.return_value = grp_shared
+            with mock.patch.object(self_update.sys, "platform", "linux"):
+                self.assertIsNone(
+                    self_update.find_cli(HOST, env={"HOME": str(self.home), "PATH": "/nonexistent", "AGY_BIN": str(upg_bin)})
+                )
+            # macOS Homebrew admin group 0775 accepted.
+            m_grp.getgrgid.return_value = grp_admin
+            with mock.patch.object(self_update.sys, "platform", "darwin"):
+                self.assertEqual(
+                    self_update.find_cli(HOST, env={"HOME": str(self.home), "PATH": "/nonexistent", "AGY_BIN": str(upg_bin)}),
+                    str(upg_bin),
+                )
+
+        # /proc/self/uid_map uses host_start (parts[1]), not ns_start (parts[0]).
+        with mock.patch.object(self_update.Path, "read_text", return_value="         0       1000          1\n"):
+            self.assertIn(65534, self_update._trusted_binary_uids())
+        with mock.patch.object(self_update.Path, "read_text", return_value="         0          0 4294967295\n"):
+            self.assertNotIn(65534, self_update._trusted_binary_uids())
+
+        # Windows UNC paths rejected.
+        with mock.patch.object(self_update.os, "name", "nt"):
+            for unc in ("\\\\attacker\\share\\agy.exe", "//attacker/share/agy.exe"):
+                res, reason = self_update._validate_cli_binary_with_reason(unc)
+                self.assertIsNone(res, unc)
+                self.assertTrue(reason, unc)
+
+    def test_state_dir_rejects_unsafe_env_and_disabled_reason(self) -> None:
+        fallback = self.home / ".gemini" / "config" / "token-usage-update"
+        for bad in ("relative/dir", "${PLUGIN_DATA}/update", "/tmp/bad\ndir", "/tmp/bad\x00dir"):
+            self.assertEqual(
+                self_update.state_dir("agy", {"HOME": str(self.home), "TOKEN_USAGE_UPDATE_STATE_DIR": bad}),
+                fallback,
+                bad,
+            )
+        self.assertIn("host.json", self_update.self_update_disabled_reason({"TOKEN_USAGE_DISABLE_SELF_UPDATE": "1", "_TOKEN_USAGE_HOST_DISABLE_SELF_UPDATE": "1"}))
+        self.assertIn("TOKEN_USAGE_DISABLE_SELF_UPDATE", self_update.self_update_disabled_reason({"TOKEN_USAGE_DISABLE_SELF_UPDATE": "1"}))
+
+    def test_agy_state_dir_uses_plugin_data(self) -> None:
+        env = {"HOME": "/h", "PLUGIN_DATA": "/data/agy-alt"}
+        self.assertEqual(self_update.state_dir("agy", env), Path("/data/agy-alt/update"))
+
     def test_invalid_repo_env_reported_cleanly(self) -> None:
         env = dict(self.env, TOKEN_USAGE_UPDATE_REPO="not/a/valid/repo")
         report = self_update.check_for_update(HOST, self.root, env=env, fetch=self.fetch_manifest(), runner=FakeRunner(self.listed))
@@ -948,8 +1026,10 @@ class TestSharedModule(unittest.TestCase):
     SHARED_FILES = (
         "scripts/self_update.py",
         "scripts/cost_attribution.py",
+        "scripts/unified_rollup.py",
         "tests/test_cost_attribution.py",
         "tests/test_self_update.py",
+        "tests/test_unified_rollup.py",
     )
 
     def test_variants_share_files(self) -> None:

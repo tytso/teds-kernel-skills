@@ -33,10 +33,58 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 1
 
 variants="agy-plugins/token-usage claude-plugins/token-usage codex-plugins/token-usage"
-shared_files="scripts/self_update.py scripts/cost_attribution.py tests/test_self_update.py tests/test_cost_attribution.py"
+shared_files="scripts/self_update.py scripts/cost_attribution.py scripts/unified_rollup.py tests/test_self_update.py tests/test_cost_attribution.py tests/test_unified_rollup.py"
 
 logdir=$(mktemp -d "${TMPDIR:-/tmp}/run-all-tests.XXXXXX")
+rollup_tmp="$logdir/rollups"
+test_home="$logdir/home"
+mkdir -p "$rollup_tmp" "$test_home"
+chmod 700 "$rollup_tmp" "$test_home"
 trap 'rm -rf "$logdir"' EXIT
+
+real_home="$HOME"
+
+# Snapshot the user's real default rollup directory before running any tests
+# so we can assert no test ever writes outside the isolated temporary rollup dir.
+if [ "$(uname -s)" = "Darwin" ]; then
+    real_rollup_dir="$real_home/Library/Application Support/token-usage/rollups"
+elif [ -n "${XDG_DATA_HOME:-}" ] && [ "${XDG_DATA_HOME#/}" != "$XDG_DATA_HOME" ]; then
+    real_rollup_dir="$XDG_DATA_HOME/token-usage/rollups"
+else
+    real_rollup_dir="$real_home/.local/share/token-usage/rollups"
+fi
+
+snapshot_rollup_dir() {
+    python3 -c '
+import os, sys
+d = sys.argv[1]
+try:
+    root_st = os.lstat(d)
+except FileNotFoundError:
+    print("MISSING")
+    sys.exit(0)
+except OSError:
+    print(("DIR_ERR", -1, -1, -1, -1))
+    sys.exit(0)
+print(("DIR", root_st.st_mode, root_st.st_ino, root_st.st_size, root_st.st_mtime_ns))
+entries = []
+for root, dirs, files in os.walk(d):
+    dirs.sort()
+    files.sort()
+    for name in dirs + files:
+        p = os.path.join(root, name)
+        try:
+            st = os.lstat(p)
+            entries.append((os.path.relpath(p, d), st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            entries.append((os.path.relpath(p, d), -1, -1, -1, -1))
+for e in entries:
+    print(e)
+' "$real_rollup_dir"
+}
+
+canary_before=$(snapshot_rollup_dir)
+export TOKEN_USAGE_ROLLUP_DIR="$rollup_tmp"
 
 failed=()
 skipped_steps=()
@@ -75,11 +123,28 @@ else
     exit 1
 fi
 
-run_step "model catalog sync check" python3 scripts/sync_model_catalog.py --check
-run_step "repository script tests" python3 -m unittest discover -v -s scripts/tests
+# Isolate HOME and profile env vars for Python unit tests so no test can
+# read or pollute the user's real $HOME (even if a test omits mocking HOME).
+run_isolated_py() {
+    env \
+        -u XDG_DATA_HOME \
+        -u PLUGIN_DATA \
+        -u CLAUDE_PLUGIN_DATA \
+        -u CLAUDE_CONFIG_DIR \
+        -u CODEX_HOME \
+        -u ANTIGRAVITY_APP_DATA_DIR \
+        -u TOKEN_USAGE_INDEX_DB \
+        -u TOKEN_USAGE_PREFS_FILE \
+        HOME="$test_home" \
+        TOKEN_USAGE_ROLLUP_DIR="$rollup_tmp" \
+        "$@"
+}
+
+run_step "model catalog sync check" run_isolated_py python3 scripts/sync_model_catalog.py --check
+run_step "repository script tests" run_isolated_py python3 -m unittest discover -v -s scripts/tests
 
 for v in $variants; do
-    run_step "$v tests" sh -c "cd '$v' && python3 -m unittest discover -v -s tests"
+    run_step "$v tests" run_isolated_py sh -c "cd '$v' && python3 -m unittest discover -v -s tests"
 done
 
 for f in $shared_files; do
@@ -98,6 +163,10 @@ if command -v claude >/dev/null 2>&1; then
 else
     skip_step "claude plugin validate" "claude not installed"
 fi
+
+# Verify no test modified the real default rollup directory.
+canary_after=$(snapshot_rollup_dir)
+run_step "default rollup dir canary untouched" sh -c '[ "$1" = "$2" ]' _ "$canary_before" "$canary_after"
 
 # Whitespace errors in everything not yet pushed, committed or not.
 if git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' >/dev/null 2>&1; then

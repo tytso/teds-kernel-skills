@@ -43,10 +43,18 @@ packages required).
 - `scripts/token_usage.py` — Core transcript parser, token/cost/context
   accounting, quota query wrapper, formatters (`markdown`, `artifact`, `json`,
   `text`, `statusline`), and standalone CLI.
-- `scripts/history_index.py` — Incremental local SQLite index stored in
-  `$PLUGIN_DATA` (or `~/.gemini/config/`) enabling sub-50ms warm cross-session
-  leaderboard scans, Active Days / Streak / Peak Day KPIs, and daily activity
-  heatmap data.
+- `scripts/history_index.py` — Incremental local SQLite index
+  (`history_index_v3.sqlite3`) stored in the unified default state directory
+  `~/.gemini/config/token-usage/` (or isolated `$PLUGIN_DATA` for alternate
+  profiles) enabling sub-50ms warm cross-session leaderboard scans, Active Days
+  / Streak / Peak Day KPIs, daily/sub-day heatmaps, and unified rollup exports.
+- `scripts/unified_rollup.py` — Shared Format 1 cross-profile / cross-harness
+  SQLite rollup writer, hardened reader, sticky 500k cold-archive rollover, and
+  aggregator. Shared byte-for-byte across all three variants.
+- `scripts/token_usage_admin.py` — Standalone interactive terminal wizard and
+  admin CLI (`enable-unified`, `disable-unified`, `set-label`, `set-host`,
+  `export-rollup`, `list-rollups`, `delete-rollup`, `print-rollup-env`,
+  `prepare-uninstall`, `install-cli`).
 - `scripts/cost_attribution.py` — Cost breakdown engine: splits a session's
   per-call cost across tools and finds the calls and turns where cost spiked.
   Shared byte-for-byte with the other variants.
@@ -63,7 +71,8 @@ packages required).
      fields when present and pairs with the opt-in **Live** watch toggle in the
      side panel.
 - `scripts/preferences.py` — Persists plugin preferences in
-  `$PLUGIN_DATA/preferences.json`, synchronizes `hooks.json` when
+  `~/.gemini/config/token-usage/preferences.json` (or `$PLUGIN_DATA/preferences.json`
+  for isolated alternate profiles), synchronizes `hooks.json` when
   `precision_speed_hooks` changes, and manages `~/.gemini/antigravity-cli/settings.json`
   for `agy_statusline` (backing up and restoring any previous `statusLine`
   entry).
@@ -75,6 +84,8 @@ packages required).
   resolution) and per-model maximum context window limits.
 - `tests/test_token_usage.py` — Unit tests.
 - `tests/test_cost_attribution.py` — Tests for the breakdown engine (shared).
+- `tests/test_unified_rollup.py` — Tests for Format 1 rollups, archival,
+  hardening, and concurrency (shared).
 
 ## Accounting & Rendering Details
 
@@ -119,7 +130,7 @@ packages required).
 
 ## MCP Server Reference (`token-usage-mcp`)
 
-The local stdio server exposes seven tools and one UI resource:
+The local stdio server exposes nine tools and one UI resource:
 
 ### Tools
 
@@ -143,14 +154,25 @@ The local stdio server exposes seven tools and one UI resource:
   `buckets`, `spikes`, `turns` and a per-call `series` (capped at 2000 points).
   In the Antigravity App it opens the side panel (`aux_pane`) on the Breakdown
   tab.
+- **`get_detailed_token_breakdown`** *(read-only, opt-in)*: Same inputs as
+  `get_token_usage_breakdown`, adding bounded (up to 60-char) user-prompt
+  excerpts alongside turn numbers and timestamps. Requires prior opt-in in
+  `prompt_excerpt_policy` via `update_token_usage_security` (or the panel's
+  consent flow) for the target conversation and root.
 - **`get_token_usage_leaderboard`**
   - `window` *(string, default `"all"`)*: `"all"`, `"<N>d"` (`"7d"`, `"30d"`,
     `"90d"`), `"24h"`, `"5h"`, `"weekly"`, or positive hours.
+  - `scope` *(`"harness"` | `"unified"`, default `"harness"`)*: `"harness"` for
+    this Antigravity profile only; `"unified"` to combine opted-in local
+    profiles and harnesses (requires `unified_rollup` opt-in and cannot be
+    combined with an explicit `app_data_dir`).
   - `sort_by` *(`"tokens"` | `"cost"` | `"output"` | `"calls"` | `"cache_savings"` | `"recent"`, default `"tokens"`)*:
     Ranking metric.
   - `limit` *(integer `1..100`, default `10`)*: Top-N sessions to return.
   - `include_subagents` *(boolean, default `true`)*: Roll subagents into their
-    parent session.
+    parent session (must be `true` in Unified mode; passing `false` with
+    `scope="unified"` is rejected with an error, and the panel UI locks the
+    toggle on).
   - `include_quota` *(boolean, default `false`)*: Include rolling quota summary.
   - `use_cache` *(boolean, default `true`)*: Use the incremental SQLite index
     cache.
@@ -160,16 +182,26 @@ The local stdio server exposes seven tools and one UI resource:
 - **`get_token_usage_preferences`** / **`update_token_usage_preferences`**
   - Available to both chat/agent callers and the App UI for reading and
     updating `show_sidebar_entrypoint`, `precision_speed_hooks`, and
-    `agy_statusline`.
+    `agy_statusline`. `get_token_usage_preferences` also returns
+    `admin_commands` (pre-resolved terminal commands), `host_config`,
+    `unified_rollup`, `profile_label`, and `rollup_dir`.
+
+- **`update_token_usage_security`**
+  - Manages `prompt_excerpt_policy`, `unified_rollup` (boolean; disabling
+    deletes active and archived rollup files), `profile_label` (1–32 safe ASCII
+    chars or `""` to clear), and `delete_stale_source`
+    (`{"harness", "source_id"}`, strictly limited to non-own available peers
+    stale > 7 days).
 
 - **`check_token_usage_plugin_update`** *(read-only, network)*
   - Fetches `plugin.json` from `raw.githubusercontent.com/tytso/agy-token-usage/main`
     and compares its `version` with the installed one (cached for a day;
     `force: true` bypasses the cache). Also reports `can_update` /
     `cannot_update_reason` and `last_update`, the status of the latest update run.
-  - Publish an update by bumping `version` in `plugin.json` (and
-    `SERVER_VERSION` in `scripts/mcp_server.py`): only a higher version is
-    offered as an update.
+  - Publish an update by bumping `version` in `plugin.json`, `PLUGIN_VERSION`
+    in `scripts/preferences.py` (which `SERVER_VERSION` in
+    `scripts/mcp_server.py` imports), and `APP_VERSION` in `ui/app.html`: only
+    a higher version is offered as an update.
 
 - **`update_token_usage_plugin`** *(destructive; hidden when
   `TOKEN_USAGE_DISABLE_SELF_UPDATE=1`)*
@@ -223,12 +255,20 @@ python3 scripts/token_usage.py --all --hours 5h --format text
 python3 scripts/token_usage.py --breakdown
 python3 scripts/token_usage.py --breakdown 10 --format markdown
 
-# Historical cross-session leaderboard
+# Historical cross-session leaderboard (add --unified for cross-harness totals)
 python3 scripts/token_usage.py --leaderboard
+python3 scripts/token_usage.py --leaderboard --unified --all 30d
 python3 scripts/token_usage.py --leaderboard --top 20 --sort cost --all 30d
 python3 scripts/token_usage.py --leaderboard --format artifact --no-quota
 
-# Inspect or toggle preferences ($PLUGIN_DATA/preferences.json)
+# Standalone admin CLI & interactive wizard (Unified, host.json, uninstall)
+python3 scripts/token_usage_admin.py
+python3 scripts/token_usage_admin.py enable-unified --label "Work"
+python3 scripts/token_usage_admin.py list-rollups
+python3 scripts/token_usage_admin.py print-rollup-env
+python3 scripts/token_usage_admin.py prepare-uninstall --yes
+
+# Inspect or toggle preferences (~/.gemini/config/token-usage/preferences.json or $PLUGIN_DATA/preferences.json)
 python3 scripts/token_usage.py --show-prefs
 python3 scripts/token_usage.py --set-pref show_sidebar_entrypoint=false
 python3 scripts/token_usage.py --set-pref precision_speed_hooks=true
@@ -252,12 +292,95 @@ testing from a workspace checkout, point to your checkout's `scripts/statusline.
 }
 ```
 
+## Unified Cross-Profile & Cross-Harness Roll-up
+
+### Default Antigravity Profile vs Isolated Alternate Profiles
+
+- **Default Antigravity profile**: Desktop (`~/.gemini/antigravity`), CLI
+  (`~/.gemini/antigravity-cli`), and IDE (`~/.gemini/antigravity-ide`) share a
+  single state directory (`~/.gemini/config/token-usage/`) holding one
+  `preferences.json`, one `host.json`, and one `history_index_v3.sqlite3`,
+  exporting a single `Antigravity` rollup row without double-counting. On first
+  read from a 1.5.0 install, legacy per-surface preferences are migrated once
+  fail-closed (ignoring symlinks/corrupt files).
+- **Alternate profiles**: Setting `PLUGIN_DATA` to a custom root outside the
+  built-in default surfaces creates a strictly isolated profile with its own
+  `preferences.json`, `host.json`, `history_index_v3.sqlite3`, disjoint
+  `allowed_app_data_roots()`, and its own rollup file.
+
+### Per-Profile `host.json` Overrides
+
+CLI-only per-profile configuration stored at `<state_dir>/host.json` (`0600` in
+a `0700` directory; never written by MCP tools). Managed via
+`scripts/token_usage_admin.py set-host`. Supported keys: `cli_bin`,
+`cli_settings_path`, `disable_quota`, `disable_self_update`, and
+`model_catalog`. Precedence is always `env var > host.json > default`.
+Validation is per key so one stale path does not drop valid sibling overrides;
+symlinks, non-`0600` files, unknown/invalid keys, or unparseable JSON are
+ignored fail-closed with a warning.
+
+### Format 1 Rollup Schema, Archival, Freshness & Multi-Host Sync
+
+- **Location & identity**: Default rollup dir is
+  `${XDG_DATA_HOME:-~/.local/share}/token-usage/rollups` (Linux),
+  `~/Library/Application Support/token-usage/rollups` (macOS), or
+  `%LOCALAPPDATA%\token-usage\rollups` (Windows), overridable via
+  `TOKEN_USAGE_ROLLUP_DIR` (absolute path required; relative paths are rejected).
+  Active files are named `<harness>.<source_id>.sqlite3` (`0600` in `0700` dir)
+  where `source_id = sha256(host_id || canonical_root)[:16]`.
+- **Schema (`format_version = "1"`)**: `journal_mode = OFF` (zero WAL/SHM
+  sidecars) with exactly two `WITHOUT ROWID` tables (`meta` and `buckets`):
+  - `meta(k TEXT PRIMARY KEY, v TEXT)`: stores `format_version`, `harness`,
+    `source_id`, `plugin_version`, `generated_at`, `verified_at`,
+    `source_watermark`, `source_seq`, `first_activity`, `last_activity`,
+    `pricing_catalog_version` (`"custom"` when any custom catalog or override
+    is active), `pricing_fingerprint` (`"custom|sha256:<hex>"` when custom),
+    optional `profile_label` / `host_label`, and `archived_before` +
+    `archived_*` totals once archival occurs.
+  - `buckets(bucket TEXT, session_num INTEGER, total_tokens INTEGER, output_tokens INTEGER, calls INTEGER, priced_calls INTEGER, cost_usd REAL)`
+  - Privacy: contains per-session 15-minute UTC timing, opaque randomized
+    `session_num`, token counts, output tokens, call counts, priced call counts,
+    USD cost, `first_activity`/`last_activity`, `plugin_version`,
+    `pricing_catalog_version` (`"custom"` when custom), and optional
+    `profile_label`; never prompts, titles, paths, model names, or real session
+    UUIDs.
+- **Sticky 500k cold archive rollover**: Active files are capped at 500,000
+  rows. When an export exceeds the limit, rows older than the cutoff day roll
+  into `archive/<harness>.<source_id>.<YYYYMMDD>_<YYYYMMDD>.sqlite3`, `meta`
+  records `archived_before` and sticky `archived_*` totals, and future exports
+  skip pre-cutoff rows (note: a session active both before and after
+  `archived_before` is counted once in `archived_sessions` and once in active
+  buckets). `disable-unified` / `delete-rollup` removes both active and
+  archived files.
+- **Freshness & background refresh**: The own profile is always read live; peer
+  files show `verified_at` freshness (marked stale after `> 1h` for short
+  windows `<= 24h`, or `> 24h` for longer windows; non-own peers stale `> 7d`
+  may be evicted via `delete_stale_source`). The MCP server spawns
+  short-lived `python3 -I scripts/token_usage_admin.py --export-rollup --background`
+  children (startup 4s, jittered 15–18m, and detached EOF export) while
+  foreground reads fall back to committed WAL snapshots if the index lock is
+  busy.
+- **Sharing `TOKEN_USAGE_ROLLUP_DIR` with desktop apps**: Run
+  `scripts/token_usage_admin.py print-rollup-env` (or the monorepo helper
+  `scripts/sync-rollup-env.sh` — read-only by default, `--apply` for systemd
+  `environment.d` / macOS `launchctl`).
+- **Multi-host sync (`rsync` rules)**: When syncing rollup files into a
+  `remotes/` directory on another host, exclude `.host_id`, `.*.lock`,
+  `.*.tmp*`, `archive/`, and `remotes/`, and **never use `--inplace`** (so
+  readers always observe atomic full-file replacement).
+
 ## Environment Variables & Overrides
+
+- `TOKEN_USAGE_ROLLUP_DIR`: Explicit absolute path for the shared unified
+  rollup directory (`0700`).
+- `TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP=1`: Disables all unified rollup reads and
+  exports.
 
 - `ANTIGRAVITY_CONVERSATION_ID` / `ANTIGRAVITY_APP_DATA_DIR`: Auto-detected by
   `scripts/token_usage.py` when run inside Antigravity.
-- `PLUGIN_DATA`: Base directory for `preferences.json` and the SQLite history
-  index (falls back to `~/.gemini/config/`).
+- `PLUGIN_DATA`: Base directory for isolated alternate profiles'
+  `preferences.json`, `host.json`, and SQLite history index (the default
+  Antigravity profile uses `~/.gemini/config/token-usage/`).
 - `TOKEN_USAGE_HIDE_SIDEBAR=1`: Hides the `global` left-sidebar leaderboard
   entrypoint (equivalent to `show_sidebar_entrypoint=false`).
 - `TOKEN_USAGE_DISABLE_LEADERBOARD=1`: Hides the leaderboard tool and makes
@@ -267,6 +390,8 @@ testing from a workspace checkout, point to your checkout's `scripts/statusline.
   `ANTIGRAVITY_CONVERSATION_ID`, and turns off the leaderboard and `--all`.
 - `TOKEN_USAGE_DISABLE_PREFS_WRITE=1`: Hides both settings tools and blocks
   preference and security-setting writes.
+- `TOKEN_USAGE_DISABLE_QUOTA=1`: Skips `agy usage --json` quota lookups (can
+  also be set per profile in `host.json` as `"disable_quota": true`).
 - `TOKEN_USAGE_DISABLE_SELF_UPDATE=1`: Hides `update_token_usage_plugin` and the
   Update button (the version check still works).
 - `TOKEN_USAGE_UPDATE_REPO` / `TOKEN_USAGE_UPDATE_REF`: Update from another

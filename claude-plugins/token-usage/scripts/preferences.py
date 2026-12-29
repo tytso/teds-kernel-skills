@@ -24,16 +24,33 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shlex
+import stat
+import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import unified_rollup  # noqa: E402
 
 try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
+
+PLUGIN_VERSION = "1.5.0"
 
 DEFAULT_PREFERENCES: Dict[str, Any] = {
     "statusline": False,
@@ -49,8 +66,15 @@ DEFAULT_PROMPT_EXCERPT_POLICY: Dict[str, Any] = {
 }
 ALLOWED_PREF_KEYS = frozenset(DEFAULT_PREFERENCES.keys())
 SECURITY_SETTING_KEYS = frozenset(
-    {"prompt_excerpt_policy", "panel_permissions", "detailed_panel_permissions"}
+    {
+        "prompt_excerpt_policy",
+        "panel_permissions",
+        "detailed_panel_permissions",
+        "unified_rollup",
+        "profile_label",
+    }
 )
+HOST_CONFIG_KEYS = frozenset({"cli_bin", "disable_self_update", "model_catalog"})
 PREVIOUS_STATUSLINE_META_KEY = "_previous_statusline"
 PANEL_PERMISSIONS_VERSION_KEY = "_panel_permissions_version"
 PANEL_PERMISSIONS_NOTICE_KEY = "_panel_permissions_notice"
@@ -81,12 +105,16 @@ LOCK_FILENAME = ".settings.lock"
 PREFS_FILENAME = "preferences.json"
 DEFAULT_PLUGIN_DATA_SUBPATH = Path(".claude") / "plugins" / "data" / "token-usage-teds-token-usage"
 MAX_SETTINGS_BYTES = 4 * 1024 * 1024
+MAX_PREFS_BYTES = 256 * 1024
+MAX_HOST_CONFIG_BYTES = 64 * 1024
+MAX_CATALOG_BYTES = 4 * 1024 * 1024
 
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on", "y"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "off", "n"})
 _EXCERPT_POLICY_KEYS = frozenset(DEFAULT_PROMPT_EXCERPT_POLICY.keys())
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 _CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+_PROFILE_LABEL_RE = re.compile(r"^[0-9A-Za-z ._-]{1,32}$")
 
 
 def parse_bool_value(value: Any) -> bool:
@@ -201,6 +229,63 @@ def env_flag(name: str, env: Optional[Mapping[str, str]] = None) -> bool:
         return False
 
 
+def validate_profile_label(value: Any) -> str:
+    """Validate optional profile_label (empty clears; else 1-32 safe chars)."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("profile_label must be a string.")
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if _CONTROL_CHARS_RE.search(cleaned) or not _PROFILE_LABEL_RE.fullmatch(cleaned):
+        raise ValueError(
+            "profile_label must be 1-32 characters matching letters, digits, space, '.', '_', or '-'."
+        )
+    return cleaned
+
+
+def _coerce_stored_profile_label(raw: Any) -> str:
+    try:
+        return validate_profile_label(raw)
+    except ValueError:
+        return ""
+
+
+def _expand_user_path(raw: str, env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    text = raw.strip()
+    if text == "~":
+        return str(_resolve_home_dir(env=env))
+    if text.startswith("~/") or text.startswith("~\\"):
+        rest = text[2:]
+        if rest.startswith(("/", "\\")):
+            return None
+        return str(_resolve_home_dir(env=env) / rest)
+    if text.startswith("~"):
+        return None
+    return text
+
+
+def _validated_abs_dir_env(
+    raw: Optional[str],
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[Path]:
+    """Validate an absolute directory path from an env var; reject '${', control chars, UNC, relative."""
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or "${" in val or len(val) > 1024 or unified_rollup._has_unsafe_path_chars(val):
+        return None
+    expanded = _expand_user_path(val, env=env)
+    if expanded is None or not unified_rollup._is_strict_abs_path(expanded):
+        return None
+    return Path(os.path.abspath(expanded))
+
+
+def _is_reparse_or_symlink(st: os.stat_result) -> bool:
+    return unified_rollup._is_reparse_or_symlink(st)
+
+
 def _resolve_home_dir(env: Optional[Mapping[str, str]] = None) -> Path:
     environ = env if env is not None else os.environ
     for key in ("HOME", "USERPROFILE"):
@@ -226,12 +311,63 @@ def get_plugin_root(
     return Path(__file__).resolve().parent.parent
 
 
-def get_plugin_data_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+def get_claude_config_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolve the active Claude config root (validated CLAUDE_CONFIG_DIR or ~/.claude)."""
     environ = env if env is not None else os.environ
-    raw = environ.get("CLAUDE_PLUGIN_DATA")
-    if isinstance(raw, str) and raw.strip():
-        return Path(raw.strip()).expanduser()
+    cfg = _validated_abs_dir_env(environ.get("CLAUDE_CONFIG_DIR"), env=environ)
+    if cfg is not None:
+        return cfg
+    return _resolve_home_dir(env=environ) / ".claude"
+
+
+def is_default_claude_profile(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return True iff CLAUDE_CONFIG_DIR is unset or resolves canonically to ~/.claude."""
+    environ = env if env is not None else os.environ
+    raw = environ.get("CLAUDE_CONFIG_DIR")
+    if not isinstance(raw, str) or not raw.strip():
+        return True
+    cfg = _validated_abs_dir_env(raw, env=environ)
+    if cfg is None:
+        return True
+    default_dir = _resolve_home_dir(env=environ) / ".claude"
+    return os.path.normcase(os.path.realpath(str(cfg))) == os.path.normcase(
+        os.path.realpath(str(default_dir))
+    )
+
+
+def get_profile_canonical_root(env: Optional[Mapping[str, str]] = None) -> str:
+    """Return the canonical profile root path used for unified rollup source_id derivation.
+
+    When CLAUDE_PLUGIN_DATA is explicitly pointed outside <config_dir>/plugins/data/,
+    incorporate it so separate --plugin-data state directories receive distinct source_ids.
+    """
+    environ = env if env is not None else os.environ
+    cfg_dir = get_claude_config_dir(env=environ)
+    cfg_canon = unified_rollup.canonicalize_root(cfg_dir, env=environ)
+    pd = _validated_abs_dir_env(environ.get("CLAUDE_PLUGIN_DATA"), env=environ)
+    if pd is not None:
+        pd_canon = unified_rollup.canonicalize_root(pd, env=environ)
+        std_parent = unified_rollup.canonicalize_root(cfg_dir / "plugins" / "data", env=environ)
+        if not pd_canon.startswith(std_parent.rstrip(os.sep) + os.sep):
+            return f"{cfg_canon}\0plugin_data={pd_canon}"
+    return cfg_canon
+
+
+def get_plugin_data_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolve the profile's plugin data directory, rejecting unexpanded/relative env values."""
+    environ = env if env is not None else os.environ
+    pd = _validated_abs_dir_env(environ.get("CLAUDE_PLUGIN_DATA"), env=environ)
+    if pd is not None:
+        return pd
+    cfg = _validated_abs_dir_env(environ.get("CLAUDE_CONFIG_DIR"), env=environ)
+    if cfg is not None:
+        return cfg / "plugins" / "data" / "token-usage-teds-token-usage"
     return _resolve_home_dir(env=environ) / DEFAULT_PLUGIN_DATA_SUBPATH
+
+
+def get_state_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Alias for the active profile's isolated state directory."""
+    return get_plugin_data_dir(env=env)
 
 
 def get_reports_dir(env: Optional[Mapping[str, str]] = None) -> Path:
@@ -243,8 +379,15 @@ def get_preferences_path(env: Optional[Mapping[str, str]] = None) -> Path:
     environ = env if env is not None else os.environ
     explicit = environ.get("TOKEN_USAGE_PREFS_FILE")
     if isinstance(explicit, str) and explicit.strip():
-        return Path(explicit.strip()).expanduser()
+        expanded = _expand_user_path(explicit, env=environ)
+        if expanded is not None:
+            return Path(expanded)
     return get_plugin_data_dir(env=environ) / PREFS_FILENAME
+
+
+def get_host_config_path(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolve the CLI-managed per-profile host.json path."""
+    return get_state_dir(env=env) / "host.json"
 
 
 def get_claude_settings_path(env: Optional[Mapping[str, str]] = None) -> Path:
@@ -252,11 +395,362 @@ def get_claude_settings_path(env: Optional[Mapping[str, str]] = None) -> Path:
     environ = env if env is not None else os.environ
     explicit = environ.get("TOKEN_USAGE_CLAUDE_SETTINGS_FILE")
     if isinstance(explicit, str) and explicit.strip():
-        return Path(explicit.strip()).expanduser()
-    config_dir = environ.get("CLAUDE_CONFIG_DIR")
-    if isinstance(config_dir, str) and config_dir.strip():
-        return Path(config_dir.strip()).expanduser() / "settings.json"
-    return _resolve_home_dir(env=environ) / ".claude" / "settings.json"
+        expanded = _expand_user_path(explicit, env=environ)
+        if expanded is not None:
+            return Path(expanded)
+    return get_claude_config_dir(env=environ) / "settings.json"
+
+
+# ---------------------------------------------------------------------------
+# Per-profile host.json (read-time hardening & CLI writer)
+# ---------------------------------------------------------------------------
+
+
+def _validate_cli_bin_value(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("cli_bin must be a non-empty absolute path.")
+    val = raw.strip()
+    if len(val) > 1024 or not unified_rollup._is_strict_abs_path(val):
+        raise ValueError("cli_bin must be a valid absolute executable path.")
+    try:
+        resolved = os.path.realpath(val)
+        if unified_rollup._has_unsafe_path_chars(resolved):
+            raise ValueError(f"cli_bin resolves to an unsafe path: {val}")
+        st = os.stat(resolved)
+    except OSError as exc:
+        raise ValueError(f"cli_bin is not accessible: {val}") from exc
+    if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
+        raise ValueError(f"cli_bin must be a regular executable file: {val}")
+    if hasattr(os, "getuid"):
+        if st.st_uid not in unified_rollup._trusted_system_uids():
+            raise ValueError(f"cli_bin has untrusted owner: {val}")
+        if not unified_rollup.is_safe_posix_mode(st, allow_mac_admin=True):
+            raise ValueError(f"cli_bin must not be group/world-writable: {val}")
+    return val
+
+
+def _validate_model_catalog_value(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("model_catalog must be a non-empty absolute file path.")
+    val = raw.strip()
+    if len(val) > 1024 or not unified_rollup._is_strict_abs_path(val):
+        raise ValueError("model_catalog must be a valid absolute path.")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        if os.name == "nt":
+            lst = os.lstat(val)
+            if _is_reparse_or_symlink(lst):
+                raise ValueError("model_catalog must not be a symlink or reparse point.")
+        fd = os.open(val, flags)
+    except OSError as exc:
+        raise ValueError(f"model_catalog could not be opened safely: {val}") from exc
+    try:
+        st = os.fstat(fd)
+        if _is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode):
+            raise ValueError("model_catalog must be a regular file.")
+        if st.st_size > MAX_CATALOG_BYTES:
+            raise ValueError(f"model_catalog exceeds {MAX_CATALOG_BYTES // (1024 * 1024)} MiB limit.")
+        if hasattr(os, "getuid"):
+            if st.st_uid not in unified_rollup._trusted_system_uids():
+                raise ValueError("model_catalog has untrusted owner.")
+            if not unified_rollup.is_safe_posix_mode(st):
+                raise ValueError("model_catalog must not be group/world-writable.")
+    finally:
+        os.close(fd)
+    return os.path.abspath(val)
+
+
+def _validate_host_config_partial(data: Any) -> Tuple[Dict[str, Any], List[str]]:
+    """Validate host.json per key so one stale path does not drop valid sibling overrides."""
+    if not isinstance(data, Mapping):
+        return {}, ["host.json must contain a JSON object."]
+    warnings: List[str] = []
+    unknown = sorted(set(data.keys()) - HOST_CONFIG_KEYS)
+    if unknown:
+        warnings.append(f"Ignored unknown host.json key(s): {', '.join(unknown)}.")
+    validated: Dict[str, Any] = {}
+    for key in ("disable_self_update", "cli_bin", "model_catalog"):
+        if key not in data:
+            continue
+        try:
+            if key == "disable_self_update":
+                if not isinstance(data[key], bool):
+                    raise ValueError("host.json disable_self_update must be a boolean.")
+                validated[key] = data[key]
+            elif key == "cli_bin":
+                validated[key] = _validate_cli_bin_value(data[key])
+            elif key == "model_catalog":
+                validated[key] = _validate_model_catalog_value(data[key])
+        except ValueError as exc:
+            warnings.append(f"Ignored host.json {key} ({exc}).")
+    return validated, warnings
+
+
+def validate_host_config_fields(data: Mapping[str, Any]) -> Dict[str, Any]:
+    """Strictly validate a host.json object; raises ValueError on unknown keys or bad values."""
+    if not isinstance(data, Mapping):
+        raise ValueError("host.json must contain a JSON object.")
+    unknown = sorted(set(data.keys()) - HOST_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown host.json key(s): {', '.join(unknown)}")
+    validated: Dict[str, Any] = {}
+    if "disable_self_update" in data:
+        if not isinstance(data["disable_self_update"], bool):
+            raise ValueError("host.json disable_self_update must be a boolean.")
+        validated["disable_self_update"] = data["disable_self_update"]
+    if "cli_bin" in data:
+        validated["cli_bin"] = _validate_cli_bin_value(data["cli_bin"])
+    if "model_catalog" in data:
+        validated["model_catalog"] = _validate_model_catalog_value(data["model_catalog"])
+    return validated
+
+
+def _read_raw_host_json_for_write(host_path: Path) -> Dict[str, Any]:
+    """Safely read existing host.json before CLI write, allowing 0644 repair and stale-key clearing."""
+    if not os.path.lexists(str(host_path)):
+        return {}
+    try:
+        lst = os.lstat(str(host_path))
+    except OSError as exc:
+        raise ValueError(f"Could not inspect host.json at {host_path}: {exc}") from exc
+    if _is_reparse_or_symlink(lst) or not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1:
+        raise ValueError(f"Refusing to overwrite unsafe host.json at {host_path}")
+    if hasattr(os, "getuid") and lst.st_uid != os.getuid():
+        raise ValueError(f"Refusing to overwrite host.json owned by another user at {host_path}")
+    if lst.st_size > MAX_HOST_CONFIG_BYTES:
+        raise ValueError(f"Refusing to overwrite oversized host.json at {host_path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(host_path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_HOST_CONFIG_BYTES:
+            raise ValueError(f"Refusing to overwrite unsafe host.json at {host_path}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError(f"Refusing to overwrite host.json owned by another user at {host_path}")
+        raw_bytes = b""
+        while len(raw_bytes) <= MAX_HOST_CONFIG_BYTES:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            raw_bytes += chunk
+        if len(raw_bytes) > MAX_HOST_CONFIG_BYTES:
+            raise ValueError(f"Refusing to overwrite oversized host.json at {host_path}")
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Refusing to overwrite malformed host.json at {host_path}: {exc}") from exc
+    finally:
+        os.close(fd)
+    if not isinstance(parsed, Mapping):
+        raise ValueError(f"Refusing to overwrite malformed host.json at {host_path}: expected JSON object")
+    return dict(parsed)
+
+
+def load_host_config(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """Load and verify per-profile host.json with fail-closed file checks and per-key validation."""
+    environ = env if env is not None else os.environ
+    state_dir = get_state_dir(env=environ)
+    host_path = state_dir / "host.json"
+    result: Dict[str, Any] = {
+        "path": str(host_path),
+        "exists": False,
+        "overrides": {},
+        "warning": None,
+    }
+    state_str = str(state_dir)
+    if not state_str or "${" in state_str or not unified_rollup._is_strict_abs_path(state_str):
+        result["warning"] = "Refused to read host.json from invalid state directory."
+        return result
+    if not os.path.lexists(str(host_path)):
+        return result
+    result["exists"] = True
+
+    dir_fd: Optional[int] = None
+    fd: Optional[int] = None
+    try:
+        if hasattr(os, "getuid"):
+            dir_fd = os.open(
+                state_str,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
+            dst = os.fstat(dir_fd)
+            if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != os.getuid() or not unified_rollup.is_safe_posix_mode(dst):
+                result["warning"] = f"Ignored host.json: state directory {state_dir} has unsafe owner or permissions."
+                return result
+            fd = os.open(
+                "host.json",
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0),
+                dir_fd=dir_fd,
+            )
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                result["warning"] = f"Ignored host.json: {host_path} must be a regular file with one link."
+                return result
+            if st.st_uid != os.getuid():
+                result["warning"] = f"Ignored host.json: {host_path} is not owned by the current user."
+                return result
+            if (st.st_mode & 0o077) != 0:
+                result["warning"] = (
+                    f"Ignored host.json: permissions on {host_path} are too open. "
+                    f"Run `chmod 600 {shlex.quote(str(host_path))}` or reconfigure with token_usage_admin.py."
+                )
+                return result
+        else:
+            dst = os.lstat(state_str)
+            if _is_reparse_or_symlink(dst) or not stat.S_ISDIR(dst.st_mode):
+                result["warning"] = f"Ignored host.json: state directory {state_dir} is unsafe."
+                return result
+            lst = os.lstat(str(host_path))
+            if _is_reparse_or_symlink(lst) or not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1:
+                result["warning"] = f"Ignored host.json: {host_path} is a symlink/reparse point or hard link."
+                return result
+            fd = os.open(str(host_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            st = os.fstat(fd)
+
+        if st.st_size > MAX_HOST_CONFIG_BYTES:
+            result["warning"] = f"Ignored host.json: file exceeds {MAX_HOST_CONFIG_BYTES} byte limit."
+            return result
+        raw_bytes = b""
+        while len(raw_bytes) <= MAX_HOST_CONFIG_BYTES:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            raw_bytes += chunk
+        if len(raw_bytes) > MAX_HOST_CONFIG_BYTES:
+            result["warning"] = f"Ignored host.json: file exceeds {MAX_HOST_CONFIG_BYTES} byte limit."
+            return result
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        validated, warnings = _validate_host_config_partial(parsed)
+        result["overrides"] = validated
+        if warnings:
+            result["warning"] = " ".join(warnings)
+        return result
+    except FileNotFoundError:
+        result["exists"] = False
+        return result
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        result["warning"] = f"Ignored host.json: {exc}"
+        result["overrides"] = {}
+        return result
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
+def save_host_config(
+    updates: Mapping[str, Any],
+    *,
+    clear_keys: Optional[Iterable[str]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Atomically write validated overrides into per-profile host.json (CLI admin only)."""
+    environ = env if env is not None else os.environ
+    if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
+        raise PermissionError("Configuration writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
+    clear_tuple = tuple(clear_keys or ())
+    unknown = sorted((set(updates.keys()) | set(clear_tuple)) - HOST_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown host.json key(s): {', '.join(unknown)}")
+    state_dir = get_state_dir(env=environ)
+    host_path = state_dir / "host.json"
+    with _settings_lock(env=environ, lock_dir=host_path.parent):
+        raw_existing = _read_raw_host_json_for_write(host_path)
+        validated_updates = validate_host_config_fields(updates)
+        merged: Dict[str, Any] = {k: v for k, v in raw_existing.items() if k in HOST_CONFIG_KEYS}
+        for k in clear_tuple:
+            merged.pop(k, None)
+        merged.update(validated_updates)
+        validated_all, _ = _validate_host_config_partial(merged)
+        for k, v in validated_updates.items():
+            validated_all[k] = v
+        if not validated_all:
+            if os.path.lexists(str(host_path)):
+                lst = os.lstat(str(host_path))
+                if not _is_reparse_or_symlink(lst) and stat.S_ISREG(lst.st_mode):
+                    os.unlink(str(host_path))
+        else:
+            _atomic_write_json(host_path, validated_all, file_mode=0o600, restrict_parent_dir=True)
+    return load_host_config(env=environ)
+
+
+def host_config_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Return an env dict merging validated host.json overrides under explicit env vars."""
+    environ = env if env is not None else os.environ
+    merged: Dict[str, str] = {str(k): str(v) for k, v in environ.items()}
+    state_dir = get_state_dir(env=environ)
+    if not (merged.get("TOKEN_USAGE_UPDATE_STATE_DIR") or "").strip():
+        merged["TOKEN_USAGE_UPDATE_STATE_DIR"] = str(state_dir / "update")
+
+    hc = load_host_config(env=environ)
+    ov = hc.get("overrides") or {}
+    if ov.get("disable_self_update") and not (merged.get("TOKEN_USAGE_DISABLE_SELF_UPDATE") or "").strip():
+        merged["TOKEN_USAGE_DISABLE_SELF_UPDATE"] = "1"
+        merged["_TOKEN_USAGE_HOST_DISABLE_SELF_UPDATE"] = "1"
+    if ov.get("cli_bin") and not any(
+        (merged.get(k) or "").strip()
+        for k in ("TOKEN_USAGE_CLAUDE_BIN", "CLAUDE_BIN", "CLAUDE_CODE_EXECPATH")
+    ):
+        merged["TOKEN_USAGE_CLAUDE_BIN"] = str(ov["cli_bin"])
+    # Note: host.json["model_catalog"] is intentionally NOT injected into
+    # TOKEN_USAGE_MODEL_CATALOG so it remains export-eligible.
+    return merged
+
+
+def get_host_model_catalog_path(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Return the validated host.json model_catalog path, if configured."""
+    ov = load_host_config(env=env).get("overrides") or {}
+    val = ov.get("model_catalog")
+    return str(val) if isinstance(val, str) and val else None
+
+
+def _quote_cmd_arg(val: str) -> str:
+    if os.name == "nt":
+        escaped = val.replace('"', '\\"')
+        return f'"{escaped}"'
+    return shlex.quote(val)
+
+
+def build_admin_commands(
+    env: Optional[Mapping[str, str]] = None,
+    plugin_root: Optional[Path] = None,
+) -> Dict[str, str]:
+    """Build portable shell commands for scripts/token_usage_admin.py targeting this profile."""
+    environ = env if env is not None else os.environ
+    script = str(get_plugin_root(plugin_root=plugin_root, env=environ) / "scripts" / "token_usage_admin.py")
+    py = "python" if os.name == "nt" else "python3"
+    base = f"{py} {_quote_cmd_arg(script)}"
+    if not is_default_claude_profile(env=environ):
+        cfg = str(get_claude_config_dir(env=environ))
+        base += f" --app-data-dir {_quote_cmd_arg(cfg)}"
+    pd = _validated_abs_dir_env(environ.get("CLAUDE_PLUGIN_DATA"), env=environ)
+    if pd is not None:
+        default_pd = get_claude_config_dir(env=environ) / "plugins" / "data" / "token-usage-teds-token-usage"
+        if os.path.normcase(os.path.realpath(str(pd))) != os.path.normcase(os.path.realpath(str(default_pd))):
+            base += f" --plugin-data {_quote_cmd_arg(str(pd))}"
+    return {
+        "script_path": script,
+        "base": base,
+        "wizard": base,
+        "enable_unified": f"{base} enable-unified",
+        "disable_unified": f"{base} disable-unified",
+        "prepare_uninstall": f"{base} prepare-uninstall",
+        "install_cli": f"{base} install-cli",
+        "list_rollups": f"{base} list-rollups",
+        "export_rollup": f"{base} export-rollup",
+        "print_rollup_env": f"{base} print-rollup-env",
+    }
 
 
 def get_statusline_script_path(
@@ -336,8 +830,12 @@ def _atomic_write_json(
     file_mode: Optional[int] = 0o600,
     restrict_parent_dir: bool = False,
 ) -> None:
-    if path.is_symlink():
-        raise OSError(f"Refusing to write through symlink: {path}")
+    if os.path.lexists(str(path)):
+        try:
+            if _is_reparse_or_symlink(os.lstat(str(path))):
+                raise OSError(f"Refusing to write through symlink: {path}")
+        except FileNotFoundError:
+            pass
     path.parent.mkdir(parents=True, exist_ok=True)
     if restrict_parent_dir:
         try:
@@ -354,7 +852,12 @@ def _atomic_write_json(
                 pass
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        if path.is_symlink():
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        if os.path.lexists(str(path)) and _is_reparse_or_symlink(os.lstat(str(path))):
             raise OSError(f"Refusing to replace symlink: {path}")
         os.replace(tmp_name, path)
     except BaseException:
@@ -545,19 +1048,78 @@ def sync_panel_permissions(
 
 
 @contextmanager
-def _settings_lock(env: Optional[Mapping[str, str]] = None) -> Iterator[None]:
-    """Serialize read-modify-write cycles: Claude Code may start several servers at once."""
-    if fcntl is None:
-        yield
-        return
-    lock_path = get_plugin_data_dir(env=env) / LOCK_FILENAME
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a", encoding="utf-8") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+def _settings_lock(
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    lock_dir: Optional[Path] = None,
+    timeout: float = 10.0,
+) -> Iterator[None]:
+    """Serialize read-modify-write cycles portably (POSIX & Windows)."""
+    target_dir = lock_dir if lock_dir is not None else get_preferences_path(env=env).parent
+    existed = target_dir.exists()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if not existed:
         try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+            os.chmod(target_dir, 0o700)
+        except OSError:
+            pass
+    lock_path = target_dir / LOCK_FILENAME
+    if os.path.lexists(str(lock_path)):
+        lst = os.lstat(str(lock_path))
+        if _is_reparse_or_symlink(lst) or not stat.S_ISREG(lst.st_mode):
+            raise PermissionError(f"Unsafe settings lock file: {lock_path}")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    locked = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Unsafe settings lock file: {lock_path}")
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        deadline = time.monotonic() + max(0.5, timeout)
+        delay = 0.02
+        while True:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                elif msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for settings lock {lock_path}") from None
+                time.sleep(delay + (secrets.randbelow(20) / 1000.0))
+                delay = min(delay * 1.5, 0.15)
+        if os.name == "nt" and os.fstat(fd).st_size == 0:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"\0")
+        yield
+    finally:
+        if locked:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _is_own_state_dir(parent_dir: Path, env: Mapping[str, str]) -> bool:
+    try:
+        return os.path.normcase(os.path.realpath(str(parent_dir))) == os.path.normcase(
+            os.path.realpath(str(get_state_dir(env=env)))
+        )
+    except OSError:
+        return False
 
 
 def panel_permissions_notice_text(notice: Mapping[str, Any]) -> str:
@@ -589,7 +1151,9 @@ def ensure_panel_permissions(version: str, env: Optional[Mapping[str, str]] = No
         return None
     prefs_path = get_preferences_path(env=environ)
     with _settings_lock(env=environ):
-        stored = _read_stored(prefs_path)
+        stored, warn = _read_stored_checked(prefs_path)
+        if warn:
+            return None
         has_legacy_auto = bool(stored.get(PANEL_PERMISSIONS_VERSION_KEY))
         has_opt_in = bool(stored.get(PANEL_PERMISSIONS_OPT_IN_KEY))
         cleanup_done = bool(stored.get(LEGACY_CLEANUP_DONE_KEY))
@@ -606,7 +1170,12 @@ def ensure_panel_permissions(version: str, env: Optional[Mapping[str, str]] = No
             "settings_path": sync["settings_path"],
             "removed": sync["removed"],
         }
-        _atomic_write_json(prefs_path, stored, file_mode=0o600, restrict_parent_dir=True)
+        _atomic_write_json(
+            prefs_path,
+            stored,
+            file_mode=0o600,
+            restrict_parent_dir=_is_own_state_dir(prefs_path.parent, environ),
+        )
         return sync
 
 
@@ -614,28 +1183,74 @@ def pop_panel_permissions_notice(env: Optional[Mapping[str, str]] = None) -> Opt
     """Return the pending announcement once, then forget it."""
     environ = env if env is not None else os.environ
     prefs_path = get_preferences_path(env=environ)
-    if PANEL_PERMISSIONS_NOTICE_KEY not in _read_stored(prefs_path):
+    pre_stored, pre_warn = _read_stored_checked(prefs_path)
+    if pre_warn or PANEL_PERMISSIONS_NOTICE_KEY not in pre_stored:
         return None
     with _settings_lock(env=environ):
-        stored = _read_stored(prefs_path)
+        stored, warn = _read_stored_checked(prefs_path)
+        if warn:
+            return None
         notice = stored.pop(PANEL_PERMISSIONS_NOTICE_KEY, None)
         if not isinstance(notice, Mapping):
             return None
         try:
-            _atomic_write_json(prefs_path, stored, file_mode=0o600, restrict_parent_dir=True)
+            _atomic_write_json(
+                prefs_path,
+                stored,
+                file_mode=0o600,
+                restrict_parent_dir=_is_own_state_dir(prefs_path.parent, environ),
+            )
         except OSError:
             return None
     return panel_permissions_notice_text(notice)
 
 
-def _read_stored(prefs_path: Path) -> Dict[str, Any]:
+def _read_stored_checked(prefs_path: Path) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Read preferences.json safely, returning (data, warning). Malformed/symlink/hardlink -> fail closed."""
+    if not os.path.lexists(str(prefs_path)):
+        return {}, None
     try:
-        if prefs_path.is_symlink() or not prefs_path.is_file():
-            return {}
-        parsed = json.loads(prefs_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return dict(parsed) if isinstance(parsed, Mapping) else {}
+        lst = os.lstat(str(prefs_path))
+    except OSError as exc:
+        return {}, f"Could not inspect {prefs_path}: {exc}"
+    if _is_reparse_or_symlink(lst):
+        return {}, f"Ignored symlinked preferences file {prefs_path}; failing closed."
+    if not stat.S_ISREG(lst.st_mode):
+        return {}, f"Ignored non-regular preferences file {prefs_path}; failing closed."
+    if lst.st_nlink != 1:
+        return {}, f"Ignored hard-linked preferences file {prefs_path}; failing closed."
+    if lst.st_size > MAX_PREFS_BYTES:
+        return {}, f"Ignored oversized preferences file {prefs_path} (>{MAX_PREFS_BYTES} bytes); failing closed."
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(prefs_path), flags)
+    except OSError as exc:
+        return {}, f"Could not read {prefs_path}: {exc}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_PREFS_BYTES:
+            return {}, f"Ignored invalid preferences file {prefs_path}; failing closed."
+        raw_bytes = b""
+        while len(raw_bytes) <= MAX_PREFS_BYTES:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            raw_bytes += chunk
+        if len(raw_bytes) > MAX_PREFS_BYTES:
+            return {}, f"Ignored oversized preferences file {prefs_path}; failing closed."
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {}, f"Malformed preferences file {prefs_path} ({exc}); failing closed."
+    finally:
+        os.close(fd)
+    if not isinstance(parsed, Mapping):
+        return {}, f"Malformed preferences file {prefs_path} (expected JSON object); failing closed."
+    return dict(parsed), None
+
+
+def _read_stored(prefs_path: Path) -> Dict[str, Any]:
+    data, _warn = _read_stored_checked(prefs_path)
+    return data
 
 
 _PRESERVED_META_KEYS = (
@@ -649,6 +1264,8 @@ _PRESERVED_META_KEYS = (
     LEGACY_CLEANUP_DONE_KEY,
     "panel_permissions",
     "detailed_panel_permissions",
+    "unified_rollup",
+    "profile_label",
 )
 
 
@@ -656,16 +1273,28 @@ def load_preferences(
     env: Optional[Mapping[str, str]] = None,
     plugin_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Effective preferences plus on-disk status line and permission rule states."""
+    """Effective preferences plus on-disk status line, permission rules, host config, and rollup state."""
     environ = env if env is not None else os.environ
     prefs_path = get_preferences_path(env=environ)
-    stored = _read_stored(prefs_path)
+    stored, prefs_warning = _read_stored_checked(prefs_path)
     effective: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
-    for key in ALLOWED_PREF_KEYS:
-        if isinstance(stored.get(key), bool):
-            effective[key] = stored[key]
+    if prefs_warning:
+        # Fail closed on corrupt preferences.json: disable prompt_titles too!
+        effective["prompt_titles"] = False
+    else:
+        for key in ALLOWED_PREF_KEYS:
+            if isinstance(stored.get(key), bool):
+                effective[key] = stored[key]
 
-    excerpt_policy = _coerce_stored_excerpt_policy(stored.get("prompt_excerpt_policy"))
+    excerpt_policy = (
+        dict(DEFAULT_PROMPT_EXCERPT_POLICY)
+        if prefs_warning
+        else _coerce_stored_excerpt_policy(stored.get("prompt_excerpt_policy"))
+    )
+    unified_disabled_by_env = unified_rollup.is_unified_disabled_by_env(env=environ)
+    unified_stored = False if prefs_warning else (stored.get("unified_rollup") is True)
+    unified_effective = False if unified_disabled_by_env else unified_stored
+    profile_label = "" if prefs_warning else _coerce_stored_profile_label(stored.get("profile_label"))
 
     settings_path = get_claude_settings_path(env=environ)
     script_path = get_statusline_script_path(plugin_root=plugin_root, env=environ)
@@ -676,17 +1305,35 @@ def load_preferences(
 
     safe_rules_state = _read_rules_state(settings_path, SAFE_PANEL_PERMISSION_RULES)
     detailed_rules_state = _read_rules_state(settings_path, DETAILED_PANEL_PERMISSION_RULES)
-    safe_requested = bool(stored.get(PANEL_PERMISSIONS_OPT_IN_KEY, False))
-    detailed_requested = bool(stored.get(DETAILED_PERMISSIONS_OPT_IN_KEY, False))
+    safe_requested = False if prefs_warning else (stored.get(PANEL_PERMISSIONS_OPT_IN_KEY) is True)
+    detailed_requested = False if prefs_warning else (stored.get(DETAILED_PERMISSIONS_OPT_IN_KEY) is True)
     safe_effective = bool(safe_rules_state["enabled"]) if safe_rules_state["enabled"] is not None else False
     detailed_effective = bool(detailed_rules_state["enabled"]) if detailed_rules_state["enabled"] is not None else False
+
+    hc = load_host_config(env=environ)
+    rollup_info = unified_rollup.resolve_rollup_dir_info(env=environ)
+    admin_cmds = build_admin_commands(env=environ, plugin_root=plugin_root)
+    scripts_dir = get_plugin_root(plugin_root=plugin_root, env=environ) / "scripts"
+    py = "python" if os.name == "nt" else "python3"
 
     return {
         "statusline": bool(effective["statusline"]),
         "prompt_titles": bool(effective["prompt_titles"]),
         "prompt_excerpt_policy": excerpt_policy,
+        "unified_rollup": unified_effective,
+        "unified_rollup_disabled_by_env": unified_disabled_by_env,
+        "profile_label": profile_label,
+        "rollup_dir": str(rollup_info["path"]) if rollup_info["path"] is not None else None,
+        "rollup_dir_warning": rollup_info.get("error"),
         "prefs_path": str(prefs_path),
         "prefs_file_exists": prefs_path.is_file(),
+        "prefs_warning": prefs_warning,
+        "host_config": {
+            "path": hc["path"],
+            "exists": hc["exists"],
+            "overrides": dict(hc["overrides"]),
+            "warning": hc["warning"],
+        },
         "statusline_settings_path": str(settings_path),
         "statusline_script_path": str(script_path),
         "statusline_command": build_statusline_command(plugin_root=plugin_root, env=environ),
@@ -706,10 +1353,11 @@ def load_preferences(
         "detailed_panel_permissions_effective_rules": detailed_rules_state["present"],
         "detailed_panel_permissions_blocked_rules": detailed_rules_state["blocked"],
         "writes_disabled": env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ),
+        "admin_commands": admin_cmds,
         # Shown by the panel, for the user to run, when Claude Code refuses a change.
         "settings_commands": {
-            name: f"python3 {shlex.quote(str(Path(__file__).resolve().parent / (name + '.py')))}"
-            for name in ("token_usage", "detailed_report")
+            name: f"{py} {_quote_cmd_arg(str(scripts_dir / (name + '.py')))}"
+            for name in ("token_usage", "detailed_report", "token_usage_admin")
         },
     }
 
@@ -738,6 +1386,18 @@ def save_preferences(
         return _save_preferences_locked(parsed_updates, prefs_path, environ, plugin_root)
 
 
+_BOOL_META_KEYS = frozenset(
+    {
+        PANEL_PERMISSIONS_OPT_IN_KEY,
+        DETAILED_PERMISSIONS_OPT_IN_KEY,
+        LEGACY_CLEANUP_DONE_KEY,
+        "panel_permissions",
+        "detailed_panel_permissions",
+        "unified_rollup",
+    }
+)
+
+
 def _load_disk_record(stored: Mapping[str, Any]) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     current: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
     for key in ALLOWED_PREF_KEYS:
@@ -746,7 +1406,16 @@ def _load_disk_record(stored: Mapping[str, Any]) -> Tuple[Dict[str, Any], Option
     if "prompt_excerpt_policy" in stored:
         current["prompt_excerpt_policy"] = _coerce_stored_excerpt_policy(stored["prompt_excerpt_policy"])
     for key in _PRESERVED_META_KEYS:
-        if key in stored:
+        if key not in stored:
+            continue
+        if key in _BOOL_META_KEYS:
+            if isinstance(stored[key], bool):
+                current[key] = stored[key]
+        elif key == "profile_label":
+            lbl = _coerce_stored_profile_label(stored[key])
+            if lbl:
+                current["profile_label"] = lbl
+        else:
             current[key] = stored[key]
     prev = stored.get(PREVIOUS_STATUSLINE_META_KEY)
     previous_statusline: Optional[Dict[str, Any]] = dict(prev) if isinstance(prev, Mapping) else None
@@ -759,7 +1428,9 @@ def _save_preferences_locked(
     environ: Mapping[str, str],
     plugin_root: Optional[Path],
 ) -> Dict[str, Any]:
-    stored = _read_stored(prefs_path)
+    stored, warn = _read_stored_checked(prefs_path)
+    if warn:
+        raise ValueError(f"Refusing to overwrite invalid preferences file: {warn}")
     current, previous_statusline = _load_disk_record(stored)
     current.update(parsed_updates)
 
@@ -782,7 +1453,12 @@ def _save_preferences_locked(
 
     if previous_statusline is not None:
         current[PREVIOUS_STATUSLINE_META_KEY] = previous_statusline
-    _atomic_write_json(prefs_path, current, file_mode=0o600, restrict_parent_dir=True)
+    _atomic_write_json(
+        prefs_path,
+        current,
+        file_mode=0o600,
+        restrict_parent_dir=_is_own_state_dir(prefs_path.parent, environ),
+    )
 
     result = load_preferences(env=environ, plugin_root=plugin_root)
     result["statusline_sync"] = statusline_sync
@@ -794,7 +1470,7 @@ def save_security_settings(
     env: Optional[Mapping[str, str]] = None,
     plugin_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Validate and persist security/policy settings (excerpt policy & panel permissions)."""
+    """Validate and persist security/policy settings (excerpt policy, panel permissions, unified rollup)."""
     if not isinstance(updates, Mapping):
         raise ValueError("Security settings update must be a mapping.")
     unknown = sorted(set(updates) - SECURITY_SETTING_KEYS)
@@ -814,10 +1490,20 @@ def save_security_settings(
         parsed["panel_permissions"] = parse_bool_value(updates["panel_permissions"])
     if "detailed_panel_permissions" in updates:
         parsed["detailed_panel_permissions"] = parse_bool_value(updates["detailed_panel_permissions"])
+    if "unified_rollup" in updates:
+        want_unified = parse_bool_value(updates["unified_rollup"])
+        if want_unified and unified_rollup.is_unified_disabled_by_env(env=environ):
+            raise PermissionError("Unified rollup is disabled by TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP.")
+        parsed["unified_rollup"] = want_unified
+    if "profile_label" in updates:
+        parsed["profile_label"] = validate_profile_label(updates["profile_label"])
 
     prefs_path = get_preferences_path(env=environ)
+    unified_rollup_sync: Optional[Dict[str, Any]] = None
     with _settings_lock(env=environ):
-        stored = _read_stored(prefs_path)
+        stored, warn = _read_stored_checked(prefs_path)
+        if warn:
+            raise ValueError(f"Refusing to overwrite invalid preferences file: {warn}")
         current, previous_statusline = _load_disk_record(stored)
 
         effective_policy = parsed.get(
@@ -831,6 +1517,13 @@ def save_security_settings(
 
         if "prompt_excerpt_policy" in parsed:
             current["prompt_excerpt_policy"] = parsed["prompt_excerpt_policy"]
+        if "unified_rollup" in parsed:
+            current["unified_rollup"] = parsed["unified_rollup"]
+        if "profile_label" in parsed:
+            if parsed["profile_label"]:
+                current["profile_label"] = parsed["profile_label"]
+            else:
+                current.pop("profile_label", None)
 
         panel_sync: Optional[Dict[str, Any]] = None
         if "panel_permissions" in parsed:
@@ -890,9 +1583,90 @@ def save_security_settings(
 
         if previous_statusline is not None:
             current[PREVIOUS_STATUSLINE_META_KEY] = previous_statusline
-        _atomic_write_json(prefs_path, current, file_mode=0o600, restrict_parent_dir=True)
+        _atomic_write_json(
+            prefs_path,
+            current,
+            file_mode=0o600,
+            restrict_parent_dir=_is_own_state_dir(prefs_path.parent, environ),
+        )
+
+        if parsed.get("unified_rollup") is False:
+            if unified_rollup.delete_blocked_by_isolation_env(env=environ):
+                unified_rollup_sync = {
+                    "action": "delete_skipped_env_isolation",
+                    "deleted": False,
+                    "removed_active": False,
+                    "removed_archives": 0,
+                    "error": None,
+                }
+            else:
+                rollup_info = unified_rollup.resolve_rollup_dir_info(env=environ)
+                rollup_dir = rollup_info["path"]
+                if rollup_info["error"] or rollup_dir is None:
+                    unified_rollup_sync = {
+                        "action": "delete_error",
+                        "deleted": False,
+                        "removed_active": False,
+                        "removed_archives": 0,
+                        "error": rollup_info["error"] or "rollup_dir_unavailable",
+                    }
+                elif os.path.lexists(str(rollup_dir)):
+                    verify_err: Optional[str] = None
+                    dir_fd: Optional[int] = None
+                    try:
+                        dir_fd, _ = unified_rollup._open_verified_dir(
+                            rollup_dir, check_managed_parent=bool(rollup_info["is_default"])
+                        )
+                    except OSError as exc:
+                        verify_err = f"rollup_dir_unreadable: {exc}"
+                    finally:
+                        if dir_fd is not None:
+                            os.close(dir_fd)
+                    if verify_err is not None:
+                        unified_rollup_sync = {
+                            "action": "delete_error",
+                            "deleted": False,
+                            "removed_active": False,
+                            "removed_archives": 0,
+                            "error": verify_err,
+                        }
+                    else:
+                        canonical_root = get_profile_canonical_root(env=environ)
+                        source_id = (
+                            unified_rollup.compute_source_id(rollup_dir, canonical_root, env=environ, create=False)
+                            if canonical_root
+                            else ""
+                        )
+                        if source_id:
+                            unified_rollup_sync = unified_rollup.delete_rollup("claude", source_id, env=environ)
+                            unified_rollup_sync["action"] = "deleted"
+                        else:
+                            unified_rollup_sync = {
+                                "action": "deleted",
+                                "deleted": False,
+                                "removed_active": False,
+                                "removed_archives": 0,
+                                "error": None,
+                            }
+                else:
+                    unified_rollup_sync = {
+                        "action": "deleted",
+                        "deleted": False,
+                        "removed_active": False,
+                        "removed_archives": 0,
+                        "error": None,
+                    }
+        elif parsed.get("unified_rollup") is True:
+            unified_rollup_sync = {"enabled": True, "error": None}
+        elif "profile_label" in parsed:
+            unified_rollup_sync = {
+                "enabled": current.get("unified_rollup") is True,
+                "profile_label": parsed["profile_label"],
+                "error": None,
+            }
 
         result = load_preferences(env=environ, plugin_root=plugin_root)
         result["panel_permissions_sync"] = panel_sync
         result["detailed_panel_permissions_sync"] = detailed_sync
+        result["unified_rollup_sync"] = unified_rollup_sync
         return result

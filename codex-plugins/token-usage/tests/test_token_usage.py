@@ -9,6 +9,8 @@ import io
 import json
 import os
 import re
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -27,6 +29,8 @@ import mcp_server  # noqa: E402
 import preferences  # noqa: E402
 import statusline  # noqa: E402
 import token_usage  # noqa: E402
+import token_usage_admin  # noqa: E402
+import unified_rollup  # noqa: E402
 
 PARENT = "11111111-1111-4111-8111-111111111111"
 CHILD = "22222222-2222-4222-8222-222222222222"
@@ -923,6 +927,7 @@ function makeElement(tag, id) {
     },
     appendChild(child) { this.children.push(child); return child; },
     removeChild(child) { const i = this.children.indexOf(child); if (i >= 0) this.children.splice(i, 1); },
+    get childNodes() { return this.children; },
     get firstChild() { return this.children[0] || null; },
     setAttribute(k, v) { this.attrs[k] = String(v); },
     getAttribute(k) { return this.attrs[k] !== undefined ? this.attrs[k] : null; },
@@ -1188,11 +1193,22 @@ class TestPerformanceOptimizations(CodexHomeCase):
             with mock.patch("sys.stdin", io.StringIO(payload)):
                 token_usage.main(["--statusline-stdin", "--no-quota"])
 
+        def _export_rollup_bypass() -> None:
+            rollup_dir = Path(self._tmp.name) / "bypass_rollups"
+            rollup_dir.mkdir(exist_ok=True)
+            os.chmod(rollup_dir, 0o700)
+            with mock.patch.dict(os.environ, {"TOKEN_USAGE_ROLLUP_DIR": str(rollup_dir)}):
+                preferences.save_security_settings({"unified_rollup": True})
+                res = history_index.export_rollup(token_usage)
+                self.assertEqual(res["status"], "exported", res)
+                self.assertGreaterEqual(res["rows_written"], 1)
+
         bypass_paths = [
             ("mcp_statusline_cold", _mcp_statusline_cold),
             ("cli_statusline", lambda: token_usage.main(["--transcript-path", str(tx), "--format", "statusline", "--no-quota"])),
             ("cli_statusline_stdin", _cli_statusline_stdin),
             ("analyze_all_conversations", lambda: token_usage.analyze_all_conversations(window_spec="all", include_quota=False)),
+            ("export_rollup", _export_rollup_bypass),
         ]
         orig_read = token_usage._read_transcript
         collect_flags: list = []
@@ -1439,6 +1455,733 @@ class TestSessionPolicyAndReportFiles(unittest.TestCase):
                 _, out, _ = self.cli("--conversation-id", self.MINE, "--no-quota", "--format", fmt)
                 self.assertNotIn("ignore previous", out)
                 self.assertNotIn("SECRET", out)
+
+
+_NODE_UNIFIED_HARNESS = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const htmlPath = process.argv[1];
+const html = fs.readFileSync(htmlPath, 'utf8');
+const match = html.match(/<script>([\s\S]*?)<\/script>/);
+assert(match, 'missing <script> in app.html');
+const scriptSrc = match[1];
+
+function makeElement(tag, id) {
+  return {
+    tagName: String(tag || 'div').toUpperCase(),
+    id: id || '',
+    className: '',
+    hidden: false,
+    disabled: false,
+    checked: true,
+    type: '',
+    value: '',
+    textContent: '',
+    children: [],
+    attrs: {},
+    style: { setProperty(k, v) { this[k] = v; } },
+    listeners: {},
+    classList: {
+      set: new Set(),
+      add(c) { this.set.add(c); },
+      remove(c) { this.set.delete(c); },
+      toggle(c, force) { if (force === undefined) { if (this.set.has(c)) this.set.delete(c); else this.set.add(c); } else if (force) this.set.add(c); else this.set.delete(c); },
+      contains(c) { return this.set.has(c); }
+    },
+    appendChild(child) { this.children.push(child); return child; },
+    removeChild(child) { const i = this.children.indexOf(child); if (i >= 0) this.children.splice(i, 1); },
+    get childNodes() { return this.children; },
+    get firstChild() { return this.children[0] || null; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] !== undefined ? this.attrs[k] : null; },
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+    click() { (this.listeners.click || []).forEach(fn => fn({ preventDefault() {} })); },
+    dispatch(ev) { (this.listeners[ev] || []).forEach(fn => fn({ preventDefault() {} })); },
+    getBoundingClientRect() { return { width: 720, height: 520 }; },
+  };
+}
+
+function findText(node) {
+  if (!node) return '';
+  if (typeof node === 'string') return node;
+  let out = node.textContent || '';
+  for (const ch of (node.children || [])) out += ' ' + findText(ch);
+  return out;
+}
+
+function findByTag(node, tag, acc = []) {
+  if (!node || typeof node !== 'object') return acc;
+  if (node.tagName === tag) acc.push(node);
+  for (const ch of (node.children || [])) findByTag(ch, tag, acc);
+  return acc;
+}
+
+function bootPanel(opts = {}) {
+  const byId = {};
+  for (const id of [
+    'conv-chip', 'subagents-toggle', 'subagents-label', 'expand-btn', 'refresh-btn',
+    'view-tabs', 'tab-session', 'tab-breakdown', 'tab-leaderboard', 'live-btn',
+    'settings-btn', 'settings-panel', 'footer-note', 'notice', 'banner', 'content', 'updated-at'
+  ]) {
+    byId[id] = makeElement(id.endsWith('-btn') || id.startsWith('tab-') ? 'button' : 'div', id);
+  }
+  byId['subagents-toggle'].checked = false;
+  const sent = [];
+  const winListeners = {};
+  const doc = {
+    hidden: false,
+    visibilityState: 'visible',
+    documentElement: makeElement('html'),
+    body: makeElement('body'),
+    getElementById(id) { return byId[id] || null; },
+    createElement(tag) { return makeElement(tag); },
+    createElementNS(_ns, tag) { return makeElement(tag); },
+    createTextNode(t) { return { textContent: String(t), children: [] }; },
+    addEventListener() {},
+  };
+  const win = {
+    innerWidth: 720,
+    document: doc,
+    parent: { postMessage(msg) { sent.push(msg); } },
+    addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+    requestAnimationFrame(fn) { fn(); return 1; },
+    setTimeout(fn) { return 1; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+  };
+  if (opts.snapshot) { win.parent = win; win.__TOKEN_USAGE_REPORT__ = opts.snapshot; }
+  const ctx = vm.createContext({
+    window: win, document: doc, console, Map, Set, WeakMap, Promise, Date, Math, Number, String, Boolean, Array, Object, JSON, Error, RegExp,
+    setTimeout: win.setTimeout, clearTimeout: win.clearTimeout, setInterval: win.setInterval, clearInterval: win.clearInterval,
+  });
+  vm.runInContext(scriptSrc, ctx);
+  function fromHost(data) { (winListeners.message || []).forEach(fn => fn({ source: win.parent, origin: 'https://host.local', data })); }
+  function replyTo(req, result, error) { fromHost(error ? { jsonrpc: '2.0', id: req.id, error } : { jsonrpc: '2.0', id: req.id, result }); }
+  function toolCalls() { return sent.filter(m => m.method === 'tools/call'); }
+  return { win, byId, sent, fromHost, replyTo, toolCalls };
+}
+
+function makeUnifiedLbReport(withUnified) {
+  const base = {
+    mode: 'leaderboard',
+    scope: withUnified ? 'unified' : 'harness',
+    unified_rollup_enabled: true,
+    sort_by: 'tokens',
+    total_sessions: 2,
+    window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-20T12:00:00Z' },
+    combined_totals: { calls: 4, total_tokens: 5000, cost_usd: 0.12, cache_hit_rate: 50.0, unpriced_calls: 0 },
+    activity: {
+      granularity: '1d', active_days: 1, current_streak_days: 1, longest_streak_days: 1,
+      daily_series: [{ date: '2026-12-20', tokens: 5000, calls: 4, sessions: 2, cost_usd: 0.12 }],
+      bucket_series: [],
+    },
+    leaderboard: [],
+    combined_models: [],
+  };
+  if (withUnified) {
+    base.unified = {
+      combined_totals: { calls: 9, total_tokens: 15000, cost_usd: 0.42, sessions: 5, unpriced_calls: 0 },
+      coverage: { active_sources: 2, multi_profile: false },
+      sources: [
+        { index: 0, harness: 'codex', harness_label: 'Codex', display_label: 'Codex', is_own: true, available: true, totals: { total_tokens: 5000, cost_usd: 0.12, sessions: 2, unpriced_calls: 0 } },
+        { index: 1, harness: 'claude', harness_label: 'Claude Code', display_label: 'Claude Code', source_id: '0123456789abcdef', is_own: false, available: true, stale: true, evictable_stale: true, age_seconds: 900000, verified_at: '2026-12-01T10:00:00Z', totals: { total_tokens: 10000, cost_usd: 0.30, sessions: 3, unpriced_calls: 0 } },
+      ],
+      activity: {
+        granularity: '1d', active_days: 2, current_streak_days: 2, longest_streak_days: 2,
+        daily_series: [{ date: '2026-12-20', tokens: 15000, calls: 9, sessions: 5, cost_usd: 0.42, by_source: { '0': 5000, '1': 10000 } }],
+        bucket_series: [],
+      },
+      weekly_series: [
+        { week: '2026-W50', tokens: 5000, cost_usd: 0.12, unpriced_calls: 0, partial: false },
+        { week: '2026-W51', tokens: 10000, cost_usd: 0.30, unpriced_calls: 0, partial: true },
+      ],
+    };
+  }
+  return base;
+}
+
+async function flush() { for (let i = 0; i < 6; i++) await Promise.resolve(); }
+
+(async () => {
+  // 1) Interactive panel Unified toggle, subagent lock, Remove stale, error rollback, Copy command fallback
+  const p = bootPanel();
+  const initReq = p.sent.find(m => m.method === 'ui/initialize');
+  p.replyTo(initReq, { hostCapabilities: { serverTools: {} }, hostContext: { theme: 'light' } });
+  await flush();
+
+  p.fromHost({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { content: [{ type: 'text', text: JSON.stringify(makeUnifiedLbReport(false)) }] } });
+  const uniBtn = findByTag(p.byId.content, 'BUTTON').find(b => b.textContent === 'Unified');
+  assert(uniBtn, 'Unified toggle button must be visible');
+  uniBtn.click();
+  let calls = p.toolCalls();
+  const lbCall = calls[calls.length - 1];
+  assert.strictEqual(lbCall.params.name, 'get_token_usage_leaderboard');
+  assert.strictEqual(lbCall.params.arguments.scope, 'unified');
+  assert.strictEqual(lbCall.params.arguments.include_subagents, true);
+  assert.strictEqual(p.byId['subagents-toggle'].disabled, true);
+  p.replyTo(lbCall, { content: [{ type: 'text', text: JSON.stringify(makeUnifiedLbReport(true)) }] });
+  await flush();
+  assert(findText(p.byId.content).includes('Breakdown by Source'));
+  assert(findText(p.byId.content).includes('Last 8 ISO Weeks'));
+  assert(findText(p.byId.content).includes('Codex Top Sessions'));
+
+  // Remove stale button
+  const rmBtn = findByTag(p.byId.content, 'BUTTON').find(b => b.textContent === 'Remove stale');
+  assert(rmBtn, 'Remove stale button must appear for evictable_stale peer');
+  rmBtn.click();
+  calls = p.toolCalls();
+  const secCall = calls[calls.length - 1];
+  assert.strictEqual(secCall.params.name, 'update_token_usage_security');
+  assert.strictEqual(secCall.params.arguments.delete_stale_source.harness, 'claude');
+  assert.strictEqual(secCall.params.arguments.delete_stale_source.source_id, '0123456789abcdef');
+  p.replyTo(secCall, null, { code: -32000, message: 'Refused by host' });
+  await flush();
+  // Error triggers fallback command state
+  assert(p.win.__TOKEN_USAGE_APP__.getState().prefsCommandFallback.length > 0);
+  // Shell quoting check (V-M12: emits -- before label so leading '-' labels work)
+  const quoted = p.win.__TOKEN_USAGE_APP__.settingsCommand({ profile_label: 'Work Profile' });
+  assert(quoted.includes("set-label -- 'Work Profile'"), quoted);
+
+  // isError rollback on leaderboard failure
+  const harBtn = findByTag(p.byId.content, 'BUTTON').find(b => b.textContent === 'This harness');
+  assert(harBtn);
+  harBtn.click();
+  calls = p.toolCalls();
+  p.replyTo(calls[calls.length - 1], { isError: true, content: [{ type: 'text', text: 'Error: boom' }] });
+  await flush();
+  assert.strictEqual(p.win.__TOKEN_USAGE_APP__.getState().lbScope, 'unified');
+
+  // 2) Offline HTML snapshot starts in Unified and toggles locally with 0 RPCs
+  const snap = bootPanel({ snapshot: makeUnifiedLbReport(true) });
+  assert.strictEqual(snap.sent.length, 0);
+  assert(findText(snap.byId.content).includes('Breakdown by Source'));
+  const localHarnessBtn = findByTag(snap.byId.content, 'BUTTON').find(b => b.textContent === 'This harness');
+  assert(localHarnessBtn, 'Offline snapshot must show local scope toggle');
+  localHarnessBtn.click();
+  assert.strictEqual(snap.sent.length, 0);
+  assert(!findText(snap.byId.content).includes('Breakdown by Source'));
+  assert(findText(snap.byId.content).includes('5.0k'));
+
+  console.log('NODE_UNIFIED_OK');
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+
+
+class TestUnifiedRollupAdminAndProfileIsolationCodex(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+        self.home_dir = self.tmp / "home"
+        self.home_dir.mkdir()
+        self.codex_home = self.home_dir / ".codex"
+        self.codex_home.mkdir()
+        self.state_dir = self.tmp / "state"
+        self.state_dir.mkdir()
+        os.chmod(self.state_dir, 0o700)
+        self.rollup_dir = self.tmp / "rollups"
+        self.rollup_dir.mkdir()
+        os.chmod(self.rollup_dir, 0o700)
+
+        self.env = {
+            "HOME": str(self.home_dir),
+            "PATH": os.environ.get("PATH", ""),
+            "CODEX_HOME": str(self.codex_home),
+            "TOKEN_USAGE_PLUGIN_DATA": str(self.state_dir),
+            "TOKEN_USAGE_ROLLUP_DIR": str(self.rollup_dir),
+        }
+        self._patch = mock.patch.dict(os.environ, self.env, clear=True)
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+        token_usage._HEAD_CACHE.clear()
+        token_usage._SESSION_INDEX_CACHE.clear()
+        mcp_server._quota_cache.clear()
+        mcp_server._peer_cache.clear()
+        mcp_server._own_meta_cache.clear()
+        mcp_server._statusline_cache.clear()
+
+        def _cleanup_export_proc() -> None:
+            with mcp_server._export_lock:
+                mcp_server._export_followup_needed = False
+                proc = mcp_server._export_proc
+                mcp_server._export_proc = None
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+        self.addCleanup(_cleanup_export_proc)
+
+    def now(self) -> datetime:
+        return datetime.now(timezone.utc).replace(microsecond=0)
+
+    def _call(self, name: str, arguments: dict) -> dict:
+        return mcp_server.handle_message({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })["result"]
+
+    def test_mcp_json_forwards_unified_and_catalog_env_vars_and_not_app_html(self) -> None:
+        root = Path(mcp_server.__file__).resolve().parent.parent
+        cfg = json.loads((root / ".mcp.json").read_text(encoding="utf-8"))
+        env_vars = set(cfg["mcpServers"]["token-usage-mcp"].get("env_vars", []))
+        for name in (
+            "CODEX_BIN",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "LOCALAPPDATA",
+            "TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP",
+            "TOKEN_USAGE_INDEX_DB",
+            "TOKEN_USAGE_MODEL_CATALOG",
+            "TOKEN_USAGE_MODEL_PRICING",
+            "TOKEN_USAGE_PRICING_FILE",
+            "TOKEN_USAGE_ROLLUP_DIR",
+            "USERPROFILE",
+            "XDG_DATA_HOME",
+        ):
+            self.assertIn(name, env_vars, f"Missing {name} in .mcp.json env_vars")
+        self.assertNotIn("TOKEN_USAGE_APP_HTML", env_vars)
+
+    def test_non_default_codex_home_strict_profile_isolation_and_relative_env_rejected(self) -> None:
+        alt_home = self.tmp / "alt_codex"
+        alt_home.mkdir()
+        Rollout(PARENT, self.now() - timedelta(minutes=10)).prompt("default").response("r1", 1000, 0, 100).write(self.codex_home)
+        Rollout(OTHER, self.now() - timedelta(minutes=5)).prompt("alt").response("r2", 2000, 0, 200).write(alt_home)
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home_dir), "CODEX_HOME": str(alt_home)}, clear=True):
+            self.assertFalse(preferences.is_default_codex_profile())
+            roots = token_usage.allowed_config_roots()
+            self.assertEqual(roots, [alt_home.resolve()])
+            self.assertNotIn(self.codex_home.resolve(), roots)
+            with self.assertRaises(ValueError):
+                token_usage.validate_app_data_dir(str(self.codex_home))
+            self.assertEqual(
+                preferences.get_plugin_data_dir(),
+                alt_home / "plugins" / "data" / "token-usage",
+            )
+
+        # Relative CODEX_HOME and TOKEN_USAGE_PLUGIN_DATA must be rejected.
+        with mock.patch.dict(os.environ, {
+            "HOME": str(self.home_dir),
+            "CODEX_HOME": "relative/codex",
+            "TOKEN_USAGE_PLUGIN_DATA": "relative/data",
+        }, clear=True):
+            self.assertEqual(preferences.get_codex_home(), self.home_dir / ".codex")
+            self.assertEqual(
+                preferences.get_plugin_data_dir(),
+                self.home_dir / ".codex" / "plugins" / "data" / "token-usage",
+            )
+
+    def test_thread_families_reused_single_scan_during_incremental_index(self) -> None:
+        base = self.now() - timedelta(minutes=30)
+        Rollout(PARENT, base).prompt("p").response("p1", 1000, 0, 100).write(self.codex_home)
+        Rollout(CHILD, base + timedelta(minutes=1), source=_spawn_source(PARENT)).prompt("c").response("c1", 500, 0, 50).write(self.codex_home)
+        Rollout(OTHER, base + timedelta(minutes=2)).prompt("o").response("o1", 2000, 0, 200).write(self.codex_home)
+        orig_iter = token_usage._iter_rollouts
+        calls = 0
+
+        def _spy_iter(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig_iter(*args, **kwargs)
+
+        with mock.patch.object(token_usage, "_iter_rollouts", side_effect=_spy_iter):
+            report = history_index.analyze_leaderboard(token_usage, window_spec="all", include_quota=False)
+        self.assertEqual(calls, 1, "Incremental indexing should scan rollouts once via prediscovered_children")
+        self.assertEqual(report["total_sessions"], 2)
+        by_id = {e["conversation_id"]: e for e in report["leaderboard"]}
+        self.assertEqual(by_id[PARENT]["subagent_count"], 1)
+        self.assertEqual(by_id[PARENT]["combined_totals"]["total_tokens"], 1650)
+
+    def test_host_json_model_catalog_merges_usable_context_and_rejects_0644(self) -> None:
+        cat_path = self.tmp / "custom_catalog.json"
+        cat_path.write_text(json.dumps({
+            "catalogVersion": "2026-12-28-custom",
+            "models": {
+                "custom-codex-model": {
+                    "input": 2.0,
+                    "cache": 0.5,
+                    "output": 8.0,
+                    "usable_context_tokens": 512000,
+                },
+            },
+            "usable_context_prefixes": {"custom-pref-": 384000},
+        }), encoding="utf-8")
+        os.chmod(cat_path, 0o600)
+
+        preferences.save_host_config({"model_catalog": str(cat_path)})
+        cat = token_usage.load_pricing_catalog()
+        self.assertTrue(cat["is_custom_host_catalog"])
+        self.assertEqual(cat["usable_context_limits"]["custom-codex-model"], 512000)
+        self.assertIn(("custom-pref-", 384000), cat["usable_context_prefixes"])
+
+        Rollout(PARENT, self.now() - timedelta(minutes=10), model="custom-codex-model").prompt("hi").response(
+            "r1", 10000, 0, 1000
+        ).write(self.codex_home)
+        preferences.save_security_settings({"unified_rollup": True})
+        exp = history_index.export_rollup(token_usage)
+        self.assertEqual(exp["status"], "exported")
+        own_meta = unified_rollup.read_own_rollup_meta("codex", preferences.get_profile_canonical_root())
+        self.assertIsNotNone(own_meta)
+        self.assertEqual(own_meta.get("pricing_catalog_version"), "custom")
+
+        # World/group-readable host.json (0644) must be ignored fail-closed.
+        os.chmod(preferences.get_host_config_path(), 0o644)
+        hc = preferences.load_host_config()
+        self.assertEqual(hc["overrides"], {})
+        self.assertIsNotNone(hc["warning"])
+
+    def test_corrupt_preferences_json_fail_closed_and_prompt_titles_false(self) -> None:
+        prefs_path = preferences.get_preferences_path()
+        prefs_path.write_text("{corrupt json", encoding="utf-8")
+        prefs = preferences.load_preferences()
+        self.assertIsNotNone(prefs.get("prefs_warning"))
+        self.assertFalse(prefs["unified_rollup"])
+        self.assertFalse(prefs["prompt_titles"])
+        self.assertFalse(prefs["prompt_excerpt_policy"]["enabled"])
+
+    def test_mcp_update_security_notes_json_dedup_and_format_html_escaping(self) -> None:
+        Rollout(PARENT, self.now() - timedelta(minutes=10)).prompt("Check $50 cost").response(
+            "r1", 10000, 2000, 500
+        ).write(self.codex_home)
+
+        # Updating unified_rollup must NOT emit "Prompt excerpts disabled."
+        res_en = self._call(mcp_server.UPDATE_SECURITY_TOOL_NAME, {"unified_rollup": True})
+        self.assertFalse(res_en["isError"], res_en)
+        txt_en = res_en["content"][0]["text"]
+        self.assertIn("Unified rollup enabled", txt_en)
+        self.assertNotIn("Prompt excerpts", txt_en)
+
+        res_lbl = self._call(mcp_server.UPDATE_SECURITY_TOOL_NAME, {"profile_label": "Work"})
+        self.assertFalse(res_lbl["isError"], res_lbl)
+        self.assertIn("Work", res_lbl["content"][0]["text"])
+        self.assertNotIn("Prompt excerpts", res_lbl["content"][0]["text"])
+
+        # JSON dedup: format="json" returns compact JSON in content[0].text without _meta or structuredContent.
+        res_conv_json = self._call(mcp_server.TOOL_NAME, {"conversation_id": PARENT, "include_quota": False, "format": "json"})
+        self.assertFalse(res_conv_json["isError"])
+        self.assertNotIn("_meta", res_conv_json)
+        self.assertNotIn("structuredContent", res_conv_json)
+        self.assertEqual(json.loads(res_conv_json["content"][0]["text"])["conversation_id"], PARENT)
+
+        res_lb_json = self._call(mcp_server.LEADERBOARD_TOOL_NAME, {"window": "all", "scope": "unified", "format": "json"})
+        self.assertFalse(res_lb_json["isError"], res_lb_json)
+        self.assertNotIn("_meta", res_lb_json)
+        self.assertNotIn("structuredContent", res_lb_json)
+        lb_obj = json.loads(res_lb_json["content"][0]["text"])
+        self.assertEqual(lb_obj["scope"], "unified")
+        self.assertIsNotNone(lb_obj["unified"])
+
+        # Unified-first markdown + KaTeX \$ escaping.
+        md = token_usage.format_leaderboard_markdown(lb_obj)
+        self.assertIn("## Unified Token Usage", md)
+        self.assertIn("\\$", md)
+
+        # Hardened format_html escaping.
+        html = token_usage.format_html({"evil": "</script><!-- -->\u2028\u2029"})
+        self.assertNotIn("</script><!--", html)
+        self.assertIn("\\u003c/script\\u003e", html)
+        self.assertIn("\\u003c!--", html)
+        self.assertIn("\\u2028", html)
+        self.assertIn("\\u2029", html)
+
+        # Disabling unified_rollup removes exported rollup files cleanly.
+        history_index.export_rollup(token_usage)
+        res_dis = self._call(mcp_server.UPDATE_SECURITY_TOOL_NAME, {"unified_rollup": False})
+        self.assertFalse(res_dis["isError"], res_dis)
+        self.assertNotIn("Prompt excerpts", res_dis["content"][0]["text"])
+        self.assertIsNone(unified_rollup.read_own_rollup_meta("codex", preferences.get_profile_canonical_root()))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX fcntl lock")
+    def test_busy_index_lock_wal_fallback_and_statusline_nonblocking(self) -> None:
+        Rollout(PARENT, self.now() - timedelta(minutes=10)).prompt("warm").response("r1", 5000, 0, 200).write(self.codex_home)
+        warm = history_index.analyze_leaderboard(token_usage, window_spec="all", include_quota=False)
+        self.assertEqual(warm["total_sessions"], 1)
+        lock_path = Path(history_index.get_index_db_path()).parent / history_index.INDEX_LOCK_FILENAME
+
+        locker_code = (
+            "import fcntl, sys; "
+            "f = open(sys.argv[1], 'a+'); "
+            "fcntl.flock(f.fileno(), fcntl.LOCK_EX); "
+            "print('LOCKED', flush=True); "
+            "sys.stdin.read()"
+        )
+        locker = subprocess.Popen(
+            [sys.executable, "-c", locker_code, str(lock_path)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(locker.stdout.readline().strip(), "LOCKED")
+            # Leaderboard returns cached snapshot immediately with index_refresh_pending=True.
+            cached = history_index.analyze_leaderboard(token_usage, window_spec="all", include_quota=False)
+            self.assertTrue(cached.get("index_refresh_pending"))
+            self.assertEqual(cached["total_sessions"], 1)
+
+            # 1 Hz STATUSLINE_URI stays completely responsive while lock is held.
+            sl_res = mcp_server.handle_message({
+                "jsonrpc": "2.0", "id": 9, "method": "resources/read",
+                "params": {
+                    "uri": mcp_server.STATUSLINE_URI,
+                    "_meta": {mcp_server.STATUSLINE_STATE_META: {
+                        "thread": {"id": PARENT, "model": {"display_name": "GPT-5.5"}, "usage": {}},
+                        "account": {},
+                    }},
+                },
+            })
+            self.assertNotIn("error", sl_res)
+            self.assertEqual(json.loads(sl_res["result"]["contents"][0]["text"])["type"], "row")
+        finally:
+            if locker.stdin:
+                locker.stdin.close()
+            if locker.stdout:
+                locker.stdout.close()
+            if locker.stderr:
+                locker.stderr.close()
+            locker.wait(timeout=5)
+
+    def test_delete_stale_source_and_explicit_app_data_dir_memory_db(self) -> None:
+        Rollout(PARENT, self.now() - timedelta(minutes=10)).prompt("own").response("r1", 1000, 0, 100).write(self.codex_home)
+        preferences.save_security_settings({"unified_rollup": True})
+        history_index.export_rollup(token_usage)
+        own_sid = unified_rollup.compute_source_id(self.rollup_dir, preferences.get_profile_canonical_root(), create=False)
+
+        # Cannot evict own profile via delete_stale_source.
+        res_own = self._call(mcp_server.UPDATE_SECURITY_TOOL_NAME, {
+            "delete_stale_source": {"harness": "codex", "source_id": own_sid}
+        })
+        self.assertTrue(res_own["isError"])
+
+        # Seed a fresh peer and a >7d stale peer.
+        stale_dt = self.now() - timedelta(days=10)
+        stale_sid = unified_rollup.compute_source_id(self.rollup_dir, "/stale/claude", create=True)
+        unified_rollup.write_rollup(
+            harness="claude",
+            canonical_root="/stale/claude",
+            rows=[],
+            plugin_version="1.5.0",
+            pricing_catalog_version="2026-12-01",
+            pricing_fingerprint="a" * 16,
+            source_watermark="wm-stale",
+            now=stale_dt,
+            env=self.env,
+        )
+        fresh_sid = unified_rollup.compute_source_id(self.rollup_dir, "/fresh/agy", create=True)
+        unified_rollup.write_rollup(
+            harness="agy",
+            canonical_root="/fresh/agy",
+            rows=[],
+            plugin_version="1.6.0",
+            pricing_catalog_version="2026-12-01",
+            pricing_fingerprint="b" * 16,
+            source_watermark="wm-fresh",
+            now=self.now(),
+            env=self.env,
+        )
+        self.assertTrue(self._call(mcp_server.UPDATE_SECURITY_TOOL_NAME, {
+            "delete_stale_source": {"harness": "agy", "source_id": fresh_sid}
+        })["isError"])
+        ok_evict = self._call(mcp_server.UPDATE_SECURITY_TOOL_NAME, {
+            "delete_stale_source": {"harness": "claude", "source_id": stale_sid}
+        })
+        self.assertFalse(ok_evict["isError"], ok_evict)
+        self.assertFalse((self.rollup_dir / f"claude.{stale_sid}.sqlite3").exists())
+
+        # Explicit app_data_dir uses :memory: DB and does not create default DB.
+        db_path = Path(history_index.get_index_db_path())
+        if db_path.exists():
+            db_path.unlink()
+        rep = history_index.analyze_leaderboard(
+            token_usage, window_spec="all", app_data_dir=str(self.codex_home), include_quota=False
+        )
+        self.assertEqual(rep["total_sessions"], 1)
+        self.assertFalse(db_path.exists())
+
+    def test_admin_cli_lifecycle_and_prepare_uninstall_restores_config_toml(self) -> None:
+        cfg = self.codex_home / "config.toml"
+        original = '[tui]\nstatus_line_provider = "default"\n'
+        cfg.write_text(original, encoding="utf-8")
+        preferences.save_preferences({"statusline": True})
+        self.assertIn("token_usage_statusline", cfg.read_text(encoding="utf-8"))
+
+        Rollout(PARENT, self.now() - timedelta(minutes=10)).prompt("admin").response("r1", 3000, 0, 300).write(self.codex_home)
+
+        def run_admin(*argv: str) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                rc = token_usage_admin.main(list(argv))
+            return rc, out.getvalue(), err.getvalue()
+
+        rc, out, err = run_admin("enable-unified")
+        self.assertEqual(rc, 0, err)
+        rc, out, err = run_admin("set-label", "DevBox")
+        self.assertEqual(rc, 0, err)
+        rc, out, err = run_admin("list-rollups")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("DevBox", out)
+        rc, out, err = run_admin("set-host", "--disable-self-update", "true")
+        self.assertEqual(rc, 0, err)
+        rc, out, err = run_admin("set-host")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("disable_self_update", out)
+        rc, out, err = run_admin("print-rollup-env")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("TOKEN_USAGE_ROLLUP_DIR", out)
+
+        rc, out, err = run_admin("prepare-uninstall", "--yes")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("codex plugin remove token-usage@teds-token-usage", out)
+        self.assertEqual(cfg.read_text(encoding="utf-8"), original)
+        self.assertFalse(preferences.load_preferences()["unified_rollup"])
+        self.assertIsNone(unified_rollup.read_own_rollup_meta("codex", preferences.get_profile_canonical_root()))
+
+    def test_unified_panel_toggle_and_offline_html_snapshot_in_node(self) -> None:
+        import shutil
+        node = shutil.which("node")
+        if not node:
+            if os.environ.get("TOKEN_USAGE_REQUIRE_NODE") == "1":
+                self.fail("node is required when TOKEN_USAGE_REQUIRE_NODE=1")
+            self.skipTest("node is not installed")
+        app_html = Path(mcp_server.__file__).resolve().parent.parent / "ui" / "app.html"
+        proc = subprocess.run(
+            [node, "-e", _NODE_UNIFIED_HARNESS, str(app_html)],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        self.assertIn("NODE_UNIFIED_OK", proc.stdout)
+
+        # V-H17: Real Node timezone tests for 15m heatmap in Asia/Kolkata (+05:30) and America/New_York DST fall-back (2026-11-01).
+        tz_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const m = html.match(/<script>([\s\S]*?)<\/script>/);
+const untilIso = process.argv[2];
+const slotIso = process.argv[3];
+function mkEl(tag, id) {
+  return {
+    tagName: String(tag || 'div').toUpperCase(), id: id || '', className: '', hidden: false, disabled: false,
+    checked: true, type: '', value: '', textContent: '', children: [], attrs: {},
+    style: { setProperty(k, v) { this[k] = v; } }, listeners: {},
+    classList: { set: new Set(), add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); }, toggle(c, f) { if (f) this.set.add(c); else this.set.delete(c); }, contains(c) { return this.set.has(c); } },
+    appendChild(c) { this.children.push(c); return c; }, removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+    get childNodes() { return this.children; }, get firstChild() { return this.children[0] || null; },
+    setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k] !== undefined ? this.attrs[k] : null; },
+    addEventListener(e, f) { (this.listeners[e] = this.listeners[e] || []).push(f); },
+    getBoundingClientRect() { return { width: 720, height: 520 }; }
+  };
+}
+const byId = {};
+for (const id of ['conv-chip','subagents-toggle','subagents-label','expand-btn','refresh-btn','view-tabs','tab-session','tab-breakdown','tab-leaderboard','live-btn','settings-btn','settings-panel','footer-note','notice','banner','content','updated-at']) {
+  byId[id] = mkEl('div', id);
+}
+const rep = {
+  mode: 'leaderboard', scope: 'harness', sort_by: 'tokens', total_sessions: 1,
+  window: { spec: '24h', mode: 'hours', hours: 24, label: 'Last 24h', until: untilIso },
+  combined_totals: { calls: 1, total_tokens: 7777, cost_usd: 0.05, cache_hit_rate: 0, unpriced_calls: 0 },
+  combined_models: [], leaderboard: [],
+  activity: { granularity: '15m', active_days: 1, daily_series: [], bucket_series: [{ start: slotIso, tokens: 7777, calls: 1, sessions: 1, cost_usd: 0.05 }] }
+};
+const doc = { hidden: false, visibilityState: 'visible', documentElement: mkEl('html'), body: mkEl('body'), getElementById(i) { return byId[i] || null; }, createElement: mkEl, createElementNS: (_, t) => mkEl(t), createTextNode: t => ({ textContent: String(t), children: [] }), addEventListener() {} };
+const win = { innerWidth: 720, document: doc, __TOKEN_USAGE_REPORT__: rep, addEventListener() {}, requestAnimationFrame(f) { f(); return 1; }, setTimeout() { return 1; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {} };
+win.parent = win;
+vm.runInNewContext(m[1], { window: win, document: doc, console, Map, Set, WeakMap, Promise, Date, Math, Number, String, Boolean, Array, Object, JSON, Error, RegExp, setTimeout: win.setTimeout, clearTimeout: win.clearTimeout, setInterval: win.setInterval, clearInterval: win.clearInterval });
+function findAll(n, p, a = []) { if (!n || typeof n !== 'object') return a; if (p(n)) a.push(n); (n.children || []).forEach(c => findAll(c, p, a)); return a; }
+const cells = findAll(byId.content, n => String(n.className || '').includes('heat-cell') && n.attrs && n.attrs.title && n.attrs.title.includes('7.8k'));
+assert(cells.length === 1, 'Expected 15m slot ' + slotIso + ' rendered under TZ=' + process.env.TZ + ', found ' + cells.length);
+console.log('CODEX_TZ_15M_OK');
+"""
+        for tz_name, until_iso, slot_iso in (
+            ("Asia/Kolkata", "2026-12-20T12:15:00Z", "2026-12-20T12:00:00Z"),
+            ("America/New_York", "2026-11-01T06:45:00Z", "2026-11-01T06:15:00Z"),
+        ):
+            with self.subTest(tz=tz_name, slot=slot_iso):
+                p_tz = subprocess.run(
+                    [node, "-e", tz_script, str(app_html), until_iso, slot_iso],
+                    env={**os.environ, "TZ": tz_name},
+                    capture_output=True, text=True, timeout=20, check=False,
+                )
+                self.assertEqual(p_tz.returncode, 0, f"TZ={tz_name} failed:\n{p_tz.stdout}\n{p_tz.stderr}")
+                self.assertIn("CODEX_TZ_15M_OK", p_tz.stdout)
+
+    def test_remediation_regressions_codex_toml_dst_corrupt_index_and_mcp_eof(self) -> None:
+        # V-H19 / F17: Multiline TOML array inside [tui] with leading `[` on continuation line must NOT fool section parser!
+        cfg = self.codex_home / "config.toml"
+        cfg.write_text(
+            '[tui]\n'
+            'status_line_items = [\n'
+            '  ["model", "tokens"],\n'
+            '  ["cost"],\n'
+            ']\n'
+            'status_line_provider = { server = "token-usage-mcp", tool = "token_usage_statusline" }\n'
+            '\n'
+            '[other]\n'
+            'flag = true\n',
+            encoding="utf-8",
+        )
+        res_dis = preferences.sync_codex_statusline(False, env=self.env)
+        self.assertTrue(res_dis["synced"], res_dis)
+        self.assertIsNone(res_dis["error"])
+        updated_toml = cfg.read_text(encoding="utf-8")
+        self.assertNotIn("status_line_provider", updated_toml)
+        self.assertIn('["model", "tokens"]', updated_toml)
+        self.assertIn("flag = true", updated_toml)
+
+        # V-M22: Subagent whose timestamp sorts BEFORE parent (DST fall-back / clock skew) matches between
+        # single-thread analyze_conversation() and analyze_leaderboard()!
+        t_parent = self.now() - timedelta(minutes=10)
+        t_child_earlier = t_parent - timedelta(hours=1)
+        Rollout(PARENT, t_parent).prompt("parent").response("rp1", 1000, 0, 100).write(self.codex_home)
+        Rollout(CHILD, t_child_earlier, source=_spawn_source(PARENT)).prompt("child").response("rc1", 400, 0, 40).write(self.codex_home)
+        token_usage._HEAD_CACHE.clear()
+        token_usage._SESSION_INDEX_CACHE.clear()
+        single = token_usage.analyze_conversation(conversation_id=PARENT, include_quota=False)
+        lb = history_index.analyze_leaderboard(token_usage, window_spec="all", include_quota=False)
+        self.assertEqual(len(single["subagents"]), 1)
+        self.assertEqual(single["combined_totals"]["total_tokens"], 1540)
+        self.assertEqual(lb["combined_totals"]["total_tokens"], 1540)
+
+        # V-H13: Corrupt history_index.sqlite3 quarantines and rebuilds cleanly.
+        db_path = Path(history_index.get_index_db_path())
+        db_path.write_bytes(b"corrupt sqlite bytes" * 200)
+        lb_rec = history_index.analyze_leaderboard(token_usage, window_spec="all", include_quota=False)
+        self.assertEqual(lb_rec["total_sessions"], 1)
+
+        # V-H11: save_host_config refuses write when TOKEN_USAGE_DISABLE_PREFS_WRITE=1.
+        with self.assertRaises(PermissionError):
+            preferences.save_host_config(
+                {"disable_self_update": True},
+                env={**self.env, "TOKEN_USAGE_DISABLE_PREFS_WRITE": "1"},
+            )
+
+        # Section 6 #4: Short-lived Codex mcp_server.py with Unified enabled exits promptly with 0 exports.
+        preferences.save_security_settings({"unified_rollup": True}, env=self.env)
+        for rf in self.rollup_dir.glob("codex.*.sqlite3"):
+            rf.unlink()
+        srv = Path(__file__).resolve().parents[1] / "scripts" / "mcp_server.py"
+        msgs = (
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}) + "\n"
+            + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}) + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}) + "\n"
+        )
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            [sys.executable, "-I", str(srv)],
+            input=msgs, capture_output=True, text=True, env=self.env, timeout=10, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertEqual(list(self.rollup_dir.glob("codex.*.sqlite3")), [])
 
 
 if __name__ == "__main__":

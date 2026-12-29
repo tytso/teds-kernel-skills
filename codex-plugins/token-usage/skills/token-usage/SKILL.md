@@ -13,9 +13,10 @@ description: >-
   cost, which tools or turns cost the most, why the cost jumped, which models,
   or how much of their limits remain for the current
   thread or recent threads, for a leaderboard of the heaviest or most
-  expensive threads, for generation speed (tok/s), or to enable or disable
-  the token-usage status line, or to check for or install a token-usage
-  plugin update.
+  expensive threads (or unified cross-harness / cross-profile totals across
+  opted-in agents), for generation speed (tok/s), to enable or disable the
+  token-usage status line, to configure or uninstall token-usage, or to check
+  for or install a token-usage plugin update.
 license: MIT
 ---
 
@@ -124,11 +125,16 @@ sections if the user wants the detail.
 ## Leaderboard (`leaderboard`)
 
 When the user asks for a leaderboard, their heaviest, most expensive, or
-fastest threads, or all-time / 30-day / 7-day rankings:
+fastest threads, all-time / 30-day / 7-day rankings, or combined totals across
+harnesses / profiles:
 
 1. Call `get_token_usage_leaderboard` with:
    - `window`: `"all"` (default), `"30d"`, `"7d"`, a number of hours, `"5h"`, or
      `"weekly"`
+   - `scope`: `"harness"` (default) for this Codex profile only, or `"unified"`
+     **only** when the user explicitly asks for unified / cross-harness /
+     cross-profile totals across opted-in agents (Antigravity, Claude Code,
+     Codex). Unified mode requires prior opt-in (`unified_rollup`).
    - `sort_by`: `"tokens"` (default), `"cost"`, `"output"`, `"calls"`,
      `"cache_savings"`, `"speed"`, or `"recent"`
    - `limit`: `10`, or the number the user asked for (at most 100)
@@ -137,13 +143,28 @@ fastest threads, or all-time / 30-day / 7-day rankings:
 2. If the MCP tool is unavailable, run:
    ```bash
    python3 "<plugin>/scripts/token_usage.py" --leaderboard --all all --sort tokens --top 10 --format markdown
+   # Add --unified for cross-harness / cross-profile totals:
+   python3 "<plugin>/scripts/token_usage.py" --leaderboard --unified --all all --format markdown
    ```
 3. Present the report verbatim. Threads marked `†` are ones whose rollout has
    since been deleted; their totals come from the plugin's history index.
 
 For the leaderboard as a dashboard, write it with
 `--leaderboard --all all --sort tokens --top 25 --format html --output "$HOME/.codex/plugins/data/token-usage/reports/leaderboard.html"`
-and handle it as in **Dashboard** above.
+(adding `--unified` if requested) and handle it as in **Dashboard** above.
+
+## Unified roll-up, configuration & uninstall
+
+- **Opting in / out of Unified roll-up or setting a profile label**: Only when
+  the user explicitly asks, call `update_token_usage_security` with
+  `unified_rollup: true` (or `false`, which deletes this profile's active and
+  archived rollup files), `profile_label: "<label>"`, or
+  `delete_stale_source: {"harness": "...", "source_id": "..."}` (for a peer
+  stale > 7 days).
+- **Configure or uninstall `token-usage`**: Call read-only
+  `get_token_usage_preferences` and print the pre-resolved terminal commands in
+  `admin_commands` (`wizard`, `prepare_uninstall`, `enable_unified`, etc.) so
+  the user can run `scripts/token_usage_admin.py` directly in their terminal.
 
 ## Status line (`statusline on` / `statusline off`)
 

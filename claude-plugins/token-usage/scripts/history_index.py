@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
-"""Incremental SQLite history index and cross-session leaderboard for Claude Code.
+"""Incremental SQLite history index, cross-session leaderboard, and unified rollup for Claude Code.
 
 The index stores every counted response of every local session as a priced
 row, keyed by the session's transcript signature (size and mtime of the
@@ -24,13 +24,27 @@ all-time leaderboard keeps covering them.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import sqlite3
 import sys
+import time
+import uuid
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -38,9 +52,11 @@ if SCRIPT_DIR not in sys.path:
 
 import preferences  # noqa: E402
 import speed_telemetry  # noqa: E402
+import unified_rollup  # noqa: E402
 
 SCHEMA_VERSION = "2"
 VALID_SORT_BY = frozenset({"tokens", "cost", "output", "calls", "cache_savings", "recent", "speed"})
+VALID_SCOPES = frozenset({"harness", "unified"})
 DEFAULT_LEADERBOARD_LIMIT = 10
 MAX_LEADERBOARD_LIMIT = 100
 MAX_HEATMAP_DAYS = 366
@@ -48,6 +64,10 @@ HEATMAP_15M_MAX_HOURS = 24.0
 HEATMAP_1H_MAX_HOURS = 168.0  # 7 days
 HEATMAP_6H_MAX_HOURS = 840.0  # 35 days
 DB_FILENAME = "history_index.sqlite3"
+INDEX_LOCK_FILENAME = ".index_refresh.lock"
+COMMIT_BATCH_SESSIONS = 50
+COMMIT_BATCH_RECORDS = 10_000
+SQLITE_BUSY_TIMEOUT_MS = 5000
 
 _SUM_FIELDS: Tuple[str, ...] = (
     "input_tokens",
@@ -69,6 +89,11 @@ _COST_FIELDS: Tuple[str, ...] = (
     "cache_savings_usd",
 )
 
+_BUCKET_15M_EXPR = (
+    "substr(r.ts, 1, 14) || "
+    "printf('%02d', (CAST(substr(r.ts, 15, 2) AS INTEGER) / 15) * 15)"
+)
+
 
 def get_index_db_path(env: Optional[Mapping[str, str]] = None) -> Path:
     """Resolve the SQLite index path; never inside a caller-chosen config dir."""
@@ -76,9 +101,184 @@ def get_index_db_path(env: Optional[Mapping[str, str]] = None) -> Path:
     explicit = (environ.get("TOKEN_USAGE_INDEX_DB") or "").strip()
     if explicit:
         return Path(explicit).expanduser()
-    # $CLAUDE_PLUGIN_DATA, else the directory Claude Code uses for this
-    # plugin, so CLI runs share the MCP server's index.
     return preferences.get_plugin_data_dir(env=environ) / DB_FILENAME
+
+
+def _maybe_chmod_private_dir(
+    target_dir: Path,
+    *,
+    existed_before: bool,
+    env: Optional[Mapping[str, str]] = None,
+) -> None:
+    """Restrict permissions to 0700 only for newly created dirs or the plugin's own data dir."""
+    try:
+        is_state_dir = os.path.abspath(str(target_dir)) == os.path.abspath(
+            str(preferences.get_plugin_data_dir(env=env))
+        )
+    except Exception:
+        is_state_dir = False
+    if not existed_before or is_state_dir:
+        try:
+            os.chmod(target_dir, 0o700)
+        except OSError:
+            pass
+
+
+def _is_sqlite_busy_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _quarantine_corrupt_index_db(db_path: Path) -> bool:
+    """Move aside a corrupt on-disk SQLite index so it can be cleanly rebuilt."""
+    try:
+        if not os.path.lexists(str(db_path)):
+            return False
+        lst = os.lstat(str(db_path))
+        if unified_rollup._is_reparse_or_symlink(lst):
+            return False
+    except OSError:
+        return False
+    stamp = int(time.time())
+    moved = False
+    for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        try:
+            if not os.path.lexists(str(p)):
+                continue
+            st = os.lstat(str(p))
+            if unified_rollup._is_reparse_or_symlink(st):
+                continue
+            corrupt_dst = p.with_name(f"{p.name}.corrupt.{stamp}")
+            try:
+                os.replace(str(p), str(corrupt_dst))
+            except OSError:
+                os.unlink(str(p))
+            if p == db_path:
+                moved = True
+        except OSError:
+            continue
+    return moved
+
+
+@contextmanager
+def _try_index_refresh_lock(
+    db_path: Optional[Path],
+    *,
+    blocking: bool = False,
+    wait_seconds: float = 0.0,
+    timeout: float = 10.0,
+    env: Optional[Mapping[str, str]] = None,
+) -> Iterator[bool]:
+    """Acquire `.index_refresh.lock` alongside db_path; yields True if acquired."""
+    if db_path is None:
+        yield True
+        return
+    lock_path = db_path.parent / INDEX_LOCK_FILENAME
+    try:
+        parent_existed = db_path.parent.exists()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        _maybe_chmod_private_dir(db_path.parent, existed_before=parent_existed, env=env)
+        if os.path.lexists(str(lock_path)):
+            lst = os.lstat(str(lock_path))
+            if unified_rollup._is_reparse_or_symlink(lst):
+                yield False
+                return
+    except OSError:
+        yield False
+        return
+
+    fd: Optional[int] = None
+    try:
+        fd = os.open(
+            str(lock_path),
+            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+    except OSError:
+        yield False
+        return
+
+    locked = False
+    try:
+        max_wait = max(wait_seconds, timeout) if blocking else max(0.0, wait_seconds)
+        deadline = time.monotonic() + max_wait
+        while True:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except (BlockingIOError, OSError):
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+            elif msvcrt is not None:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+            else:
+                locked = True
+                break
+        yield locked
+    finally:
+        if locked:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _ensure_meta_counters(con: sqlite3.Connection) -> Tuple[str, int]:
+    """Ensure index_incarnation and index_generation exist in meta and return them."""
+    row_inc = con.execute("SELECT value FROM meta WHERE key = 'index_incarnation'").fetchone()
+    if row_inc and isinstance(row_inc[0], str) and row_inc[0].strip():
+        inc = row_inc[0].strip()
+    else:
+        inc = uuid.uuid4().hex
+        con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('index_incarnation', ?)", (inc,))
+    row_gen = con.execute("SELECT value FROM meta WHERE key = 'index_generation'").fetchone()
+    try:
+        gen = int(row_gen[0]) if row_gen else 0
+    except (TypeError, ValueError):
+        gen = 0
+    if row_gen is None:
+        con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('index_generation', ?)", (str(gen),))
+    return inc, gen
+
+
+def _bump_index_generation(con: sqlite3.Connection) -> int:
+    """Increment index_generation inside the caller's active SQLite transaction."""
+    _inc, gen = _ensure_meta_counters(con)
+    new_gen = gen + 1
+    con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('index_generation', ?)", (str(new_gen),))
+    return new_gen
+
+
+def _read_meta_counters_ro(con: sqlite3.Connection) -> Tuple[str, int]:
+    try:
+        row_inc = con.execute("SELECT value FROM meta WHERE key = 'index_incarnation'").fetchone()
+        row_gen = con.execute("SELECT value FROM meta WHERE key = 'index_generation'").fetchone()
+        inc = str(row_inc[0]) if row_inc else "0"
+        gen = int(row_gen[0]) if row_gen else 0
+        return inc, gen
+    except (sqlite3.Error, TypeError, ValueError):
+        return "0", 0
 
 
 def _create_schema(con: sqlite3.Connection) -> None:
@@ -90,6 +290,16 @@ def _create_schema(con: sqlite3.Connection) -> None:
         con.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
             (SCHEMA_VERSION,),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('index_incarnation', ?)",
+            (uuid.uuid4().hex,),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('index_generation', '0')"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('scoped_dup_repaired', '1')"
         )
     con.execute(
         """
@@ -128,35 +338,113 @@ def _create_schema(con: sqlite3.Connection) -> None:
     )
     con.execute("CREATE INDEX IF NOT EXISTS records_session ON records (session_id)")
     con.execute("CREATE INDEX IF NOT EXISTS records_msg ON records (msg_key)")
+    _ensure_meta_counters(con)
     con.commit()
 
 
-def _open_index_db(db_path: Optional[Path]) -> Tuple[sqlite3.Connection, bool]:
-    """Open (or create) the on-disk index; fall back to an in-memory one.
+def _open_index_db_readonly(db_path: Path) -> Optional[sqlite3.Connection]:
+    """Open an existing on-disk SQLite index strictly read-only (zero WAL/DDL writes)."""
+    con: Optional[sqlite3.Connection] = None
+    try:
+        if not os.path.lexists(str(db_path)):
+            return None
+        lst = os.lstat(str(db_path))
+        if unified_rollup._is_reparse_or_symlink(lst) or not db_path.is_file():
+            return None
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        con.execute("PRAGMA query_only = ON")
+        con.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+        # Verify expected schema exists before serving snapshot.
+        row = con.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        if row is None or row[0] != SCHEMA_VERSION:
+            con.close()
+            return None
+        return con
+    except (sqlite3.Error, OSError):
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+        return None
 
-    Returns the connection and whether it is persistent.
-    """
-    if db_path is not None:
+
+def _db_has_populated_sessions(db_path: Path) -> bool:
+    """Return True if an existing on-disk index has at least one indexed session row."""
+    ro = _open_index_db_readonly(db_path)
+    if ro is None:
+        return False
+    try:
+        return ro.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() is not None
+    except sqlite3.Error:
+        return False
+    finally:
         try:
-            if not db_path.is_symlink() and not db_path.parent.is_symlink():
-                db_path.parent.mkdir(parents=True, exist_ok=True)
+            ro.close()
+        except sqlite3.Error:
+            pass
+
+
+def _open_index_db_rw(
+    db_path: Path,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    allow_quarantine: bool = False,
+) -> Tuple[Optional[sqlite3.Connection], bool]:
+    """Open or create the persistent on-disk index RW. Returns (con, busy)."""
+    for attempt in range(2 if allow_quarantine else 1):
+        con: Optional[sqlite3.Connection] = None
+        try:
+            if os.path.lexists(str(db_path)):
+                if unified_rollup._is_reparse_or_symlink(os.lstat(str(db_path))):
+                    return None, False
+            if os.path.lexists(str(db_path.parent)):
+                if unified_rollup._is_reparse_or_symlink(os.lstat(str(db_path.parent))):
+                    return None, False
+            parent_existed = db_path.parent.exists()
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            _maybe_chmod_private_dir(db_path.parent, existed_before=parent_existed, env=env)
+            con = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+            con.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=NORMAL")
+            for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
                 try:
-                    os.chmod(db_path.parent, 0o700)
+                    if p.exists() and not p.is_symlink():
+                        os.chmod(p, 0o600)
                 except OSError:
                     pass
-                con = sqlite3.connect(str(db_path), timeout=2.0)
-                for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
-                    try:
-                        if p.exists() and not p.is_symlink():
-                            os.chmod(p, 0o600)
-                    except OSError:
-                        pass
-                con.execute("PRAGMA journal_mode=WAL")
-                con.execute("PRAGMA synchronous=NORMAL")
-                _create_schema(con)
-                return con, True
-        except (sqlite3.Error, OSError):
-            pass
+            _create_schema(con)
+            return con, False
+        except sqlite3.Error as exc:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+            if _is_sqlite_busy_error(exc):
+                return None, True
+            if allow_quarantine and attempt == 0 and isinstance(exc, sqlite3.DatabaseError):
+                if _quarantine_corrupt_index_db(db_path):
+                    continue
+            return None, False
+        except OSError:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+            return None, False
+    return None, False
+
+
+def _open_index_db(db_path: Optional[Path]) -> Tuple[sqlite3.Connection, bool]:
+    """Open (or create) the on-disk index; fall back to an in-memory one when db_path is None."""
+    if db_path is not None:
+        con, _busy = _open_index_db_rw(db_path)
+        if con is not None:
+            return con, True
     con = sqlite3.connect(":memory:")
     _create_schema(con)
     return con, False
@@ -172,28 +460,39 @@ def _pricing_fingerprint(
     environ = env if env is not None else os.environ
     env_override = environ.get("TOKEN_USAGE_MODEL_PRICING") or ""
     env_channel = environ.get("TOKEN_USAGE_BILLING_CHANNEL") or ""
+    host_cat = preferences.get_host_model_catalog_path(env=environ) or ""
     files = [
         f
         for f in (
+            host_cat,
             pricing_file or "",
             environ.get("TOKEN_USAGE_MODEL_CATALOG") or "",
             environ.get("TOKEN_USAGE_PRICING_FILE") or "",
         )
         if f
     ]
-    if not env_override and not env_channel and not files:
+    is_custom_cat = bool(
+        pricing_catalog.get("is_custom_catalog")
+        or pricing_catalog.get("is_custom_host_catalog")
+        or files
+    )
+    if not env_override and not env_channel and not is_custom_cat:
         return ver
     h = hashlib.sha256()
-    h.update(env_override.encode("utf-8"))
-    h.update(b"\x00" + env_channel.encode("utf-8"))
+    if is_custom_cat or env_override:
+        h.update(ver.encode("utf-8", "replace"))
+        h.update(b"\x00")
+    h.update(env_override.encode("utf-8", "replace"))
+    h.update(b"\x00" + env_channel.encode("utf-8", "replace"))
     for f in files:
-        h.update(b"\x00" + f.encode("utf-8"))
+        h.update(b"\x00" + f.encode("utf-8", "replace"))
         try:
             st = Path(f).expanduser().stat()
             h.update(f"\x00{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
         except OSError:
             pass
-    return f"{ver}|sha256:{h.hexdigest()[:16]}"
+    prefix = "custom" if (is_custom_cat or env_override) else ver
+    return f"{prefix}|sha256:{h.hexdigest()[:16]}"
 
 
 def _session_signature(tu: Any, tx_path: Path) -> str:
@@ -239,8 +538,14 @@ def _discover_sessions(tu: Any, config_dirs: List[Path]) -> Dict[str, Dict[str, 
     return found
 
 
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _iso_second(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _as_utc(dt).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _index_session(
@@ -254,8 +559,10 @@ def _index_session(
     created: float,
     env: Optional[Mapping[str, str]],
     now: Optional[datetime],
-) -> bool:
-    """(Re)parse one session and replace its rows. Returns False if unreadable."""
+    *,
+    allow_prompt_titles: bool = True,
+) -> Tuple[bool, Set[str], int]:
+    """(Re)parse one session and replace its rows. Returns (ok, touched_msg_keys, inserted_count)."""
     try:
         report = tu._analyze_session(
             Path(meta["path"]),
@@ -266,29 +573,37 @@ def _index_session(
             env=env,
             now=now,
             keep_records=True,
+            allow_prompt_titles=allow_prompt_titles,
         )
     except (OSError, ValueError):
-        return False
+        return False, set(), 0
 
+    touched_keys: Set[str] = {
+        row[0]
+        for row in con.execute("SELECT DISTINCT msg_key FROM records WHERE session_id = ?", (session_id,))
+    }
     rows = []
     for rec in report.get("records") or []:
         when = rec.get("when")
         if not isinstance(when, datetime):
             continue
+        when_utc = _as_utc(when)
         priced = 1 if int(rec.get("priced_calls") or 0) > 0 else 0
         costs = []
         for f in _COST_FIELDS:
             val = rec.get(f)
             ok = priced and isinstance(val, (int, float)) and not isinstance(val, bool)
             costs.append(float(val) if ok and math.isfinite(float(val)) else 0.0)
+        msg_key = str(rec["keys"][0]) if rec.get("keys") else f"{session_id}:{len(rows)}"
+        touched_keys.add(msg_key)
         rows.append(
             (
                 session_id,
                 rec.get("subagent_id"),
-                str(rec["keys"][0]) if rec.get("keys") else f"{session_id}:{len(rows)}",
+                msg_key,
                 str(rec.get("model") or "unknown"),
-                _iso_second(when),
-                when.astimezone(timezone.utc).strftime("%Y-%m-%d"),
+                when_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                when_utc.strftime("%Y-%m-%d"),
                 *(int(rec.get(f) or 0) for f in _SUM_FIELDS),
                 priced,
                 *costs,
@@ -330,25 +645,138 @@ def _index_session(
             report.get("source"),
         ),
     )
-    return True
+    return True, touched_keys, len(rows)
 
 
-def _mark_duplicates(con: sqlite3.Connection) -> None:
-    """Flag every response already held by an older session (fork history)."""
-    con.execute("UPDATE records SET dup = 0")
+def _mark_duplicates(
+    con: sqlite3.Connection,
+    roots: Optional[Sequence[str]] = None,
+    changed_keys: Optional[Set[str]] = None,
+) -> None:
+    """Flag responses already held by an older session, permanently scoped to `roots`."""
+    if roots is None:
+        # Backward-compat fallback when invoked directly with 1 arg: infer distinct roots in DB.
+        distinct_roots = [r[0] for r in con.execute("SELECT DISTINCT config_root FROM sessions") if r[0]]
+        if not distinct_roots:
+            return
+        roots = distinct_roots
+    root_list = sorted({str(r) for r in roots if r})
+    if not root_list:
+        return
+
+    # Use a TEMP table so arbitrarily many dynamic roots never hit SQLITE_MAX_VARIABLE_NUMBER.
+    con.execute("CREATE TEMP TABLE IF NOT EXISTS _scope_roots (config_root TEXT PRIMARY KEY)")
+    con.execute("DELETE FROM _scope_roots")
+    con.executemany(
+        "INSERT OR IGNORE INTO _scope_roots (config_root) VALUES (?)",
+        [(r,) for r in root_list],
+    )
+
+    if changed_keys is not None:
+        key_list = sorted(changed_keys)
+        if not key_list:
+            return
+        chunk_size = 400
+        for i in range(0, len(key_list), chunk_size):
+            chunk = key_list[i : i + chunk_size]
+            in_keys = ", ".join("?" for _ in chunk)
+            con.execute(
+                f"UPDATE records SET dup = 0 "
+                f"WHERE dup != 0 AND msg_key IN ({in_keys}) "
+                f"AND session_id IN (SELECT session_id FROM sessions WHERE config_root IN (SELECT config_root FROM _scope_roots))",
+                tuple(chunk),
+            )
+            con.execute(
+                f"""
+                UPDATE records SET dup = 1
+                WHERE msg_key IN ({in_keys})
+                  AND session_id IN (SELECT session_id FROM sessions WHERE config_root IN (SELECT config_root FROM _scope_roots))
+                  AND EXISTS (
+                      SELECT 1 FROM records r2
+                      JOIN sessions s2 ON s2.session_id = r2.session_id
+                      JOIN sessions s1 ON s1.session_id = records.session_id
+                      WHERE r2.msg_key = records.msg_key
+                        AND s1.config_root IN (SELECT config_root FROM _scope_roots)
+                        AND s2.config_root IN (SELECT config_root FROM _scope_roots)
+                        AND (s2.created < s1.created
+                             OR (s2.created = s1.created AND s2.session_id < s1.session_id))
+                  )
+                """,
+                tuple(chunk),
+            )
+        return
+
+    # Full scoped pass for `roots` (only touches rows whose dup flag changes).
+    con.execute(
+        "UPDATE records SET dup = 0 "
+        "WHERE dup != 0 "
+        "AND session_id IN (SELECT session_id FROM sessions WHERE config_root IN (SELECT config_root FROM _scope_roots))"
+    )
     con.execute(
         """
         UPDATE records SET dup = 1
-        WHERE EXISTS (
-            SELECT 1 FROM records r2
-            JOIN sessions s2 ON s2.session_id = r2.session_id
-            JOIN sessions s1 ON s1.session_id = records.session_id
-            WHERE r2.msg_key = records.msg_key
-              AND (s2.created < s1.created
-                   OR (s2.created = s1.created AND s2.session_id < s1.session_id))
-        )
+        WHERE session_id IN (SELECT session_id FROM sessions WHERE config_root IN (SELECT config_root FROM _scope_roots))
+          AND EXISTS (
+              SELECT 1 FROM records r2
+              JOIN sessions s2 ON s2.session_id = r2.session_id
+              JOIN sessions s1 ON s1.session_id = records.session_id
+              WHERE r2.msg_key = records.msg_key
+                AND s1.config_root IN (SELECT config_root FROM _scope_roots)
+                AND s2.config_root IN (SELECT config_root FROM _scope_roots)
+                AND (s2.created < s1.created
+                     OR (s2.created = s1.created AND s2.session_id < s1.session_id))
+          )
         """
     )
+
+
+def _maybe_run_one_time_scoped_dup_repair(con: sqlite3.Connection, roots: Sequence[str]) -> bool:
+    """Repair legacy unscoped dup flags once on upgraded v2 DBs without dropping missing=1 rows."""
+    row = con.execute("SELECT value FROM meta WHERE key = 'scoped_dup_repaired'").fetchone()
+    if row and row[0] == "1":
+        return False
+    if roots:
+        _mark_duplicates(con, roots=roots, changed_keys=None)
+    con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('scoped_dup_repaired', '1')")
+    return True
+
+
+def _collect_churned_root_keys(
+    con: sqlite3.Connection,
+    roots_all: Sequence[str],
+) -> Tuple[bool, Optional[Set[str]], str]:
+    """Detect added/removed config roots (e.g. dynamic Cowork roots) and return affected msg_keys."""
+    cur_roots = sorted({str(r) for r in roots_all if r})
+    cur_json = json.dumps(cur_roots, separators=(",", ":"))
+    row = con.execute("SELECT value FROM meta WHERE key = 'last_dedup_roots'").fetchone()
+    if row is None:
+        return True, None, cur_json
+    try:
+        prev_raw = json.loads(row[0])
+        if not isinstance(prev_raw, list) or not all(isinstance(x, str) for x in prev_raw):
+            return True, None, cur_json
+    except json.JSONDecodeError:
+        return True, None, cur_json
+    prev_set = set(prev_raw)
+    cur_set = set(cur_roots)
+    if prev_set == cur_set:
+        return False, set(), cur_json
+    churned = sorted(prev_set ^ cur_set)
+    keys: Set[str] = set()
+    if churned:
+        con.execute("CREATE TEMP TABLE IF NOT EXISTS _churn_roots (config_root TEXT PRIMARY KEY)")
+        con.execute("DELETE FROM _churn_roots")
+        con.executemany(
+            "INSERT OR IGNORE INTO _churn_roots (config_root) VALUES (?)",
+            [(r,) for r in churned],
+        )
+        for krow in con.execute(
+            "SELECT DISTINCT r.msg_key FROM records r "
+            "JOIN sessions s ON s.session_id = r.session_id "
+            "WHERE s.config_root IN (SELECT config_root FROM _churn_roots)"
+        ):
+            keys.add(str(krow[0]))
+    return True, keys, cur_json
 
 
 def refresh_index(
@@ -359,8 +787,10 @@ def refresh_index(
     pricing_fp: str,
     env: Optional[Mapping[str, str]] = None,
     now: Optional[datetime] = None,
-) -> Dict[str, int]:
-    """Bring the index up to date with the transcripts on disk."""
+    *,
+    deadline: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Bring the index up to date with the transcripts on disk using batched commits."""
     discovered = _discover_sessions(tu, config_dirs)
     known = {
         row[0]: {"signature": row[1], "pricing": row[2], "created": row[3], "missing": row[4]}
@@ -368,9 +798,31 @@ def refresh_index(
             "SELECT session_id, signature, pricing_version, created, missing FROM sessions"
         )
     }
+    roots_all = [str(d) for d in config_dirs]
     hits = misses = 0
     changed = False
+    touched_keys: Set[str] = set()
+    pending_sessions = 0
+    pending_records = 0
+
+    repaired = _maybe_run_one_time_scoped_dup_repair(con, roots_all)
+    if repaired:
+        changed = True
+
+    roots_changed, churned_keys, cur_roots_json = _collect_churned_root_keys(con, roots_all)
+    full_dup_needed = False
+    if roots_changed:
+        changed = True
+        if churned_keys is None:
+            full_dup_needed = True
+        else:
+            touched_keys.update(churned_keys)
+
+    budget_exceeded = False
     for session_id, meta in discovered.items():
+        if deadline is not None and time.monotonic() >= deadline:
+            budget_exceeded = True
+            break
         signature = _session_signature(tu, meta["path"])
         prior = known.get(session_id)
         if (
@@ -383,25 +835,69 @@ def refresh_index(
             continue
         misses += 1
         created = prior["created"] if prior is not None else _created_time(meta["path"])
-        if _index_session(
-            con, tu, session_id, meta, signature, pricing_fp, pricing_catalog, created, env, now
-        ):
+        ok, keys, n_rows = _index_session(
+            con,
+            tu,
+            session_id,
+            meta,
+            signature,
+            pricing_fp,
+            pricing_catalog,
+            created,
+            env,
+            now,
+            allow_prompt_titles=True,
+        )
+        if ok:
             changed = True
+            touched_keys.update(keys)
+            pending_sessions += 1
+            pending_records += n_rows
+            if pending_sessions >= COMMIT_BATCH_SESSIONS or pending_records >= COMMIT_BATCH_RECORDS:
+                if full_dup_needed:
+                    _mark_duplicates(con, roots=roots_all, changed_keys=None)
+                    full_dup_needed = False
+                else:
+                    _mark_duplicates(con, roots=roots_all, changed_keys=touched_keys)
+                _bump_index_generation(con)
+                con.commit()
+                touched_keys.clear()
+                pending_sessions = 0
+                pending_records = 0
 
     # Keep rows of sessions whose transcript is gone, flagged as missing.
-    scanned_roots = [str(d) for d in config_dirs if d.is_dir()]
-    if scanned_roots:
-        in_roots = ", ".join("?" for _ in scanned_roots)
-        for session_id in set(known) - set(discovered):
-            con.execute(
-                "UPDATE sessions SET missing = 1 "
-                f"WHERE session_id = ? AND missing = 0 AND config_root IN ({in_roots})",
-                (session_id, *scanned_roots),
+    marked_missing = False
+    if not budget_exceeded:
+        scanned_roots = [str(d) for d in config_dirs if d.is_dir()]
+        if scanned_roots:
+            con.execute("CREATE TEMP TABLE IF NOT EXISTS _scanned_roots (config_root TEXT PRIMARY KEY)")
+            con.execute("DELETE FROM _scanned_roots")
+            con.executemany(
+                "INSERT OR IGNORE INTO _scanned_roots (config_root) VALUES (?)",
+                [(r,) for r in set(scanned_roots)],
             )
-    if changed:
-        _mark_duplicates(con)
+            for session_id in set(known) - set(discovered):
+                cur = con.execute(
+                    "UPDATE sessions SET missing = 1 "
+                    "WHERE session_id = ? AND missing = 0 "
+                    "AND config_root IN (SELECT config_root FROM _scanned_roots)",
+                    (session_id,),
+                )
+                if cur.rowcount > 0:
+                    marked_missing = True
+    if full_dup_needed:
+        _mark_duplicates(con, roots=roots_all, changed_keys=None)
+    elif touched_keys:
+        _mark_duplicates(con, roots=roots_all, changed_keys=touched_keys)
+    if roots_changed and not budget_exceeded:
+        con.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_dedup_roots', ?)",
+            (cur_roots_json,),
+        )
+    if changed or marked_missing:
+        _bump_index_generation(con)
     con.commit()
-    return {"hits": hits, "misses": misses}
+    return {"hits": hits, "misses": misses, "budget_exceeded": budget_exceeded}
 
 
 def _select_heatmap_granularity(
@@ -565,6 +1061,286 @@ def _model_rows_to_models(tu: Any, rows: List[Tuple[Any, ...]]) -> List[Dict[str
     return models
 
 
+def _rollup_effective_priced_sql() -> str:
+    """SQLite expression for unified rollup export: retain missing=1 costs across bundled catalog bumps
+    by comparing only the post-'|sha256:' override digest, while dropping stale custom-override costs."""
+    return (
+        "CASE WHEN s.missing = 1 AND instr(s.pricing_version, '|sha256:') > 0 "
+        "AND substr(s.pricing_version, instr(s.pricing_version, '|sha256:') + 8) != ? "
+        "THEN 0 ELSE r.priced END"
+    )
+
+
+def _pricing_fp_digest(pricing_fp: str) -> str:
+    if "|sha256:" in pricing_fp:
+        return pricing_fp.split("|sha256:", 1)[1]
+    return ""
+
+
+def _bucket_end_iso(bucket_15m: str) -> str:
+    """Convert a 15-min bucket key 'YYYY-MM-DDTHH:MM' to its inclusive UTC end second."""
+    if len(bucket_15m) == 16:
+        try:
+            end_min = int(bucket_15m[14:16]) + 14
+            return f"{bucket_15m[:14]}{end_min:02d}:59Z"
+        except ValueError:
+            pass
+    return f"{bucket_15m}:59Z"
+
+
+def _query_all_history_bounds(
+    con: sqlite3.Connection,
+    roots: Sequence[str],
+) -> Tuple[Optional[str], Optional[str]]:
+    root_list = [str(r) for r in roots if r]
+    if not root_list:
+        return None, None
+    in_roots = ", ".join("?" for _ in root_list)
+    row = con.execute(
+        f"SELECT MIN(r.ts), MAX(r.ts) "
+        f"FROM records r JOIN sessions s ON s.session_id = r.session_id "
+        f"WHERE r.dup = 0 AND s.config_root IN ({in_roots})",
+        tuple(root_list),
+    ).fetchone()
+    if not row:
+        return None, None
+    return (str(row[0]) if row[0] else None), (str(row[1]) if row[1] else None)
+
+
+def collect_rollup_rows(
+    con: sqlite3.Connection,
+    roots: Sequence[str],
+    pricing_fp: str,
+    *,
+    since_bucket: Optional[str] = None,
+    until_bucket: Optional[str] = None,
+) -> List[Tuple[str, str, int, int, int, int, float]]:
+    """Collect (bucket_15m, session_id, total_tokens, output_tokens, calls, priced_calls, cost_usd) rows."""
+    root_list = [str(r) for r in roots if r]
+    if not root_list:
+        return []
+    in_roots = ", ".join("?" for _ in root_list)
+    eff_p = _rollup_effective_priced_sql()
+    cur_digest = _pricing_fp_digest(pricing_fp)
+    where_parts = ["r.dup = 0", f"s.config_root IN ({in_roots})"]
+    params: List[Any] = [cur_digest, cur_digest, *root_list]
+    if since_bucket is not None:
+        where_parts.append("r.ts >= ?")
+        params.append(f"{since_bucket}:00Z")
+    if until_bucket is not None:
+        where_parts.append("r.ts <= ?")
+        params.append(_bucket_end_iso(until_bucket))
+    where_sql = " AND ".join(where_parts)
+    query = (
+        f"SELECT {_BUCKET_15M_EXPR} AS bkey, r.session_id, "
+        f"SUM(r.total_tokens), SUM(r.output_tokens), COUNT(*), "
+        f"SUM({eff_p}), SUM(CASE WHEN ({eff_p}) = 1 THEN r.cost_usd ELSE 0.0 END) "
+        f"FROM records r JOIN sessions s ON s.session_id = r.session_id "
+        f"WHERE {where_sql} "
+        f"GROUP BY bkey, r.session_id ORDER BY bkey, r.session_id"
+    )
+    rows: List[Tuple[str, str, int, int, int, int, float]] = []
+    for row in con.execute(query, tuple(params)):
+        bkey = row[0]
+        if not isinstance(bkey, str) or len(bkey) != 16:
+            continue
+        calls = int(row[4] or 0)
+        if calls <= 0:
+            continue
+        priced = int(row[5] or 0)
+        cost = float(row[6] or 0.0) if priced > 0 else 0.0
+        rows.append((bkey, str(row[1]), int(row[2] or 0), int(row[3] or 0), calls, priced, cost))
+    return rows
+
+
+def _compute_source_watermark(
+    con: sqlite3.Connection,
+    roots: Sequence[str],
+    pricing_fp: str,
+    plugin_version: str,
+    profile_label: str,
+) -> str:
+    """Compute a 64-char SHA-256 watermark from index incarnation/generation and scoped aggregates."""
+    inc, gen = _read_meta_counters_ro(con)
+    sorted_roots = sorted(str(r) for r in roots if r)
+    cnt = total_tok = 0
+    max_ts = ""
+    if sorted_roots:
+        in_roots = ", ".join("?" for _ in sorted_roots)
+        row = con.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(r.total_tokens), 0), COALESCE(MAX(r.ts), '') "
+            f"FROM records r JOIN sessions s ON s.session_id = r.session_id "
+            f"WHERE r.dup = 0 AND s.config_root IN ({in_roots})",
+            tuple(sorted_roots),
+        ).fetchone()
+        if row:
+            cnt = int(row[0] or 0)
+            total_tok = int(row[1] or 0)
+            max_ts = str(row[2] or "")
+    h = hashlib.sha256()
+    h.update(
+        f"claude\0{inc}\0{gen}\0{cnt}\0{total_tok}\0{max_ts}\0"
+        f"{pricing_fp}\0{plugin_version}\0{profile_label}\n".encode("utf-8", "replace")
+    )
+    for r in sorted_roots:
+        h.update(f"{r}\n".encode("utf-8", "replace"))
+    return h.hexdigest()
+
+
+def export_rollup(
+    tu: Any,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    now: Optional[datetime] = None,
+    blocking_lock: bool = True,
+    deadline: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Refresh this profile's SQLite index and atomically publish its Format 1 unified rollup."""
+    environ = env if env is not None else os.environ
+    now_dt = tu._utc_now(now)
+    info = unified_rollup.resolve_rollup_dir_info(env=environ)
+    base_res: Dict[str, Any] = {
+        "status": "skipped",
+        "error": None,
+        "warning": None,
+        "rollup_dir": str(info["path"]) if info["path"] is not None else None,
+        "own_source_id": "",
+        "xdg_data_home_active": info["xdg_data_home_active"],
+        "rollup_dir_env_active": info["rollup_dir_env_active"],
+    }
+
+    if unified_rollup.is_unified_disabled_by_env(env=environ):
+        base_res["status"] = "disabled"
+        return base_res
+    if preferences.env_flag("TOKEN_USAGE_CURRENT_SESSION_ONLY", env=environ) or preferences.env_flag(
+        "TOKEN_USAGE_DISABLE_LEADERBOARD", env=environ
+    ):
+        base_res["status"] = "disabled"
+        return base_res
+    if unified_rollup.export_blocked_by_isolation_env(env=environ):
+        base_res["status"] = "skipped_env_isolation"
+        return base_res
+
+    prefs = preferences.load_preferences(env=environ)
+    if prefs.get("prefs_warning") or not prefs.get("unified_rollup"):
+        base_res["status"] = "disabled"
+        return base_res
+
+    canonical_root = preferences.get_profile_canonical_root(env=environ)
+    if not canonical_root:
+        base_res["status"] = "error"
+        base_res["error"] = "missing_canonical_root"
+        return base_res
+
+    config_dirs = tu._config_dirs(app_data_dir=None, env=environ)
+    db_path = get_index_db_path(env=environ)
+
+    existing_meta = unified_rollup.read_own_rollup_meta("claude", canonical_root, env=environ)
+    prev_seq = int(existing_meta["source_seq"]) if existing_meta else 0
+    snapshot_seq = max(time.time_ns(), prev_seq + 1)
+    profile_label = str(prefs.get("profile_label") or "")
+
+    rows_eager: Optional[List[Tuple[str, str, int, int, int, int, float]]] = None
+    roots: List[str] = []
+    with _try_index_refresh_lock(db_path, blocking=blocking_lock, env=environ) as got_lock:
+        if not got_lock:
+            base_res["status"] = "busy"
+            return base_res
+
+        any_root_accessible = any(d.is_dir() for d in config_dirs)
+        if not any_root_accessible and existing_meta and existing_meta.get("first_activity"):
+            base_res["status"] = "skipped_inaccessible_roots"
+            return base_res
+
+        pricing_catalog = tu.load_pricing_catalog(pricing_file=None, env=environ)
+        pricing_fp = _pricing_fingerprint(pricing_catalog, pricing_file=None, env=environ)
+        con, busy = _open_index_db_rw(db_path, env=environ, allow_quarantine=True)
+        if con is None:
+            base_res["status"] = "busy" if busy else "error"
+            if not busy:
+                base_res["error"] = "index_db_unavailable"
+            return base_res
+
+        try:
+            ref_stats = refresh_index(
+                con,
+                tu,
+                config_dirs,
+                pricing_catalog,
+                pricing_fp,
+                env=environ,
+                now=now_dt,
+                deadline=deadline,
+            )
+            if ref_stats.get("budget_exceeded"):
+                base_res["status"] = "budget_exceeded"
+                return base_res
+            roots = [str(d) for d in config_dirs]
+            watermark = _compute_source_watermark(
+                con, roots, pricing_fp, preferences.PLUGIN_VERSION, profile_label
+            )
+            watermark_matches_existing = bool(
+                existing_meta is not None
+                and existing_meta.get("source_watermark") == watermark
+                and existing_meta.get("profile_label", "") == profile_label
+                and existing_meta.get("host_label", "") == ""
+            )
+            if not watermark_matches_existing:
+                rows_eager = collect_rollup_rows(con, roots, pricing_fp)
+        except sqlite3.Error:
+            base_res["status"] = "error"
+            base_res["error"] = "index_commit_failed"
+            return base_res
+        finally:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+    def _lazy_rows() -> List[Tuple[str, str, int, int, int, int, float]]:
+        if rows_eager is not None:
+            return rows_eager
+        ro_con = _open_index_db_readonly(db_path)
+        if ro_con is None:
+            return []
+        try:
+            return collect_rollup_rows(ro_con, roots, pricing_fp)
+        finally:
+            try:
+                ro_con.close()
+            except sqlite3.Error:
+                pass
+
+    is_custom_cat = bool(
+        pricing_catalog.get("is_custom_catalog")
+        or pricing_catalog.get("is_custom_host_catalog")
+    )
+    pub_catalog_ver = (
+        "custom"
+        if is_custom_cat
+        else str(pricing_catalog.get("catalog_version") or "unknown")
+    )
+
+    def _still_enabled() -> bool:
+        p = preferences.load_preferences(env=environ)
+        return not p.get("prefs_warning") and bool(p.get("unified_rollup"))
+
+    return unified_rollup.write_rollup(
+        harness="claude",
+        canonical_root=canonical_root,
+        plugin_version=preferences.PLUGIN_VERSION,
+        pricing_catalog_version=pub_catalog_ver,
+        pricing_fingerprint=pricing_fp,
+        source_watermark=watermark,
+        rows=rows_eager if rows_eager is not None else _lazy_rows,
+        profile_label=profile_label,
+        env=environ,
+        now=now_dt,
+        snapshot_seq=snapshot_seq,
+        check_enabled=_still_enabled,
+    )
+
+
 def analyze_leaderboard(
     tu: Any,
     window_spec: Optional[str] = "all",
@@ -579,8 +1355,19 @@ def analyze_leaderboard(
     now: Optional[datetime] = None,
     pricing_file: Optional[str] = None,
     use_cache: bool = True,
+    scope: str = "harness",
+    allow_export: bool = False,
+    peer_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+    meta_cache: Optional[Dict[str, Tuple[Tuple[int, int, int], Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
-    """Rank local sessions in a time window using the incremental index."""
+    """Rank local sessions (and optional Unified rollup) in a time window using the incremental index."""
+    del allow_export  # export_rollup() is the sole rollup publication path.
+    environ = env if env is not None else os.environ
+    now_dt = tu._utc_now(now) if now is not None else None
+    norm_scope = (scope or "harness").strip().lower()
+    if norm_scope not in VALID_SCOPES:
+        raise ValueError(f"Invalid scope {scope!r}: expected 'harness' or 'unified'.")
+
     norm_sort = (sort_by or "tokens").strip().lower()
     if norm_sort not in VALID_SORT_BY:
         raise ValueError(
@@ -590,56 +1377,191 @@ def analyze_leaderboard(
         raise ValueError(
             f"Invalid limit {limit!r}: expected an integer between 1 and {MAX_LEADERBOARD_LIMIT}."
         )
+
+    prefs = preferences.load_preferences(env=environ)
+    unified_enabled = bool(prefs.get("unified_rollup"))
+    unified_disabled_by_env = bool(prefs.get("unified_rollup_disabled_by_env"))
+
+    if norm_scope == "unified":
+        if unified_disabled_by_env:
+            raise ValueError("Unified rollup is disabled by TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP.")
+        if not unified_enabled:
+            cmd = (prefs.get("admin_commands") or {}).get("enable_unified") or "token_usage_admin.py enable-unified"
+            raise ValueError(
+                "Unified rollup is not enabled for this profile. "
+                f"Enable it in Preferences or run: {cmd}"
+            )
+        if app_data_dir is not None:
+            raise ValueError("scope='unified' cannot be combined with an explicit app_data_dir override.")
+        if pricing_file is not None:
+            raise ValueError("scope='unified' cannot be combined with an explicit pricing_file override.")
+        if not include_subagents:
+            raise ValueError("scope='unified' cannot be combined with include_subagents=false.")
+
     effective_spec = window_spec if window_spec is not None else "all"
     tu.parse_time_window_spec(effective_spec)
-    pricing_catalog = tu.load_pricing_catalog(pricing_file=pricing_file, env=env)
-    pricing_fp = _pricing_fingerprint(pricing_catalog, pricing_file=pricing_file, env=env)
+    pricing_catalog = tu.load_pricing_catalog(pricing_file=pricing_file, env=environ)
+    pricing_fp = _pricing_fingerprint(pricing_catalog, pricing_file=pricing_file, env=environ)
 
     if quota_data is not None:
         resolved_quota: Optional[Dict[str, Any]] = quota_data
     elif include_quota:
-        resolved_quota = tu.fetch_quota_usage(claude_bin=claude_bin, env=env, now=now)
+        resolved_quota = tu.fetch_quota_usage(claude_bin=claude_bin, env=environ, now=now_dt)
     else:
         resolved_quota = None
     window_info, since_dt, until_dt = tu.resolve_time_window(
         effective_spec,
         quota_data=resolved_quota,
-        now=now,
+        now=now_dt,
         no_quota=(not include_quota and quota_data is None),
     )
-    since_iso = "" if window_info.get("mode") == "all" else _iso_second(since_dt)
+    window_mode = str(window_info.get("mode") or "all").strip().lower()
+    is_bounded = window_mode != "all"
+    since_iso = _iso_second(since_dt) if is_bounded and since_dt is not None else ""
+    until_iso = _iso_second(until_dt) if is_bounded and until_dt is not None else ""
     granularity = _select_heatmap_granularity(window_info, since_dt=since_dt, until_dt=until_dt)
+    since_bucket = (
+        unified_rollup.floor_bucket_15m(since_dt) if is_bounded and since_dt is not None else None
+    )
+    until_bucket = (
+        unified_rollup.floor_bucket_15m(until_dt) if is_bounded and until_dt is not None else None
+    )
 
-    config_dirs = tu._config_dirs(app_data_dir=app_data_dir, env=env)
-    db_path = get_index_db_path(env=env) if use_cache else None
-    con, persistent = _open_index_db(db_path)
+    config_dirs = tu._config_dirs(app_data_dir=app_data_dir, env=environ)
+    # Route explicit app_data_dir or pricing_file to :memory: so the profile index is never polluted.
+    use_persistent = bool(use_cache and app_data_dir is None and pricing_file is None)
+    db_path = get_index_db_path(env=environ) if use_persistent else None
+
+    index_refresh_pending = False
+    stats: Dict[str, Any] = {"hits": 0, "misses": 0}
+    persistent = False
+    con: Optional[sqlite3.Connection] = None
+    was_busy = False
+
+    if db_path is not None:
+        db_populated = _db_has_populated_sessions(db_path)
+        wait_s = 0.0 if db_populated else 2.5
+        with _try_index_refresh_lock(db_path, blocking=False, wait_seconds=wait_s, env=environ) as got_lock:
+            if got_lock:
+                rw_con, busy = _open_index_db_rw(db_path, env=environ, allow_quarantine=True)
+                if rw_con is not None:
+                    try:
+                        stats = refresh_index(
+                            rw_con, tu, config_dirs, pricing_catalog, pricing_fp, env=environ, now=now_dt
+                        )
+                        con = rw_con
+                        persistent = True
+                    except sqlite3.OperationalError as exc:
+                        try:
+                            rw_con.close()
+                        except sqlite3.Error:
+                            pass
+                        if _is_sqlite_busy_error(exc):
+                            was_busy = True
+                        elif _quarantine_corrupt_index_db(db_path):
+                            rw2, busy2 = _open_index_db_rw(db_path, env=environ, allow_quarantine=False)
+                            if rw2 is not None:
+                                try:
+                                    stats = refresh_index(
+                                        rw2, tu, config_dirs, pricing_catalog, pricing_fp, env=environ, now=now_dt
+                                    )
+                                    con = rw2
+                                    persistent = True
+                                except sqlite3.Error:
+                                    try:
+                                        rw2.close()
+                                    except sqlite3.Error:
+                                        pass
+                            elif busy2:
+                                was_busy = True
+                    except sqlite3.DatabaseError:
+                        try:
+                            rw_con.close()
+                        except sqlite3.Error:
+                            pass
+                        if _quarantine_corrupt_index_db(db_path):
+                            rw2, busy2 = _open_index_db_rw(db_path, env=environ, allow_quarantine=False)
+                            if rw2 is not None:
+                                try:
+                                    stats = refresh_index(
+                                        rw2, tu, config_dirs, pricing_catalog, pricing_fp, env=environ, now=now_dt
+                                    )
+                                    con = rw2
+                                    persistent = True
+                                except sqlite3.Error:
+                                    try:
+                                        rw2.close()
+                                    except sqlite3.Error:
+                                        pass
+                            elif busy2:
+                                was_busy = True
+                elif busy:
+                    was_busy = True
+            else:
+                was_busy = True
+
+        if con is None:
+            if was_busy:
+                ro_con = _open_index_db_readonly(db_path)
+                if ro_con is not None:
+                    con = ro_con
+                    persistent = True
+                    index_refresh_pending = True
+                else:
+                    raise sqlite3.OperationalError("History index is temporarily locked; retry shortly.")
+            else:
+                con = sqlite3.connect(":memory:")
+                _create_schema(con)
+                stats = refresh_index(
+                    con, tu, config_dirs, pricing_catalog, pricing_fp, env=environ, now=now_dt
+                )
+    else:
+        con = sqlite3.connect(":memory:")
+        _create_schema(con)
+        stats = refresh_index(
+            con, tu, config_dirs, pricing_catalog, pricing_fp, env=environ, now=now_dt
+        )
+
+    own_rollup_rows: List[Tuple[str, str, int, int, int, int, float]] = []
+    all_hist_first: Optional[str] = None
+    all_hist_last: Optional[str] = None
+    in_read_tx = False
     try:
-        stats = refresh_index(con, tu, config_dirs, pricing_catalog, pricing_fp, env=env, now=now)
+        # Hold a single WAL read snapshot across all local SELECTs and collect_rollup_rows().
+        try:
+            con.execute("BEGIN")
+            in_read_tx = True
+        except sqlite3.Error:
+            in_read_tx = False
+
         roots = [str(d) for d in config_dirs]
         root_clause = "s.config_root IN (%s)" % ", ".join("?" for _ in roots) if roots else "0"
         sub_clause = "" if include_subagents else " AND r.subagent_id IS NULL"
-        where = f"r.dup = 0 AND r.ts >= ? AND {root_clause}{sub_clause}"
-        params: Tuple[Any, ...] = (since_iso, *roots)
+        time_clause = "r.ts >= ? AND r.ts <= ?" if is_bounded else "r.ts >= ?"
+        where = f"r.dup = 0 AND {time_clause} AND {root_clause}{sub_clause}"
+        base_params: Tuple[Any, ...] = (since_iso, until_iso, *roots) if is_bounded else (since_iso, *roots)
         sums = ", ".join(f"SUM(r.{f})" for f in _SUM_FIELDS)
-        cost_sums = ", ".join(f"SUM(r.{f})" for f in _COST_FIELDS)
+        cost_sums = ", ".join(
+            f"SUM(CASE WHEN r.priced = 1 THEN r.{f} ELSE 0.0 END)" for f in _COST_FIELDS
+        )
         frm = "FROM records r JOIN sessions s ON s.session_id = r.session_id"
 
         per_session: Dict[str, List[Tuple[Any, ...]]] = {}
         for row in con.execute(
             f"SELECT r.session_id, r.model, COUNT(*), {sums}, SUM(r.priced), {cost_sums}, "
             f"MIN(r.ts), MAX(r.ts) {frm} WHERE {where} GROUP BY r.session_id, r.model",
-            params,
+            base_params,
         ):
             per_session.setdefault(row[0], []).append(row[1:])
 
-        prompt_titles_enabled = bool(preferences.load_preferences(env=env).get("prompt_titles", True))
+        prompt_titles_enabled = bool(prefs.get("prompt_titles", True))
         session_meta: Dict[str, Dict[str, Any]] = {}
         for row in con.execute(
             f"SELECT r.session_id, s.conversation_name, s.title_source, s.source, s.missing, "
             f"COUNT(DISTINCT r.subagent_id), "
             f"SUM(CASE WHEN r.duration_s IS NOT NULL THEN r.output_tokens ELSE 0 END), "
             f"SUM(r.duration_s) {frm} WHERE {where} GROUP BY r.session_id",
-            params,
+            base_params,
         ):
             timed_out, timed_dur = int(row[6] or 0), float(row[7] or 0.0)
             conv_name = row[1]
@@ -658,7 +1580,7 @@ def analyze_leaderboard(
             f"SELECT r.day, SUM(r.total_tokens), SUM(r.output_tokens), COUNT(*), "
             f"SUM(CASE WHEN r.priced = 1 THEN r.cost_usd ELSE 0 END), SUM(r.priced), "
             f"COUNT(DISTINCT r.session_id) {frm} WHERE {where} GROUP BY r.day",
-            params,
+            base_params,
         ):
             daily[row[0]] = {
                 "tokens": int(row[1] or 0),
@@ -671,18 +1593,12 @@ def analyze_leaderboard(
 
         buckets: Dict[str, Dict[str, Any]] = {}
         if granularity != "1d":
-            if granularity == "15m":
-                key_expr = (
-                    "substr(r.ts, 1, 14) || "
-                    "printf('%02d', (CAST(substr(r.ts, 15, 2) AS INTEGER) / 15) * 15)"
-                )
-            else:
-                key_expr = "substr(r.ts, 1, 13)"
+            key_expr = _BUCKET_15M_EXPR if granularity == "15m" else "substr(r.ts, 1, 13)"
             for row in con.execute(
                 f"SELECT {key_expr} AS bkey, SUM(r.total_tokens), SUM(r.output_tokens), COUNT(*), "
                 f"SUM(CASE WHEN r.priced = 1 THEN r.cost_usd ELSE 0 END), SUM(r.priced), "
                 f"COUNT(DISTINCT r.session_id) {frm} WHERE {where} GROUP BY bkey",
-                params,
+                base_params,
             ):
                 buckets[row[0]] = {
                     "tokens": int(row[1] or 0),
@@ -692,7 +1608,22 @@ def analyze_leaderboard(
                     "has_priced": int(row[5] or 0) > 0,
                     "sessions": int(row[6] or 0),
                 }
+
+        if norm_scope == "unified":
+            own_rollup_rows = collect_rollup_rows(
+                con,
+                roots,
+                pricing_fp,
+                since_bucket=since_bucket,
+                until_bucket=until_bucket,
+            )
+            all_hist_first, all_hist_last = _query_all_history_bounds(con, roots)
     finally:
+        if in_read_tx:
+            try:
+                con.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
         con.close()
 
     entries: List[Dict[str, Any]] = []
@@ -729,8 +1660,79 @@ def analyze_leaderboard(
     entries.sort(key=lambda e: _leaderboard_sort_key(e, norm_sort), reverse=True)
     top = [dict(e, rank=i) for i, e in enumerate(entries[:limit], start=1)]
     combined_models, combined_totals = tu._aggregate_models(all_models)
+
+    profile_label = str(prefs.get("profile_label") or "")
+    multi_profile_hint = bool(profile_label)
+    if not multi_profile_hint and unified_enabled and not unified_disabled_by_env:
+        if unified_rollup.count_harness_profiles("claude", env=environ) >= 2:
+            multi_profile_hint = True
+
+    unified_block: Optional[Dict[str, Any]] = None
+    if norm_scope == "unified":
+        eff_now = tu._utc_now(now_dt)
+        canonical_root = preferences.get_profile_canonical_root(env=environ)
+        rinfo = unified_rollup.resolve_rollup_dir_info(env=environ)
+        own_meta = (
+            unified_rollup.read_own_rollup_meta("claude", canonical_root, env=environ, meta_cache=meta_cache)
+            if canonical_root
+            else None
+        )
+        own_source_id = str(own_meta.get("source_id") or "") if own_meta else ""
+        if not own_source_id and canonical_root:
+            own_source_id = unified_rollup.compute_source_id(
+                rinfo["path"], canonical_root, env=environ, create=False
+            )
+        own_archive = own_meta.get("archive") if own_meta else None
+        first_cands = [x for x in (all_hist_first, own_meta.get("first_activity") if own_meta else None) if x]
+        last_cands = [x for x in (all_hist_last, own_meta.get("last_activity") if own_meta else None) if x]
+        own_live = unified_rollup.build_live_source(
+            harness="claude",
+            source_id=own_source_id,
+            plugin_version=preferences.PLUGIN_VERSION,
+            rows=own_rollup_rows,
+            profile_label=profile_label,
+            since_bucket=since_bucket,
+            until_bucket=until_bucket,
+            granularity=granularity,
+            now=eff_now,
+            archive=own_archive,
+            first_activity_override=min(first_cands) if first_cands else None,
+            last_activity_override=max(last_cands) if last_cands else None,
+        )
+        peer_res = unified_rollup.read_rollups(
+            env=environ,
+            since_bucket=since_bucket,
+            until_bucket=until_bucket,
+            exclude_source_ids=(("claude", own_source_id),) if own_source_id else (),
+            peer_cache=peer_cache,
+            granularity=granularity,
+            now=eff_now,
+        )
+        export_info: Dict[str, Any] = {
+            "status": "read_only",
+            "error": peer_res.get("dir_error"),
+            "warning": peer_res.get("warning"),
+            "rollup_dir": peer_res.get("rollup_dir"),
+            "own_source_id": own_source_id,
+            "xdg_data_home_active": bool(peer_res.get("xdg_data_home_active", rinfo["xdg_data_home_active"])),
+            "rollup_dir_env_active": bool(peer_res.get("rollup_dir_env_active", rinfo["rollup_dir_env_active"])),
+        }
+        unified_block = unified_rollup.combine(
+            [own_live] + list(peer_res.get("sources") or []),
+            since_dt=since_dt if is_bounded else None,
+            until_dt=until_dt,
+            granularity=granularity,
+            now=eff_now,
+            window_mode=window_mode,
+            export_status=export_info,
+            read_warning=peer_res.get("warning"),
+        )
+        if unified_block.get("coverage", {}).get("multi_profile"):
+            multi_profile_hint = True
+
     return {
         "mode": "leaderboard",
+        "scope": norm_scope,
         "window": window_info,
         "sort_by": norm_sort,
         "limit": limit,
@@ -738,6 +1740,10 @@ def analyze_leaderboard(
         "include_subagents": include_subagents,
         "currency": "USD",
         "pricing_catalog_version": pricing_catalog.get("catalog_version"),
+        "unified_rollup_enabled": unified_enabled,
+        "unified_rollup_disabled_by_env": unified_disabled_by_env,
+        "multi_profile_hint": multi_profile_hint,
+        "index_refresh_pending": index_refresh_pending,
         "cache_stats": {
             "enabled": persistent,
             "hits": stats["hits"],
@@ -754,5 +1760,6 @@ def analyze_leaderboard(
             daily, until_dt.date(), granularity=granularity, bucket_totals=buckets
         ),
         "leaderboard": top,
+        "unified": unified_block,
         "quota": resolved_quota,
     }

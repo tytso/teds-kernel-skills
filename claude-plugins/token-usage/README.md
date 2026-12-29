@@ -37,6 +37,10 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
   recency. Includes Active Days, Streak, and Peak Day stats, an activity
   heatmap, and click-to-inspect drill-down for any session. Sessions whose
   transcripts Claude Code has since cleaned up stay on the leaderboard.
+- **Optional unified cross-harness & multi-profile leaderboard**: Opt in to
+  combine token totals, estimated USD cost, daily/sub-day activity heatmaps,
+  and an 8-week ISO trend across Claude Code, Antigravity, Codex, and multiple
+  local profiles — without sharing prompts, titles, or file paths.
 - **5-hour & weekly rolling quota**: Check remaining quota percentages,
   progress bars, and reset countdowns (including model-specific weekly limits)
   directly alongside your usage stats. Checking quota costs no tokens.
@@ -116,25 +120,22 @@ the new version is loaded.
 
 ### Uninstalling
 
-If you enabled the optional [status line](#3-optional-live-status-line), turn
-it off first (ask Claude to "disable the token-usage status line", or run
-`token_usage.py --disable-statusline`) so any status line it replaced is
-restored. If you allowed the panel to skip permission prompts, turn that off
-too (see [Panel permissions](#panel-permissions)), because uninstalling does
-not remove its rules from `settings.json`. Then:
+Before uninstalling, run `prepare-uninstall` so your previous status line is
+restored, plugin-managed permission rules are removed from `settings.json`, and
+any exported unified rollup files are deleted cleanly:
 
 ```bash
+python3 ~/.claude/plugins/cache/teds-token-usage/token-usage/<version>/scripts/token_usage_admin.py prepare-uninstall --yes
 claude plugin uninstall token-usage@teds-token-usage
-```
-
-```bash
 claude plugin marketplace remove teds-token-usage
 ```
 
-Uninstalling also deletes the plugin's data directory (including its
-leaderboard history and saved dashboards); pass `--keep-data` to `uninstall`
-to keep it. Sessions that are already open may keep the plugin loaded until
-they are restarted.
+You can also ask Claude to *"uninstall token-usage"* to print the exact
+cleanup command for your profile, or open **⚙ Preferences → Terminal wizard &
+uninstall** in the panel. Uninstalling also deletes the plugin's data directory
+(including its leaderboard history and saved dashboards); pass `--keep-data` to
+`uninstall` to keep it. Sessions that are already open may keep the plugin
+loaded until they are restarted.
 
 ## Usage
 
@@ -186,8 +187,9 @@ menu, or ask Claude to "turn on the token-usage panel permissions". Claude Code
 asks you to approve the change. The plugin then adds allow rules for its five
 read-only tools to your Claude Code `settings.json`. The rules apply to all
 your sessions, so Claude can also call these tools without asking, including
-the leaderboard, which covers other sessions. A rule you have listed under
-`deny` or `ask` is left as it is.
+the leaderboard, which covers other sessions — and, once **Unified
+leaderboard** is enabled, also covers `scope="unified"` reads of opted-in local
+peer rollups. A rule you have listed under `deny` or `ask` is left as it is.
 
 These still ask:
 
@@ -223,6 +225,9 @@ The scripts are in
 
 | Preference | Command |
 | --- | --- |
+| Interactive admin wizard (all settings, Unified, `host.json`, uninstall) | `python3 token_usage_admin.py` |
+| Unified cross-harness rollup (enable / disable) | `python3 token_usage_admin.py enable-unified` / `disable-unified` |
+| Profile label (for multi-profile Unified views) | `python3 token_usage_admin.py set-label "Work"` / `clear-label` |
 | Token usage status line | `python3 token_usage.py --enable-statusline` |
 | First-prompt session titles | `python3 token_usage.py --set-pref prompt_titles=true` |
 | Panel without permission prompts | `python3 detailed_report.py --enable-panel-permissions` |
@@ -233,8 +238,54 @@ The scripts are in
 To turn one off, use `--disable-…` in place of `--enable-…`
 (`--disable-excerpts` takes no value), or `prompt_titles=false`.
 `python3 detailed_report.py --show-policy` shows the current permission and
-excerpt settings. These are in a separate script so that a rule allowing Claude
-to run `token_usage.py` reports does not also let it change them.
+excerpt settings. When Claude Code blocks a panel settings change in auto mode,
+the panel also offers a one-click **Copy command** box for the exact command.
+These security settings live outside `token_usage.py` so that a rule allowing
+Claude to run `token_usage.py` reports does not also let it change them.
+
+### 2b. Unified Cross-Harness Leaderboard & Admin CLI
+
+By default, every profile stays strictly local and never writes to the shared
+rollup directory. To combine usage across Claude Code, Antigravity, Codex, or
+multiple `CLAUDE_CONFIG_DIR` profiles:
+
+1. **Opt in** in each profile you want to include — from **⚙ Preferences**
+   (**Unified leaderboard**), by asking Claude (*"Enable unified token-usage
+   rollup"*), or from a terminal:
+   ```bash
+   python3 ~/.claude/plugins/cache/teds-token-usage/token-usage/<version>/scripts/token_usage_admin.py enable-unified
+   ```
+2. **View combined totals** using the **This harness / Unified** toggle on the
+   Leaderboard tab (which also works locally inside offline `--format html`
+   snapshots), by asking in chat (*"Show my unified token usage across all
+   agents"*), or on the CLI:
+   ```bash
+   token_usage.py --leaderboard --unified --all 30d
+   ```
+3. **Interactive admin wizard & optional `token-usage-ctl` wrapper**: Run
+   `token_usage_admin.py` with no arguments for a guided menu covering Unified
+   opt-in, profile labels, per-profile `host.json` overrides (`cli_bin`,
+   `disable_self_update`, `model_catalog`), `TOKEN_USAGE_ROLLUP_DIR` setup
+   (`print-rollup-env`), `prepare-uninstall`, and installing an optional
+   `token-usage-ctl` launcher in `~/.local/bin` (with a self-contained cleanup
+   fallback if the plugin directory was already removed).
+4. **Opt out at any time**: Turning **Unified leaderboard** off (or running
+   `token_usage_admin.py disable-unified`) immediately deletes this profile's
+   active and archived rollup files.
+
+**What Unified rollup shares**: Each opted-in profile writes only a private
+(`0600`) SQLite file in a private (`0700`) rollup directory containing a
+`buckets` table (per-session 15-minute UTC timing, randomized opaque
+`session_num`, total tokens, output tokens, call counts, priced call counts,
+and estimated USD cost) and a `meta` table (`plugin_version`,
+`pricing_catalog_version` — recorded as `"custom"` when a custom catalog or
+pricing override is active — `first_activity`/`last_activity`, optional
+user-set `profile_label`, freshness timestamps, and sticky `archived_*` totals
+if over 500k rows roll over). It never writes prompts, session titles, project
+paths, model names, or real session UUIDs. Note that per-session
+`(bucket, session_num)` rows do reveal when each session was active and its
+per-15-minute token volume and cost to other opted-in profiles reading the same
+rollup directory.
 
 ### 3. Optional Live Status Line
 
@@ -370,6 +421,8 @@ The quota percentages *do* include all of these, because quota is per account.
   - `TOKEN_USAGE_DISABLE_PREFS_WRITE` stops the plugin, and anything that
     asks it to, from changing its preferences or security settings.
   - `TOKEN_USAGE_DISABLE_SELF_UPDATE` turns off updates from within the plugin.
+  - `TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP` disables unified rollup reads and
+    exports completely.
 - **Privacy**: Token counts, costs and the leaderboard are computed locally
   from transcripts on this computer, and the plugin never reads your
   credentials. Two features reach beyond this computer:

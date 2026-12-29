@@ -15,15 +15,33 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
+import shlex
+import stat
+import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import unified_rollup  # noqa: E402
 
 try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
+
+PLUGIN_VERSION = "1.2.0"
 
 DEFAULT_PREFERENCES: Dict[str, Any] = {
     "statusline": False,
@@ -38,7 +56,8 @@ DEFAULT_PROMPT_EXCERPT_POLICY: Dict[str, Any] = {
     "allow_export": False,
 }
 ALLOWED_PREF_KEYS = frozenset(DEFAULT_PREFERENCES.keys())
-SECURITY_SETTING_KEYS = frozenset({"prompt_excerpt_policy"})
+SECURITY_SETTING_KEYS = frozenset({"prompt_excerpt_policy", "unified_rollup", "profile_label"})
+HOST_CONFIG_KEYS = frozenset({"cli_bin", "disable_self_update", "model_catalog"})
 LOCK_FILENAME = ".settings.lock"
 PREVIOUS_STATUSLINE_META_KEY = "_previous_statusline"
 PREFS_FILENAME = "preferences.json"
@@ -48,12 +67,16 @@ STATUSLINE_SERVER = "token-usage-mcp"
 STATUSLINE_TOOL = "token_usage_statusline"
 _BARE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
 MAX_SETTINGS_BYTES = 4 * 1024 * 1024
+MAX_PREFS_BYTES = 256 * 1024
+MAX_HOST_CONFIG_BYTES = 64 * 1024
+MAX_CATALOG_BYTES = 4 * 1024 * 1024
 
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on", "y"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "off", "n"})
 _EXCERPT_POLICY_KEYS = frozenset(DEFAULT_PROMPT_EXCERPT_POLICY.keys())
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 _CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+_PROFILE_LABEL_RE = re.compile(r"^[0-9A-Za-z ._-]{1,32}$")
 
 
 def parse_bool_value(value: Any) -> bool:
@@ -168,6 +191,63 @@ def env_flag(name: str, env: Optional[Mapping[str, str]] = None) -> bool:
         return False
 
 
+def validate_profile_label(value: Any) -> str:
+    """Validate optional profile_label (empty clears; else 1-32 safe chars)."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("profile_label must be a string.")
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if _CONTROL_CHARS_RE.search(cleaned) or not _PROFILE_LABEL_RE.fullmatch(cleaned):
+        raise ValueError(
+            "profile_label must be 1-32 characters matching letters, digits, space, '.', '_', or '-'."
+        )
+    return cleaned
+
+
+def _coerce_stored_profile_label(raw: Any) -> str:
+    try:
+        return validate_profile_label(raw)
+    except ValueError:
+        return ""
+
+
+def _expand_user_path(raw: str, env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    text = raw.strip()
+    if text == "~":
+        return str(_resolve_home_dir(env=env))
+    if text.startswith("~/") or text.startswith("~\\"):
+        rest = text[2:]
+        if rest.startswith(("/", "\\")):
+            return None
+        return str(_resolve_home_dir(env=env) / rest)
+    if text.startswith("~"):
+        return None
+    return text
+
+
+def _validated_abs_dir_env(
+    raw: Optional[str],
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[Path]:
+    """Validate an absolute directory path from an env var; reject '${', control chars, UNC, relative."""
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or "${" in val or len(val) > 1024 or unified_rollup._has_unsafe_path_chars(val):
+        return None
+    expanded = _expand_user_path(val, env=env)
+    if expanded is None or not unified_rollup._is_strict_abs_path(expanded):
+        return None
+    return Path(os.path.abspath(expanded))
+
+
+def _is_reparse_or_symlink(st: os.stat_result) -> bool:
+    return unified_rollup._is_reparse_or_symlink(st)
+
+
 def _resolve_home_dir(env: Optional[Mapping[str, str]] = None) -> Path:
     environ = env if env is not None else os.environ
     for key in ("HOME", "USERPROFILE"):
@@ -194,17 +274,69 @@ def get_plugin_root(
     return Path(__file__).resolve().parent.parent
 
 
+def get_codex_home(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolve the active Codex home (validated CODEX_HOME or ~/.codex)."""
+    environ = env if env is not None else os.environ
+    ch = _validated_abs_dir_env(environ.get("CODEX_HOME"), env=environ)
+    if ch is not None:
+        return ch
+    return _resolve_home_dir(env=environ) / ".codex"
+
+
+def is_default_codex_profile(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return True iff CODEX_HOME is unset or resolves canonically to ~/.codex."""
+    environ = env if env is not None else os.environ
+    raw = environ.get("CODEX_HOME")
+    if not isinstance(raw, str) or not raw.strip():
+        return True
+    ch = _validated_abs_dir_env(raw, env=environ)
+    if ch is None:
+        return True
+    default_dir = _resolve_home_dir(env=environ) / ".codex"
+    return os.path.normcase(os.path.realpath(str(ch))) == os.path.normcase(
+        os.path.realpath(str(default_dir))
+    )
+
+
+def get_profile_canonical_root(env: Optional[Mapping[str, str]] = None) -> str:
+    """Return the canonical profile root path used for unified rollup source_id derivation.
+
+    When TOKEN_USAGE_PLUGIN_DATA / PLUGIN_DATA is explicitly pointed outside
+    <codex_home>/plugins/data/, incorporate it so separate --plugin-data state
+    directories receive distinct source_ids.
+    """
+    environ = env if env is not None else os.environ
+    ch_dir = get_codex_home(env=environ)
+    ch_canon = unified_rollup.canonicalize_root(ch_dir, env=environ)
+    pd: Optional[Path] = None
+    for key in ("TOKEN_USAGE_PLUGIN_DATA", "PLUGIN_DATA"):
+        pd = _validated_abs_dir_env(environ.get(key), env=environ)
+        if pd is not None:
+            break
+    if pd is not None:
+        pd_canon = unified_rollup.canonicalize_root(pd, env=environ)
+        std_parent = unified_rollup.canonicalize_root(ch_dir / "plugins" / "data", env=environ)
+        if not pd_canon.startswith(std_parent.rstrip(os.sep) + os.sep):
+            return f"{ch_canon}\0plugin_data={pd_canon}"
+    return ch_canon
+
+
 def get_plugin_data_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolve the profile's plugin data directory, rejecting unexpanded/relative env values."""
     environ = env if env is not None else os.environ
     for key in ("TOKEN_USAGE_PLUGIN_DATA", "PLUGIN_DATA"):
-        raw = environ.get(key)
-        # An unexpanded "${PLUGIN_DATA}" means the host did not substitute it.
-        if isinstance(raw, str) and raw.strip() and "${" not in raw:
-            return Path(raw.strip()).expanduser()
-    home = environ.get("CODEX_HOME")
-    if isinstance(home, str) and home.strip():
-        return Path(home.strip()).expanduser() / "plugins" / "data" / "token-usage"
+        pd = _validated_abs_dir_env(environ.get(key), env=environ)
+        if pd is not None:
+            return pd
+    ch = _validated_abs_dir_env(environ.get("CODEX_HOME"), env=environ)
+    if ch is not None:
+        return ch / "plugins" / "data" / "token-usage"
     return _resolve_home_dir(env=environ) / DEFAULT_PLUGIN_DATA_SUBPATH
+
+
+def get_state_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Alias for the active profile's isolated state directory."""
+    return get_plugin_data_dir(env=env)
 
 
 def get_reports_dir(env: Optional[Mapping[str, str]] = None) -> Path:
@@ -216,8 +348,15 @@ def get_preferences_path(env: Optional[Mapping[str, str]] = None) -> Path:
     environ = env if env is not None else os.environ
     explicit = environ.get("TOKEN_USAGE_PREFS_FILE")
     if isinstance(explicit, str) and explicit.strip():
-        return Path(explicit.strip()).expanduser()
+        expanded = _expand_user_path(explicit, env=environ)
+        if expanded is not None:
+            return Path(expanded)
     return get_plugin_data_dir(env=environ) / PREFS_FILENAME
+
+
+def get_host_config_path(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolve the CLI-managed per-profile host.json path."""
+    return get_state_dir(env=env) / "host.json"
 
 
 def get_codex_config_path(env: Optional[Mapping[str, str]] = None) -> Path:
@@ -225,11 +364,361 @@ def get_codex_config_path(env: Optional[Mapping[str, str]] = None) -> Path:
     environ = env if env is not None else os.environ
     explicit = environ.get("TOKEN_USAGE_CODEX_CONFIG_FILE")
     if isinstance(explicit, str) and explicit.strip():
-        return Path(explicit.strip()).expanduser()
-    home = environ.get("CODEX_HOME")
-    if isinstance(home, str) and home.strip():
-        return Path(home.strip()).expanduser() / "config.toml"
-    return _resolve_home_dir(env=environ) / ".codex" / "config.toml"
+        expanded = _expand_user_path(explicit, env=environ)
+        if expanded is not None:
+            return Path(expanded)
+    return get_codex_home(env=environ) / "config.toml"
+
+
+# ---------------------------------------------------------------------------
+# Per-profile host.json (read-time hardening & CLI writer)
+# ---------------------------------------------------------------------------
+
+
+def _validate_cli_bin_value(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("cli_bin must be a non-empty absolute path.")
+    val = raw.strip()
+    if len(val) > 1024 or not unified_rollup._is_strict_abs_path(val):
+        raise ValueError("cli_bin must be a valid absolute executable path.")
+    try:
+        resolved = os.path.realpath(val)
+        if unified_rollup._has_unsafe_path_chars(resolved):
+            raise ValueError(f"cli_bin resolves to an unsafe path: {val}")
+        st = os.stat(resolved)
+    except OSError as exc:
+        raise ValueError(f"cli_bin is not accessible: {val}") from exc
+    if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
+        raise ValueError(f"cli_bin must be a regular executable file: {val}")
+    if hasattr(os, "getuid"):
+        if st.st_uid not in unified_rollup._trusted_system_uids():
+            raise ValueError(f"cli_bin has untrusted owner: {val}")
+        if not unified_rollup.is_safe_posix_mode(st, allow_mac_admin=True):
+            raise ValueError(f"cli_bin must not be group/world-writable: {val}")
+    return val
+
+
+def _validate_model_catalog_value(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("model_catalog must be a non-empty absolute file path.")
+    val = raw.strip()
+    if len(val) > 1024 or not unified_rollup._is_strict_abs_path(val):
+        raise ValueError("model_catalog must be a valid absolute path.")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        if os.name == "nt":
+            lst = os.lstat(val)
+            if _is_reparse_or_symlink(lst):
+                raise ValueError("model_catalog must not be a symlink or reparse point.")
+        fd = os.open(val, flags)
+    except OSError as exc:
+        raise ValueError(f"model_catalog could not be opened safely: {val}") from exc
+    try:
+        st = os.fstat(fd)
+        if _is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode):
+            raise ValueError("model_catalog must be a regular file.")
+        if st.st_size > MAX_CATALOG_BYTES:
+            raise ValueError(f"model_catalog exceeds {MAX_CATALOG_BYTES // (1024 * 1024)} MiB limit.")
+        if hasattr(os, "getuid"):
+            if st.st_uid not in unified_rollup._trusted_system_uids():
+                raise ValueError("model_catalog has untrusted owner.")
+            if not unified_rollup.is_safe_posix_mode(st):
+                raise ValueError("model_catalog must not be group/world-writable.")
+    finally:
+        os.close(fd)
+    return os.path.abspath(val)
+
+
+def _validate_host_config_partial(data: Any) -> Tuple[Dict[str, Any], List[str]]:
+    """Validate host.json per key so one stale path does not drop valid sibling overrides."""
+    if not isinstance(data, Mapping):
+        return {}, ["host.json must contain a JSON object."]
+    warnings: List[str] = []
+    unknown = sorted(set(data.keys()) - HOST_CONFIG_KEYS)
+    if unknown:
+        warnings.append(f"Ignored unknown host.json key(s): {', '.join(unknown)}.")
+    validated: Dict[str, Any] = {}
+    for key in ("disable_self_update", "cli_bin", "model_catalog"):
+        if key not in data:
+            continue
+        try:
+            if key == "disable_self_update":
+                if not isinstance(data[key], bool):
+                    raise ValueError("host.json disable_self_update must be a boolean.")
+                validated[key] = data[key]
+            elif key == "cli_bin":
+                validated[key] = _validate_cli_bin_value(data[key])
+            elif key == "model_catalog":
+                validated[key] = _validate_model_catalog_value(data[key])
+        except ValueError as exc:
+            warnings.append(f"Ignored host.json {key} ({exc}).")
+    return validated, warnings
+
+
+def validate_host_config_fields(data: Mapping[str, Any]) -> Dict[str, Any]:
+    """Strictly validate a host.json object; raises ValueError on unknown keys or bad values."""
+    if not isinstance(data, Mapping):
+        raise ValueError("host.json must contain a JSON object.")
+    unknown = sorted(set(data.keys()) - HOST_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown host.json key(s): {', '.join(unknown)}")
+    validated: Dict[str, Any] = {}
+    if "disable_self_update" in data:
+        if not isinstance(data["disable_self_update"], bool):
+            raise ValueError("host.json disable_self_update must be a boolean.")
+        validated["disable_self_update"] = data["disable_self_update"]
+    if "cli_bin" in data:
+        validated["cli_bin"] = _validate_cli_bin_value(data["cli_bin"])
+    if "model_catalog" in data:
+        validated["model_catalog"] = _validate_model_catalog_value(data["model_catalog"])
+    return validated
+
+
+def _read_raw_host_json_for_write(host_path: Path) -> Dict[str, Any]:
+    """Safely read existing host.json before CLI write, allowing 0644 repair and stale-key clearing."""
+    if not os.path.lexists(str(host_path)):
+        return {}
+    try:
+        lst = os.lstat(str(host_path))
+    except OSError as exc:
+        raise ValueError(f"Could not inspect host.json at {host_path}: {exc}") from exc
+    if _is_reparse_or_symlink(lst) or not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1:
+        raise ValueError(f"Refusing to overwrite unsafe host.json at {host_path}")
+    if hasattr(os, "getuid") and lst.st_uid != os.getuid():
+        raise ValueError(f"Refusing to overwrite host.json owned by another user at {host_path}")
+    if lst.st_size > MAX_HOST_CONFIG_BYTES:
+        raise ValueError(f"Refusing to overwrite oversized host.json at {host_path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(host_path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_HOST_CONFIG_BYTES:
+            raise ValueError(f"Refusing to overwrite unsafe host.json at {host_path}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError(f"Refusing to overwrite host.json owned by another user at {host_path}")
+        raw_bytes = b""
+        while len(raw_bytes) <= MAX_HOST_CONFIG_BYTES:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            raw_bytes += chunk
+        if len(raw_bytes) > MAX_HOST_CONFIG_BYTES:
+            raise ValueError(f"Refusing to overwrite oversized host.json at {host_path}")
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Refusing to overwrite malformed host.json at {host_path}: {exc}") from exc
+    finally:
+        os.close(fd)
+    if not isinstance(parsed, Mapping):
+        raise ValueError(f"Refusing to overwrite malformed host.json at {host_path}: expected JSON object")
+    return dict(parsed)
+
+
+def load_host_config(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """Load and verify per-profile host.json with fail-closed file checks and per-key validation."""
+    environ = env if env is not None else os.environ
+    state_dir = get_state_dir(env=environ)
+    host_path = state_dir / "host.json"
+    result: Dict[str, Any] = {
+        "path": str(host_path),
+        "exists": False,
+        "overrides": {},
+        "warning": None,
+    }
+    state_str = str(state_dir)
+    if not state_str or "${" in state_str or not unified_rollup._is_strict_abs_path(state_str):
+        result["warning"] = "Refused to read host.json from invalid state directory."
+        return result
+    if not os.path.lexists(str(host_path)):
+        return result
+    result["exists"] = True
+
+    dir_fd: Optional[int] = None
+    fd: Optional[int] = None
+    try:
+        if hasattr(os, "getuid"):
+            dir_fd = os.open(
+                state_str,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
+            dst = os.fstat(dir_fd)
+            if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != os.getuid() or not unified_rollup.is_safe_posix_mode(dst):
+                result["warning"] = f"Ignored host.json: state directory {state_dir} has unsafe owner or permissions."
+                return result
+            fd = os.open(
+                "host.json",
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0),
+                dir_fd=dir_fd,
+            )
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                result["warning"] = f"Ignored host.json: {host_path} must be a regular file with one link."
+                return result
+            if st.st_uid != os.getuid():
+                result["warning"] = f"Ignored host.json: {host_path} is not owned by the current user."
+                return result
+            if (st.st_mode & 0o077) != 0:
+                result["warning"] = (
+                    f"Ignored host.json: permissions on {host_path} are too open. "
+                    f"Run `chmod 600 {shlex.quote(str(host_path))}` or reconfigure with token_usage_admin.py."
+                )
+                return result
+        else:
+            dst = os.lstat(state_str)
+            if _is_reparse_or_symlink(dst) or not stat.S_ISDIR(dst.st_mode):
+                result["warning"] = f"Ignored host.json: state directory {state_dir} is unsafe."
+                return result
+            lst = os.lstat(str(host_path))
+            if _is_reparse_or_symlink(lst) or not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1:
+                result["warning"] = f"Ignored host.json: {host_path} is a symlink/reparse point or hard link."
+                return result
+            fd = os.open(str(host_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            st = os.fstat(fd)
+
+        if st.st_size > MAX_HOST_CONFIG_BYTES:
+            result["warning"] = f"Ignored host.json: file exceeds {MAX_HOST_CONFIG_BYTES} byte limit."
+            return result
+        raw_bytes = b""
+        while len(raw_bytes) <= MAX_HOST_CONFIG_BYTES:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            raw_bytes += chunk
+        if len(raw_bytes) > MAX_HOST_CONFIG_BYTES:
+            result["warning"] = f"Ignored host.json: file exceeds {MAX_HOST_CONFIG_BYTES} byte limit."
+            return result
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        validated, warnings = _validate_host_config_partial(parsed)
+        result["overrides"] = validated
+        if warnings:
+            result["warning"] = " ".join(warnings)
+        return result
+    except FileNotFoundError:
+        result["exists"] = False
+        return result
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        result["warning"] = f"Ignored host.json: {exc}"
+        result["overrides"] = {}
+        return result
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
+def save_host_config(
+    updates: Mapping[str, Any],
+    *,
+    clear_keys: Optional[Iterable[str]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Atomically write validated overrides into per-profile host.json (CLI admin only)."""
+    environ = env if env is not None else os.environ
+    if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
+        raise PermissionError("Configuration writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
+    clear_tuple = tuple(clear_keys or ())
+    unknown = sorted((set(updates.keys()) | set(clear_tuple)) - HOST_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown host.json key(s): {', '.join(unknown)}")
+    state_dir = get_state_dir(env=environ)
+    host_path = state_dir / "host.json"
+    with _settings_lock(env=environ, lock_dir=host_path.parent):
+        raw_existing = _read_raw_host_json_for_write(host_path)
+        validated_updates = validate_host_config_fields(updates)
+        merged: Dict[str, Any] = {k: v for k, v in raw_existing.items() if k in HOST_CONFIG_KEYS}
+        for k in clear_tuple:
+            merged.pop(k, None)
+        merged.update(validated_updates)
+        validated_all, _ = _validate_host_config_partial(merged)
+        for k, v in validated_updates.items():
+            validated_all[k] = v
+        if not validated_all:
+            if os.path.lexists(str(host_path)):
+                lst = os.lstat(str(host_path))
+                if not _is_reparse_or_symlink(lst) and stat.S_ISREG(lst.st_mode):
+                    os.unlink(str(host_path))
+        else:
+            _atomic_write_json(host_path, validated_all, file_mode=0o600, restrict_parent_dir=True)
+    return load_host_config(env=environ)
+
+
+def host_config_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Return an env dict merging validated host.json overrides under explicit env vars."""
+    environ = env if env is not None else os.environ
+    merged: Dict[str, str] = {str(k): str(v) for k, v in environ.items()}
+    state_dir = get_state_dir(env=environ)
+    if not (merged.get("TOKEN_USAGE_UPDATE_STATE_DIR") or "").strip():
+        merged["TOKEN_USAGE_UPDATE_STATE_DIR"] = str(state_dir / "update")
+
+    hc = load_host_config(env=environ)
+    ov = hc.get("overrides") or {}
+    if ov.get("disable_self_update") and not (merged.get("TOKEN_USAGE_DISABLE_SELF_UPDATE") or "").strip():
+        merged["TOKEN_USAGE_DISABLE_SELF_UPDATE"] = "1"
+        merged["_TOKEN_USAGE_HOST_DISABLE_SELF_UPDATE"] = "1"
+    if ov.get("cli_bin") and not any(
+        (merged.get(k) or "").strip() for k in ("TOKEN_USAGE_CODEX_BIN", "CODEX_BIN")
+    ):
+        merged["TOKEN_USAGE_CODEX_BIN"] = str(ov["cli_bin"])
+    return merged
+
+
+def get_host_model_catalog_path(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Return the validated host.json model_catalog path, if configured."""
+    ov = load_host_config(env=env).get("overrides") or {}
+    val = ov.get("model_catalog")
+    return str(val) if isinstance(val, str) and val else None
+
+
+def _quote_cmd_arg(val: str) -> str:
+    if os.name == "nt":
+        escaped = val.replace('"', '\\"')
+        return f'"{escaped}"'
+    return shlex.quote(val)
+
+
+def build_admin_commands(
+    env: Optional[Mapping[str, str]] = None,
+    plugin_root: Optional[Path] = None,
+) -> Dict[str, str]:
+    """Build portable shell commands for scripts/token_usage_admin.py targeting this profile."""
+    environ = env if env is not None else os.environ
+    script = str(get_plugin_root(plugin_root=plugin_root, env=environ) / "scripts" / "token_usage_admin.py")
+    py = "python" if os.name == "nt" else "python3"
+    base = f"{py} {_quote_cmd_arg(script)}"
+    if not is_default_codex_profile(env=environ):
+        ch = str(get_codex_home(env=environ))
+        base += f" --app-data-dir {_quote_cmd_arg(ch)}"
+    for k in ("TOKEN_USAGE_PLUGIN_DATA", "PLUGIN_DATA"):
+        pd = _validated_abs_dir_env(environ.get(k), env=environ)
+        if pd is not None:
+            default_pd = get_codex_home(env=environ) / "plugins" / "data" / "token-usage"
+            if os.path.normcase(os.path.realpath(str(pd))) != os.path.normcase(os.path.realpath(str(default_pd))):
+                base += f" --plugin-data {_quote_cmd_arg(str(pd))}"
+            break
+    return {
+        "script_path": script,
+        "base": base,
+        "wizard": base,
+        "enable_unified": f"{base} enable-unified",
+        "disable_unified": f"{base} disable-unified",
+        "prepare_uninstall": f"{base} prepare-uninstall",
+        "install_cli": f"{base} install-cli",
+        "list_rollups": f"{base} list-rollups",
+        "export_rollup": f"{base} export-rollup",
+        "print_rollup_env": f"{base} print-rollup-env",
+    }
 
 
 def get_statusline_server_name(env: Optional[Mapping[str, str]] = None) -> str:
@@ -254,7 +743,7 @@ def _is_our_selection(value: Any) -> bool:
     return re.search(r'tool\s*=\s*["\']' + re.escape(STATUSLINE_TOOL) + r'["\']', value) is not None
 
 
-_TABLE_HEADER_RE = re.compile(r"^\s*\[")
+_TABLE_HEADER_RE = re.compile(r"^\s*\[\[?\s*[^\]]+\]\]?\s*(?:#.*)?$")
 _TUI_HEADER_RE = re.compile(r"^\s*\[\s*tui\s*\]\s*(?:#.*)?$")
 _PROVIDER_KEY_RE = re.compile(r"^(?P<indent>\s*)status_line_provider\s*=\s*(?P<value>.*?)\s*$")
 _DOTTED_PROVIDER_RE = re.compile(
@@ -262,9 +751,76 @@ _DOTTED_PROVIDER_RE = re.compile(
 )
 
 
+def _scan_toml_line_state(line: str, bracket_depth: int, ml_quote: Optional[str]) -> Tuple[int, Optional[str]]:
+    """Advance bracket/brace depth and multiline-string quote state across one TOML line."""
+    i = 0
+    n = len(line)
+    while i < n:
+        if ml_quote is not None:
+            if ml_quote == '"""' and line[i] == "\\":
+                i += 2
+                continue
+            if line[i : i + 3] == ml_quote:
+                ml_quote = None
+                i += 3
+                continue
+            i += 1
+            continue
+        ch = line[i]
+        if ch == "#":
+            break
+        if line[i : i + 3] in ('"""', "'''"):
+            ml_quote = line[i : i + 3]
+            i += 3
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if line[i] == "\\":
+                    i += 2
+                    continue
+                if line[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and line[i] != "'":
+                i += 1
+            i += 1
+            continue
+        if ch in ("[", "{"):
+            bracket_depth += 1
+        elif ch in ("]", "}") and bracket_depth > 0:
+            bracket_depth -= 1
+        i += 1
+    return bracket_depth, ml_quote
+
+
+def _parse_toml_provider(text: str) -> Any:
+    """Use tomllib (Python 3.11+) when available to inspect tui.status_line_provider authoritatively."""
+    try:
+        import tomllib
+    except ImportError:
+        return None
+    try:
+        parsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
+    tui = parsed.get("tui")
+    if isinstance(tui, Mapping):
+        return tui.get("status_line_provider")
+    return None
+
+
+def _is_our_parsed_provider(prov: Any) -> bool:
+    return isinstance(prov, Mapping) and prov.get("tool") == STATUSLINE_TOOL
+
+
 def _read_config_text(config_path: Path) -> Optional[str]:
     """Read config.toml; None when absent; raise on anything unsafe."""
-    if config_path.is_symlink():
+    if os.path.lexists(str(config_path)) and _is_reparse_or_symlink(os.lstat(str(config_path))):
         raise OSError(f"Refusing to modify symlinked config file {config_path}")
     if not config_path.exists():
         return None
@@ -276,25 +832,30 @@ def _read_config_text(config_path: Path) -> Optional[str]:
 
 
 def _find_provider(lines: List[str]) -> Dict[str, Any]:
-    """Locate the [tui] table and its status_line_provider line."""
+    """Locate the [tui] table and its status_line_provider line, respecting multiline arrays/strings."""
     found: Dict[str, Any] = {"tui": None, "tui_end": None, "line": None, "value": None, "other_form": False}
     in_tui = False
+    bracket_depth = 0
+    ml_quote: Optional[str] = None
     for idx, line in enumerate(lines):
-        if _DOTTED_PROVIDER_RE.match(line):
-            found["other_form"] = True
-        if _TABLE_HEADER_RE.match(line):
+        at_top_level = bracket_depth == 0 and ml_quote is None
+        if at_top_level:
+            if _DOTTED_PROVIDER_RE.match(line):
+                found["other_form"] = True
+            if _TABLE_HEADER_RE.match(line):
+                if in_tui:
+                    found["tui_end"] = idx
+                    in_tui = False
+                if _TUI_HEADER_RE.match(line) and found["tui"] is None:
+                    found["tui"] = idx
+                    in_tui = True
+                continue
             if in_tui:
-                found["tui_end"] = idx
-                in_tui = False
-            if _TUI_HEADER_RE.match(line) and found["tui"] is None:
-                found["tui"] = idx
-                in_tui = True
-            continue
-        if in_tui:
-            match = _PROVIDER_KEY_RE.match(line)
-            if match and found["line"] is None:
-                found["line"] = idx
-                found["value"] = match.group("value")
+                match = _PROVIDER_KEY_RE.match(line)
+                if match and found["line"] is None:
+                    found["line"] = idx
+                    found["value"] = match.group("value")
+        bracket_depth, ml_quote = _scan_toml_line_state(line, bracket_depth, ml_quote)
     if in_tui:
         found["tui_end"] = len(lines)
     return found
@@ -308,7 +869,12 @@ def _read_statusline_state(config_path: Path) -> Dict[str, Any]:
         return state
     found = _find_provider((text or "").splitlines())
     state["command_on_disk"] = found["value"]
-    state["enabled_on_disk"] = _is_our_selection(found["value"])
+    is_ours = _is_our_selection(found["value"])
+    if not is_ours and text:
+        parsed_prov = _parse_toml_provider(text)
+        if _is_our_parsed_provider(parsed_prov):
+            is_ours = True
+    state["enabled_on_disk"] = is_ours
     return state
 
 
@@ -342,8 +908,12 @@ def _atomic_write_json(
     file_mode: Optional[int] = 0o600,
     restrict_parent_dir: bool = False,
 ) -> None:
-    if path.is_symlink():
-        raise OSError(f"Refusing to write through symlink: {path}")
+    if os.path.lexists(str(path)):
+        try:
+            if _is_reparse_or_symlink(os.lstat(str(path))):
+                raise OSError(f"Refusing to write through symlink: {path}")
+        except FileNotFoundError:
+            pass
     path.parent.mkdir(parents=True, exist_ok=True)
     if restrict_parent_dir:
         try:
@@ -360,7 +930,12 @@ def _atomic_write_json(
                 pass
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        if path.is_symlink():
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        if os.path.lexists(str(path)) and _is_reparse_or_symlink(os.lstat(str(path))):
             raise OSError(f"Refusing to replace symlink: {path}")
         os.replace(tmp_name, path)
     except BaseException:
@@ -372,8 +947,12 @@ def _atomic_write_json(
 
 
 def _atomic_write_text(path: Path, text: str, file_mode: int) -> None:
-    if path.is_symlink():
-        raise OSError(f"Refusing to write through symlink: {path}")
+    if os.path.lexists(str(path)):
+        try:
+            if _is_reparse_or_symlink(os.lstat(str(path))):
+                raise OSError(f"Refusing to write through symlink: {path}")
+        except FileNotFoundError:
+            pass
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -383,7 +962,12 @@ def _atomic_write_text(path: Path, text: str, file_mode: int) -> None:
             pass
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        if path.is_symlink():
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        if os.path.lexists(str(path)) and _is_reparse_or_symlink(os.lstat(str(path))):
             raise OSError(f"Refusing to replace symlink: {path}")
         os.replace(tmp_name, path)
     except BaseException:
@@ -459,6 +1043,13 @@ def sync_codex_statusline(
                 lines.extend(["[tui]", new_line])
         else:
             if not current_is_ours:
+                parsed_prov = _parse_toml_provider(text)
+                if _is_our_parsed_provider(parsed_prov):
+                    result["error"] = (
+                        f"{config_path} sets tui.status_line_provider in a form this plugin could not "
+                        "safely edit; remove it by hand."
+                    )
+                    return result
                 # Never remove a provider this plugin did not select.
                 result["synced"] = True
                 return result
@@ -481,59 +1072,183 @@ def sync_codex_statusline(
 
 
 @contextmanager
-def _settings_lock(env: Optional[Mapping[str, str]] = None) -> Iterator[None]:
-    """Serialize preference and config.toml read-modify-write cycles."""
-    if fcntl is None:
-        yield
-        return
-    prefs_path = get_preferences_path(env=env)
-    lock_path = prefs_path.parent / LOCK_FILENAME
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a", encoding="utf-8") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+def _settings_lock(
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    lock_dir: Optional[Path] = None,
+    timeout: float = 10.0,
+) -> Iterator[None]:
+    """Serialize preference and config.toml read-modify-write cycles portably (POSIX & Windows)."""
+    target_dir = lock_dir if lock_dir is not None else get_preferences_path(env=env).parent
+    existed = target_dir.exists()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if not existed:
         try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+            os.chmod(target_dir, 0o700)
+        except OSError:
+            pass
+    lock_path = target_dir / LOCK_FILENAME
+    if os.path.lexists(str(lock_path)):
+        lst = os.lstat(str(lock_path))
+        if _is_reparse_or_symlink(lst) or not stat.S_ISREG(lst.st_mode):
+            raise PermissionError(f"Unsafe settings lock file: {lock_path}")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    locked = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Unsafe settings lock file: {lock_path}")
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        deadline = time.monotonic() + max(0.5, timeout)
+        delay = 0.02
+        while True:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                elif msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for settings lock {lock_path}") from None
+                time.sleep(delay + (secrets.randbelow(20) / 1000.0))
+                delay = min(delay * 1.5, 0.15)
+        if os.name == "nt" and os.fstat(fd).st_size == 0:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"\0")
+        yield
+    finally:
+        if locked:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _is_own_state_dir(parent_dir: Path, env: Mapping[str, str]) -> bool:
+    try:
+        return os.path.normcase(os.path.realpath(str(parent_dir))) == os.path.normcase(
+            os.path.realpath(str(get_state_dir(env=env)))
+        )
+    except OSError:
+        return False
+
+
+def _read_stored_checked(prefs_path: Path) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Read preferences.json safely, returning (data, warning). Malformed/symlink/hardlink -> fail closed."""
+    if not os.path.lexists(str(prefs_path)):
+        return {}, None
+    try:
+        lst = os.lstat(str(prefs_path))
+    except OSError as exc:
+        return {}, f"Could not inspect {prefs_path}: {exc}"
+    if _is_reparse_or_symlink(lst):
+        return {}, f"Ignored symlinked preferences file {prefs_path}; failing closed."
+    if not stat.S_ISREG(lst.st_mode):
+        return {}, f"Ignored non-regular preferences file {prefs_path}; failing closed."
+    if lst.st_nlink != 1:
+        return {}, f"Ignored hard-linked preferences file {prefs_path}; failing closed."
+    if lst.st_size > MAX_PREFS_BYTES:
+        return {}, f"Ignored oversized preferences file {prefs_path} (>{MAX_PREFS_BYTES} bytes); failing closed."
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(prefs_path), flags)
+    except OSError as exc:
+        return {}, f"Could not read {prefs_path}: {exc}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_PREFS_BYTES:
+            return {}, f"Ignored invalid preferences file {prefs_path}; failing closed."
+        raw_bytes = b""
+        while len(raw_bytes) <= MAX_PREFS_BYTES:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            raw_bytes += chunk
+        if len(raw_bytes) > MAX_PREFS_BYTES:
+            return {}, f"Ignored oversized preferences file {prefs_path}; failing closed."
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {}, f"Malformed preferences file {prefs_path} ({exc}); failing closed."
+    finally:
+        os.close(fd)
+    if not isinstance(parsed, Mapping):
+        return {}, f"Malformed preferences file {prefs_path} (expected JSON object); failing closed."
+    return dict(parsed), None
 
 
 def _read_stored(prefs_path: Path) -> Dict[str, Any]:
-    try:
-        if prefs_path.is_symlink() or not prefs_path.is_file():
-            return {}
-        parsed = json.loads(prefs_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return dict(parsed) if isinstance(parsed, Mapping) else {}
+    data, _warn = _read_stored_checked(prefs_path)
+    return data
 
 
 def load_preferences(
     env: Optional[Mapping[str, str]] = None,
     plugin_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Effective preferences plus the on-disk status line state."""
+    """Effective preferences plus on-disk status line, host config, and rollup state."""
     environ = env if env is not None else os.environ
     prefs_path = get_preferences_path(env=environ)
-    stored = _read_stored(prefs_path)
+    stored, prefs_warning = _read_stored_checked(prefs_path)
     effective: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
-    for key in ALLOWED_PREF_KEYS:
-        if isinstance(stored.get(key), bool):
-            effective[key] = stored[key]
+    if prefs_warning:
+        effective["prompt_titles"] = False
+    else:
+        for key in ALLOWED_PREF_KEYS:
+            if isinstance(stored.get(key), bool):
+                effective[key] = stored[key]
 
-    excerpt_policy = _coerce_stored_excerpt_policy(stored.get("prompt_excerpt_policy"))
+    excerpt_policy = (
+        dict(DEFAULT_PROMPT_EXCERPT_POLICY)
+        if prefs_warning
+        else _coerce_stored_excerpt_policy(stored.get("prompt_excerpt_policy"))
+    )
+    unified_disabled_by_env = unified_rollup.is_unified_disabled_by_env(env=environ)
+    unified_stored = False if prefs_warning else (stored.get("unified_rollup") is True)
+    unified_effective = False if unified_disabled_by_env else unified_stored
+    profile_label = "" if prefs_warning else _coerce_stored_profile_label(stored.get("profile_label"))
 
     settings_path = get_codex_config_path(env=environ)
     sl_state = _read_statusline_state(settings_path)
-    # config.toml is the source of truth: /statusline may have changed it.
     if sl_state["enabled_on_disk"] is not None:
         effective["statusline"] = bool(sl_state["enabled_on_disk"])
+
+    hc = load_host_config(env=environ)
+    rollup_info = unified_rollup.resolve_rollup_dir_info(env=environ)
+    admin_cmds = build_admin_commands(env=environ, plugin_root=plugin_root)
+    scripts_dir = get_plugin_root(plugin_root=plugin_root, env=environ) / "scripts"
+    py = "python" if os.name == "nt" else "python3"
 
     return {
         "statusline": bool(effective["statusline"]),
         "prompt_titles": bool(effective["prompt_titles"]),
         "prompt_excerpt_policy": excerpt_policy,
+        "unified_rollup": unified_effective,
+        "unified_rollup_disabled_by_env": unified_disabled_by_env,
+        "profile_label": profile_label,
+        "rollup_dir": str(rollup_info["path"]) if rollup_info["path"] is not None else None,
+        "rollup_dir_warning": rollup_info.get("error"),
         "prefs_path": str(prefs_path),
         "prefs_file_exists": prefs_path.is_file(),
+        "prefs_warning": prefs_warning,
+        "host_config": {
+            "path": hc["path"],
+            "exists": hc["exists"],
+            "overrides": dict(hc["overrides"]),
+            "warning": hc["warning"],
+        },
         "statusline_settings_path": str(settings_path),
         "statusline_provider": build_statusline_selection(env=environ),
         "statusline_enabled_on_disk": sl_state["enabled_on_disk"],
@@ -541,7 +1256,28 @@ def load_preferences(
         "statusline_writable": _is_path_writable(settings_path),
         "previous_statusline_saved": isinstance(stored.get(PREVIOUS_STATUSLINE_META_KEY), str),
         "writes_disabled": env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ),
+        "admin_commands": admin_cmds,
+        "settings_commands": {
+            name: f"{py} {_quote_cmd_arg(str(scripts_dir / (name + '.py')))}"
+            for name in ("token_usage", "detailed_report", "token_usage_admin")
+        },
     }
+
+
+def _load_disk_record(stored: Mapping[str, Any]) -> Tuple[Dict[str, Any], Optional[str]]:
+    current: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
+    for key in ALLOWED_PREF_KEYS:
+        if isinstance(stored.get(key), bool):
+            current[key] = stored[key]
+    if "prompt_excerpt_policy" in stored:
+        current["prompt_excerpt_policy"] = _coerce_stored_excerpt_policy(stored["prompt_excerpt_policy"])
+    if isinstance(stored.get("unified_rollup"), bool):
+        current["unified_rollup"] = stored["unified_rollup"]
+    lbl = _coerce_stored_profile_label(stored.get("profile_label"))
+    if lbl:
+        current["profile_label"] = lbl
+    prev = stored.get(PREVIOUS_STATUSLINE_META_KEY)
+    return current, (prev if isinstance(prev, str) else None)
 
 
 def save_preferences(
@@ -565,15 +1301,10 @@ def save_preferences(
 
     prefs_path = get_preferences_path(env=environ)
     with _settings_lock(env=environ):
-        stored = _read_stored(prefs_path)
-        current: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
-        for key in ALLOWED_PREF_KEYS:
-            if isinstance(stored.get(key), bool):
-                current[key] = stored[key]
-        if "prompt_excerpt_policy" in stored:
-            current["prompt_excerpt_policy"] = _coerce_stored_excerpt_policy(stored["prompt_excerpt_policy"])
-        prev = stored.get(PREVIOUS_STATUSLINE_META_KEY)
-        previous_statusline: Optional[str] = prev if isinstance(prev, str) else None
+        stored, warn = _read_stored_checked(prefs_path)
+        if warn:
+            raise ValueError(f"Refusing to overwrite invalid preferences file: {warn}")
+        current, previous_statusline = _load_disk_record(stored)
         current.update(parsed_updates)
 
         statusline_sync: Optional[Dict[str, Any]] = None
@@ -589,12 +1320,16 @@ def save_preferences(
                 elif statusline_sync.get("clear_previous"):
                     previous_statusline = None
             else:
-                # Keep the stored preference in step with what is on disk.
                 current["statusline"] = not current["statusline"]
 
         if previous_statusline is not None:
             current[PREVIOUS_STATUSLINE_META_KEY] = previous_statusline
-        _atomic_write_json(prefs_path, current, file_mode=0o600, restrict_parent_dir=True)
+        _atomic_write_json(
+            prefs_path,
+            current,
+            file_mode=0o600,
+            restrict_parent_dir=_is_own_state_dir(prefs_path.parent, environ),
+        )
 
     result = load_preferences(env=environ, plugin_root=plugin_root)
     result["statusline_sync"] = statusline_sync
@@ -606,7 +1341,7 @@ def save_security_settings(
     env: Optional[Mapping[str, str]] = None,
     plugin_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Validate and persist sensitive security/policy settings (e.g. prompt_excerpt_policy)."""
+    """Validate and persist sensitive security/policy settings (excerpt policy, unified rollup, label)."""
     if not isinstance(updates, Mapping):
         raise ValueError("Security settings update must be a mapping.")
     unknown = sorted(set(updates) - SECURITY_SETTING_KEYS)
@@ -622,20 +1357,114 @@ def save_security_settings(
     parsed: Dict[str, Any] = {}
     if "prompt_excerpt_policy" in updates:
         parsed["prompt_excerpt_policy"] = validate_prompt_excerpt_policy(updates["prompt_excerpt_policy"])
+    if "unified_rollup" in updates:
+        want_unified = parse_bool_value(updates["unified_rollup"])
+        if want_unified and unified_rollup.is_unified_disabled_by_env(env=environ):
+            raise PermissionError("Unified rollup is disabled by TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP.")
+        parsed["unified_rollup"] = want_unified
+    if "profile_label" in updates:
+        parsed["profile_label"] = validate_profile_label(updates["profile_label"])
 
     prefs_path = get_preferences_path(env=environ)
+    unified_rollup_sync: Optional[Dict[str, Any]] = None
     with _settings_lock(env=environ):
-        stored = _read_stored(prefs_path)
-        current: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
-        for key in ALLOWED_PREF_KEYS:
-            if isinstance(stored.get(key), bool):
-                current[key] = stored[key]
-        if "prompt_excerpt_policy" in stored:
-            current["prompt_excerpt_policy"] = _coerce_stored_excerpt_policy(stored["prompt_excerpt_policy"])
-        prev = stored.get(PREVIOUS_STATUSLINE_META_KEY)
-        if isinstance(prev, str):
-            current[PREVIOUS_STATUSLINE_META_KEY] = prev
-        current.update(parsed)
-        _atomic_write_json(prefs_path, current, file_mode=0o600, restrict_parent_dir=True)
+        stored, warn = _read_stored_checked(prefs_path)
+        if warn:
+            raise ValueError(f"Refusing to overwrite invalid preferences file: {warn}")
+        current, previous_statusline = _load_disk_record(stored)
+        if "prompt_excerpt_policy" in parsed:
+            current["prompt_excerpt_policy"] = parsed["prompt_excerpt_policy"]
+        if "unified_rollup" in parsed:
+            current["unified_rollup"] = parsed["unified_rollup"]
+        if "profile_label" in parsed:
+            if parsed["profile_label"]:
+                current["profile_label"] = parsed["profile_label"]
+            else:
+                current.pop("profile_label", None)
+        if previous_statusline is not None:
+            current[PREVIOUS_STATUSLINE_META_KEY] = previous_statusline
+        _atomic_write_json(
+            prefs_path,
+            current,
+            file_mode=0o600,
+            restrict_parent_dir=_is_own_state_dir(prefs_path.parent, environ),
+        )
 
-    return load_preferences(env=environ, plugin_root=plugin_root)
+        if parsed.get("unified_rollup") is False:
+            if unified_rollup.delete_blocked_by_isolation_env(env=environ):
+                unified_rollup_sync = {
+                    "action": "delete_skipped_env_isolation",
+                    "deleted": False,
+                    "removed_active": False,
+                    "removed_archives": 0,
+                    "error": None,
+                }
+            else:
+                rollup_info = unified_rollup.resolve_rollup_dir_info(env=environ)
+                rollup_dir = rollup_info["path"]
+                if rollup_info["error"] or rollup_dir is None:
+                    unified_rollup_sync = {
+                        "action": "delete_error",
+                        "deleted": False,
+                        "removed_active": False,
+                        "removed_archives": 0,
+                        "error": rollup_info["error"] or "rollup_dir_unavailable",
+                    }
+                elif os.path.lexists(str(rollup_dir)):
+                    verify_err: Optional[str] = None
+                    dir_fd: Optional[int] = None
+                    try:
+                        dir_fd, _ = unified_rollup._open_verified_dir(
+                            rollup_dir, check_managed_parent=bool(rollup_info["is_default"])
+                        )
+                    except OSError as exc:
+                        verify_err = f"rollup_dir_unreadable: {exc}"
+                    finally:
+                        if dir_fd is not None:
+                            os.close(dir_fd)
+                    if verify_err is not None:
+                        unified_rollup_sync = {
+                            "action": "delete_error",
+                            "deleted": False,
+                            "removed_active": False,
+                            "removed_archives": 0,
+                            "error": verify_err,
+                        }
+                    else:
+                        canonical_root = get_profile_canonical_root(env=environ)
+                        source_id = (
+                            unified_rollup.compute_source_id(rollup_dir, canonical_root, env=environ, create=False)
+                            if canonical_root
+                            else ""
+                        )
+                        if source_id:
+                            unified_rollup_sync = unified_rollup.delete_rollup("codex", source_id, env=environ)
+                            unified_rollup_sync["action"] = "deleted"
+                        else:
+                            unified_rollup_sync = {
+                                "action": "deleted",
+                                "deleted": False,
+                                "removed_active": False,
+                                "removed_archives": 0,
+                                "error": None,
+                            }
+                else:
+                    unified_rollup_sync = {
+                        "action": "deleted",
+                        "deleted": False,
+                        "removed_active": False,
+                        "removed_archives": 0,
+                        "error": None,
+                    }
+        elif parsed.get("unified_rollup") is True:
+            unified_rollup_sync = {"enabled": True, "error": None}
+        elif "profile_label" in parsed:
+            unified_rollup_sync = {
+                "enabled": current.get("unified_rollup") is True,
+                "profile_label": parsed["profile_label"],
+                "error": None,
+            }
+
+    result = load_preferences(env=environ, plugin_root=plugin_root)
+    result["unified_rollup_sync"] = unified_rollup_sync
+    return result

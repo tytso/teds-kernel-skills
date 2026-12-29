@@ -37,6 +37,10 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
   quota window by tokens, cost, output, calls, cache savings, or recency.
   Includes Active Days, Streak, and Peak Day stats, a daily activity heatmap,
   and click-to-inspect drill-down for any session.
+- **Optional unified cross-harness & multi-profile leaderboard**: Opt in to
+  combine token totals, estimated USD cost, daily/sub-day activity heatmaps,
+  and an 8-week ISO trend across Antigravity, Claude Code, Codex, and multiple
+  local profiles — without sharing prompts, titles, or file paths.
 - **5-hour & weekly rolling quota**: Check remaining quota percentages,
   progress bars, and reset countdowns directly alongside your usage stats.
 - **Works across all Antigravity surfaces**:
@@ -88,6 +92,21 @@ agy plugin install https://github.com/tytso/agy-token-usage
 After updating, restart Antigravity (or restart `token-usage_token-usage-mcp`
 under **MCP Servers** settings) so the new version is loaded.
 
+### Uninstalling
+
+Before uninstalling, run `prepare-uninstall` so your previous `agy` status line
+is restored, optional speed hooks are disabled, and any exported unified rollup
+files are deleted cleanly:
+
+```bash
+python3 ~/.gemini/config/plugins/token-usage/scripts/token_usage_admin.py prepare-uninstall --yes
+agy plugin uninstall token-usage
+```
+
+You can also ask the agent to *"uninstall token-usage"* to print the exact
+cleanup command for your profile, or open **⚙ Preferences → Terminal wizard &
+uninstall** in the side panel.
+
 ## Usage
 
 ### 1. In Chat & Side Panel
@@ -121,6 +140,56 @@ in chat — to check for plugin updates (see [Updating](#updating)) or configure
   every turn (including final text responses) and a live in-flight timer.
 - **`agy` terminal status line**: Enable or disable the live status bar in the
   `agy` TUI.
+- **Unified leaderboard (opt-in)**: Combine usage across opted-in Antigravity,
+  Claude Code, and Codex profiles on this computer, and set an optional
+  **Profile label** (1–32 ASCII characters) when running multiple profiles.
+- **Terminal wizard & uninstall**: Copy ready-to-run commands for the
+  interactive terminal admin wizard (`scripts/token_usage_admin.py`) or
+  `prepare-uninstall`.
+
+### 2b. Unified Cross-Harness Leaderboard & Admin CLI
+
+By default, every plugin profile stays strictly local and never writes to the
+shared rollup directory. To see combined totals across Antigravity, Claude Code,
+Codex, or separate profiles:
+
+1. **Opt in** in each profile you want to include — either from **⚙ Preferences**
+   (**Unified leaderboard**), by asking in chat (*"Enable unified token-usage
+   rollup"*), or from a terminal:
+   ```bash
+   python3 ~/.gemini/config/plugins/token-usage/scripts/token_usage_admin.py enable-unified
+   ```
+2. **View combined totals** via the **This harness / Unified** toggle on the
+   Leaderboard tab, by asking in chat (*"Show my unified token usage across all
+   agents"*), or on the CLI:
+   ```bash
+   token_usage.py --leaderboard --unified --all 30d
+   ```
+3. **Interactive admin wizard & optional `token-usage-ctl` wrapper**: Run
+   `token_usage_admin.py` with no arguments for a guided menu covering Unified
+   opt-in, profile labels, per-profile `host.json` overrides (`cli_bin`,
+   `cli_settings_path`, `disable_quota`, `disable_self_update`,
+   `model_catalog`), `TOKEN_USAGE_ROLLUP_DIR` environment setup
+   (`print-rollup-env`), `prepare-uninstall`, and installing an optional
+   `token-usage-ctl` launcher in `~/.local/bin` (which even includes a
+   self-contained cleanup fallback if the plugin directory was already removed).
+4. **Opt out at any time**: Turning **Unified leaderboard** off (or running
+   `token_usage_admin.py disable-unified`) immediately deletes this profile's
+   active and archived rollup files.
+
+**What Unified rollup shares**: Each opted-in profile exports only a private
+(`0600`) SQLite file in a private (`0700`) rollup directory containing a
+`buckets` table (per-session 15-minute UTC timing, randomized opaque
+`session_num`, total tokens, output tokens, call counts, priced call counts,
+and estimated USD cost) and a `meta` table (`plugin_version`,
+`pricing_catalog_version` — recorded as `"custom"` when a custom catalog or
+pricing override is active — `first_activity`/`last_activity`, optional
+user-set `profile_label`, freshness timestamps, and sticky `archived_*` totals
+if over 500k rows roll over). It never writes prompts, conversation titles,
+workspace paths, model names, or real session UUIDs. Note that per-session
+`(bucket, session_num)` rows do reveal when each session was active and its
+per-15-minute token volume and cost to other opted-in profiles reading the same
+rollup directory.
 
 ### 3. Optional `agy` Terminal Live Status Line
 
@@ -234,7 +303,10 @@ appropriate command-line options.
   - `TOKEN_USAGE_CURRENT_SESSION_ONLY` reports only on the current conversation.
   - `TOKEN_USAGE_DISABLE_PREFS_WRITE` stops the plugin, and anything that
     asks it to, from changing its preferences or security settings.
+  - `TOKEN_USAGE_DISABLE_QUOTA` skips `agy usage --json` quota lookups.
   - `TOKEN_USAGE_DISABLE_SELF_UPDATE` turns off updates from within the plugin.
+  - `TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP` disables unified rollup reads and
+    exports completely.
 - **Privacy**: Token counts, costs and the leaderboard are computed locally
   from files on this computer, and the plugin never reads your credentials.
   Two features reach beyond this computer:

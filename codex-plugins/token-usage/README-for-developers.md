@@ -45,7 +45,14 @@ single-file vanilla HTML/CSS/JS panel.
   plan-limit reader, formatters (`text`, `markdown`, `artifact`, `html`,
   `json`, `statusline`), and standalone CLI.
 - `scripts/history_index.py` — Incremental local SQLite index for fast warm
-  leaderboard scans.
+  leaderboard scans and unified rollup exports.
+- `scripts/unified_rollup.py` — Shared Format 1 cross-profile / cross-harness
+  SQLite rollup writer, hardened reader, sticky 500k cold-archive rollover, and
+  aggregator. Shared byte-for-byte across all three variants.
+- `scripts/token_usage_admin.py` — Standalone interactive terminal wizard and
+  admin CLI (`enable-unified`, `disable-unified`, `set-label`, `set-host`,
+  `export-rollup`, `list-rollups`, `delete-rollup`, `print-rollup-env`,
+  `prepare-uninstall`, `install-cli`).
 - `scripts/cost_attribution.py` — Cost breakdown engine: splits a session's
   per-call cost across tools and finds the calls and turns where cost spiked.
   Shared byte-for-byte with the other variants.
@@ -59,6 +66,8 @@ single-file vanilla HTML/CSS/JS panel.
   model context limits.
 - `tests/test_token_usage.py` — Unit tests.
 - `tests/test_cost_attribution.py` — Tests for the breakdown engine (shared).
+- `tests/test_unified_rollup.py` — Tests for Format 1 rollups, archival,
+  hardening, and concurrency (shared).
 
 ## Accounting & Rendering Details
 
@@ -138,12 +147,21 @@ below); the panel calls it whenever ⚙ Preferences is open.
   `"artifact"` | `"text"` | `"json"`). The JSON report's `breakdown` holds
   `buckets`, `spikes`, `turns` and a per-call `series` (capped at 2000 points).
 - **`get_token_usage_leaderboard`**: `window` (`"all"`, `"<N>d"`, hours,
-  `"5h"`, `"weekly"`), `sort_by` (`tokens`, `cost`, `output`, `calls`,
-  `cache_savings`, `speed`, `recent`), `limit` (1–100), `app_data_dir`,
-  `include_subagents`, `include_quota`, `force_refresh_quota`, `use_cache`,
-  `format`.
+  `"5h"`, `"weekly"`), `scope` (`"harness"` default, or `"unified"` when opted
+  in without an explicit `app_data_dir`), `sort_by` (`tokens`, `cost`, `output`,
+  `calls`, `cache_savings`, `speed`, `recent`), `limit` (1–100), `app_data_dir`,
+  `include_subagents` (must be `true` in Unified mode; passing `false` with
+  `scope="unified"` is rejected with an error, and the panel UI locks the
+  toggle on), `include_quota`,
+  `force_refresh_quota`, `use_cache`, `format`.
 - **`get_token_usage_preferences`** / **`update_token_usage_preferences`**
-  *(`statusline`: boolean)*.
+  *(`statusline`, `prompt_titles`: boolean)* (`get_token_usage_preferences` also
+  returns `admin_commands`, `host_config`, `unified_rollup`, `profile_label`,
+  and `rollup_dir`).
+- **`update_token_usage_security`**: `prompt_excerpt_policy`, `unified_rollup`
+  (boolean; disabling removes active and archived rollup files), `profile_label`
+  (1–32 safe ASCII chars or `""` to clear), and `delete_stale_source`
+  (`{harness, source_id}` for non-own available peers stale > 7 days).
 - **`token_usage_statusline`**: The statusline entrypoint
   (`_meta["openai/ui"].entrypoints`), whose resource is
   `ui://token-usage/statusline`.
@@ -153,9 +171,10 @@ below); the panel calls it whenever ⚙ Preferences is open.
     and compares its `version` with the installed one (cached for a day;
     `force: true` bypasses the cache). Also reports `can_update` /
     `cannot_update_reason` and `last_update`, the status of the latest update run.
-  - Publish an update by bumping `version` in `.codex-plugin/plugin.json` (and
-    `SERVER_VERSION` in `scripts/mcp_server.py`): only a higher version is
-    offered as an update.
+  - Publish an update by bumping `version` in `.codex-plugin/plugin.json`,
+    `PLUGIN_VERSION` in `scripts/preferences.py` (which `SERVER_VERSION` in
+    `scripts/mcp_server.py` imports), and `APP_VERSION` in `ui/app.html`: only
+    a higher version is offered as an update.
 
 - **`update_token_usage_plugin`** *(destructive)*
   - Starts a detached helper (a private copy of `scripts/self_update.py`) that runs
@@ -233,9 +252,17 @@ python3 scripts/token_usage.py --all weekly
 python3 scripts/token_usage.py --breakdown
 python3 scripts/token_usage.py --breakdown 10 --format markdown
 
-# Leaderboard
+# Leaderboard (add --unified for cross-harness / multi-profile totals)
 python3 scripts/token_usage.py --leaderboard
+python3 scripts/token_usage.py --leaderboard --unified --all 30d
 python3 scripts/token_usage.py --leaderboard --top 20 --sort cost --all 30d
+
+# Standalone admin CLI & interactive wizard (Unified, host.json, uninstall)
+python3 scripts/token_usage_admin.py
+python3 scripts/token_usage_admin.py enable-unified --label "Work"
+python3 scripts/token_usage_admin.py list-rollups
+python3 scripts/token_usage_admin.py print-rollup-env
+python3 scripts/token_usage_admin.py prepare-uninstall --yes
 
 # Preferences and the status line provider
 python3 scripts/token_usage.py --show-prefs
@@ -288,7 +315,62 @@ thread's inherited history is not counted twice. A thread whose rollout is
 later deleted stays in the index and is marked `†`. `--no-cache` builds the
 leaderboard in memory.
 
+## Unified Cross-Profile & Cross-Harness Roll-up
+
+- **Profile isolation**: When `CODEX_HOME` points to a non-default directory,
+  preferences, `host.json`, `history_index.sqlite3`, and `allowed_config_roots()`
+  are strictly isolated to that profile (default `~/.codex` is excluded).
+- **Per-profile `host.json`**: CLI-only overrides (`cli_bin`,
+  `disable_self_update`, `model_catalog`) stored at `<state_dir>/host.json`
+  (`0600` in `0700` dir; managed via `scripts/token_usage_admin.py set-host`).
+  Precedence: `env var > host.json > default`. Validation is per key so one
+  stale path does not drop valid sibling overrides; symlinks, non-`0600` files,
+  or unparseable JSON are ignored fail-closed.
+- **Format 1 SQLite rollup (`scripts/unified_rollup.py`)**: Stored as
+  `<harness>.<source_id>.sqlite3` (`0600` in `0700` dir, `journal_mode = OFF`,
+  zero WAL/SHM sidecars) where `source_id = sha256(host_id || canonical_root)[:16]`.
+  Contains exactly two `WITHOUT ROWID` tables: `meta` (`format_version`,
+  `harness`, `source_id`, `plugin_version`, `generated_at`, `verified_at`,
+  `source_watermark`, `source_seq`, `first_activity`, `last_activity`,
+  `pricing_catalog_version` — `"custom"` when custom — `pricing_fingerprint`,
+  optional `profile_label`/`host_label`, and `archived_*` scalars once archival
+  occurs) and `buckets` (per-session 15-minute UTC timing, randomized opaque
+  `session_num`, total tokens, output tokens, call counts, priced call counts,
+  and USD cost; never prompts, titles, paths, model names, or real thread
+  UUIDs).
+- **Sticky 500k cold archive rollover**: Active files cap at 500,000 rows;
+  older days roll into
+  `archive/<harness>.<source_id>.<YYYYMMDD>_<YYYYMMDD>.sqlite3` and stay
+  reflected in sticky `archived_*` totals until `disable-unified` /
+  `delete-rollup` removes both active and archive files (note: a thread active
+  both before and after `archived_before` is counted once in `archived_sessions`
+  and once in active buckets).
+- **Freshness & background refresh**: The own profile is read live; peer files
+  track `verified_at` (stale `> 1h` for short windows `<= 24h`, `> 24h` for
+  longer windows; non-own peers stale `> 7d` can be evicted via
+  `delete_stale_source`). The MCP server spawns short-lived
+  `python3 -I scripts/token_usage_admin.py --export-rollup --background`
+  children (startup 4s, jittered 15–18m, detached EOF) while foreground
+  leaderboard reads fall back to committed WAL snapshots if `.index_refresh.lock`
+  is busy and the 1 Hz TUI statusline remains completely non-blocking.
+- **Sharing `TOKEN_USAGE_ROLLUP_DIR` & V2 `rsync` rules**: `.mcp.json` forwards
+  `TOKEN_USAGE_ROLLUP_DIR`, `TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP`,
+  `XDG_DATA_HOME`, `LOCALAPPDATA`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`,
+  `CODEX_BIN`, `TOKEN_USAGE_INDEX_DB`, `TOKEN_USAGE_MODEL_PRICING`,
+  `TOKEN_USAGE_MODEL_CATALOG`, and `TOKEN_USAGE_PRICING_FILE` (explicitly
+  excluding `TOKEN_USAGE_APP_HTML`). Use
+  `scripts/token_usage_admin.py print-rollup-env` (or monorepo
+  `scripts/sync-rollup-env.sh`, read-only by default, `--apply` for systemd
+  `environment.d` / macOS `launchctl`). When syncing rollups across hosts via
+  `rsync`, exclude `.host_id`, `.*.lock`, `.*.tmp*`, `archive/`, and `remotes/`,
+  and **never pass `--inplace`**.
+
 ## Environment Variables & Overrides
+
+- `TOKEN_USAGE_ROLLUP_DIR`: Explicit absolute path for the shared unified
+  rollup directory (`0700`).
+- `TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP=1`: Disables unified rollup reads and
+  exports completely.
 
 - `CODEX_THREAD_ID`: Current thread, auto-detected when run inside Codex.
 - `CODEX_HOME`: Codex home directory (default `~/.codex`).

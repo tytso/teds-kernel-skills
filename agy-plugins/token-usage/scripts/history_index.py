@@ -1,41 +1,57 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
-"""Incremental SQLite history index and cross-session leaderboard analytics.
+"""Incremental SQLite history index, leaderboard analytics, and unified rollup export for Antigravity.
 
 Zero-dependency Python 3.9+ module (uses stdlib sqlite3) that caches parsed
 conversation summaries keyed by (transcript_path, file_size, mtime_ns,
-pricing_version) so full-history leaderboard scans complete in milliseconds on
-warm cache while staying 100% exact for both unbounded ('all') and bounded
-time windows.
+pricing_version) in history_index_v3.sqlite3 so full-history leaderboard scans
+and unified rollup exports complete quickly while staying exact for both
+unbounded ('all') and bounded time windows.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
 import os
 import sqlite3
 import sys
+import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Set, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import preferences  # noqa: E402
+import unified_rollup  # noqa: E402
 
-SCHEMA_VERSION = "2"
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
+
+SCHEMA_VERSION = "3"
 VALID_SORT_BY = frozenset({"tokens", "cost", "output", "calls", "cache_savings", "recent"})
+VALID_SCOPES = frozenset({"harness", "unified"})
 DEFAULT_LEADERBOARD_LIMIT = 10
 MAX_LEADERBOARD_LIMIT = 100
 MAX_HEATMAP_DAYS = 366
 HEATMAP_15M_MAX_HOURS = 24.0
 HEATMAP_1H_MAX_HOURS = 168.0   # 7 days
 HEATMAP_6H_MAX_HOURS = 840.0   # 35 days
+COMMIT_BATCH_SIZE = 50
+REFRESH_LOCK_FILENAME = ".index_refresh.lock"
 
 
 def _select_heatmap_granularity(
@@ -82,29 +98,176 @@ def get_index_db_path(
     app_dirs: List[Path],
     env: Optional[Mapping[str, str]] = None,
 ) -> Path:
-    """Resolve the SQLite history index database path."""
+    """Resolve the schema-v3 SQLite history index database path.
+
+    Stored under a new filename (history_index_v3.sqlite3) so any still-running
+    1.5.0 server keeps using history_index.sqlite3 without schema ping-pong.
+    """
     del app_dirs  # Never write cache files inside app_data_dir.
     environ = env if env is not None else os.environ
     explicit = environ.get("TOKEN_USAGE_INDEX_DB")
     if isinstance(explicit, str) and explicit.strip():
         return Path(explicit.strip()).expanduser()
-    plugin_data = preferences.get_plugin_data_dir(env=environ)
-    if plugin_data is not None:
-        return plugin_data / "history_index.sqlite3"
-    home = preferences._resolve_home_dir(env=environ)
-    return home / ".gemini" / "config" / "token-usage-index.sqlite3"
+    return preferences.get_state_dir(env=environ) / "history_index_v3.sqlite3"
 
 
-def _open_index_db(db_path: Path) -> Optional[sqlite3.Connection]:
+def _maybe_chmod_private_dir(target_dir: Path, *, existed_before: bool, env: Optional[Mapping[str, str]] = None) -> None:
+    """Restrict permissions to 0700 only for newly created dirs or the plugin's own state_dir."""
     try:
-        if db_path.is_symlink():
-            return None
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        is_state_dir = os.path.abspath(str(target_dir)) == os.path.abspath(
+            str(preferences.get_state_dir(env=env))
+        )
+    except Exception:
+        is_state_dir = False
+    if not existed_before or is_state_dir:
         try:
-            os.chmod(db_path.parent, 0o700)
+            os.chmod(target_dir, 0o700)
         except OSError:
             pass
-        con = sqlite3.connect(str(db_path), timeout=2.0)
+
+
+@contextlib.contextmanager
+def _try_index_refresh_lock(
+    db_path: Path,
+    *,
+    blocking: bool = False,
+    timeout: float = 10.0,
+    env: Optional[Mapping[str, str]] = None,
+) -> Iterator[bool]:
+    """Acquire the per-state-dir .index_refresh.lock (non-blocking by default)."""
+    if fcntl is None and msvcrt is None:
+        yield True
+        return
+    lock_path = db_path.parent / REFRESH_LOCK_FILENAME
+    try:
+        parent_existed = lock_path.parent.exists()
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        _maybe_chmod_private_dir(lock_path.parent, existed_before=parent_existed, env=env)
+        if os.path.lexists(str(lock_path)):
+            lst = os.lstat(str(lock_path))
+            if unified_rollup._is_reparse_or_symlink(lst):
+                yield False
+                return
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError:
+        yield False
+        return
+
+    acquired = False
+    try:
+        deadline = time.monotonic() + (max(0.1, timeout) if blocking else 0.0)
+        while True:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                elif msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                acquired = True
+                break
+            except OSError:
+                if not blocking or time.monotonic() >= deadline:
+                    acquired = False
+                    break
+                time.sleep(0.05)
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _ensure_transcript_cache_schema(con: sqlite3.Connection) -> None:
+    """Create or migrate transcript_cache to composite PK (transcript_path, pricing_version)."""
+    cols = con.execute("PRAGMA table_info(transcript_cache)").fetchall()
+    needs_migrate = False
+    if cols:
+        pk_cols = {str(r[1]): int(r[5]) for r in cols}
+        if pk_cols.get("pricing_version", 0) == 0:
+            needs_migrate = True
+    if needs_migrate:
+        con.execute("ALTER TABLE transcript_cache RENAME TO _transcript_cache_old")
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS transcript_cache (
+            transcript_path TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            app_data_dir TEXT NOT NULL,
+            file_size INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            pricing_version TEXT NOT NULL,
+            first_activity TEXT,
+            last_activity TEXT,
+            calls INTEGER NOT NULL,
+            input_tokens INTEGER NOT NULL,
+            cache_read_tokens INTEGER NOT NULL,
+            cache_creation_tokens INTEGER NOT NULL,
+            total_input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            thinking_tokens INTEGER NOT NULL,
+            total_tokens INTEGER NOT NULL,
+            priced_calls INTEGER NOT NULL,
+            unpriced_calls INTEGER NOT NULL,
+            cost_usd REAL,
+            cache_savings_usd REAL,
+            primary_model TEXT,
+            subagent_ids_json TEXT NOT NULL,
+            models_json TEXT NOT NULL,
+            daily_json TEXT NOT NULL,
+            hourly_json TEXT NOT NULL,
+            quarter_hourly_json TEXT NOT NULL,
+            PRIMARY KEY (transcript_path, pricing_version)
+        )
+        """
+    )
+    if needs_migrate:
+        con.execute("INSERT OR REPLACE INTO transcript_cache SELECT * FROM _transcript_cache_old")
+        con.execute("DROP TABLE _transcript_cache_old")
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS transcript_cache_pricing ON transcript_cache (pricing_version)"
+    )
+
+
+def _open_index_db(
+    db_path: Path,
+    *,
+    read_only: bool = False,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[sqlite3.Connection]:
+    con: Optional[sqlite3.Connection] = None
+    try:
+        if os.path.lexists(str(db_path)):
+            lst = os.lstat(str(db_path))
+            if unified_rollup._is_reparse_or_symlink(lst):
+                return None
+        if read_only:
+            if not db_path.is_file():
+                return None
+            uri = Path(os.path.abspath(str(db_path))).as_uri() + "?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+            con.execute("PRAGMA query_only = ON")
+            con.execute("PRAGMA busy_timeout = 2000")
+            row = con.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+            if row is None or row[0] != SCHEMA_VERSION:
+                con.close()
+                return None
+            return con
+
+        parent_existed = db_path.parent.exists()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        _maybe_chmod_private_dir(db_path.parent, existed_before=parent_existed, env=env)
+        con = sqlite3.connect(str(db_path), timeout=5.0)
+        con.execute("PRAGMA busy_timeout = 5000")
         for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
             try:
                 if p.exists() and not p.is_symlink():
@@ -127,75 +290,62 @@ def _open_index_db(db_path: Path) -> Optional[sqlite3.Connection]:
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
                 (SCHEMA_VERSION,),
             )
-        con.execute(
-            """
-            CREATE TABLE IF NOT EXISTS transcript_cache (
-                transcript_path TEXT PRIMARY KEY,
-                conversation_id TEXT NOT NULL,
-                app_data_dir TEXT NOT NULL,
-                file_size INTEGER NOT NULL,
-                mtime_ns INTEGER NOT NULL,
-                pricing_version TEXT NOT NULL,
-                first_activity TEXT,
-                last_activity TEXT,
-                calls INTEGER NOT NULL,
-                input_tokens INTEGER NOT NULL,
-                cache_read_tokens INTEGER NOT NULL,
-                cache_creation_tokens INTEGER NOT NULL,
-                total_input_tokens INTEGER NOT NULL,
-                output_tokens INTEGER NOT NULL,
-                thinking_tokens INTEGER NOT NULL,
-                total_tokens INTEGER NOT NULL,
-                priced_calls INTEGER NOT NULL,
-                unpriced_calls INTEGER NOT NULL,
-                cost_usd REAL,
-                cache_savings_usd REAL,
-                primary_model TEXT,
-                subagent_ids_json TEXT NOT NULL,
-                models_json TEXT NOT NULL,
-                daily_json TEXT NOT NULL,
-                hourly_json TEXT NOT NULL,
-                quarter_hourly_json TEXT NOT NULL
-            )
-            """
-        )
+        _ensure_transcript_cache_schema(con)
         con.commit()
         return con
     except (sqlite3.Error, OSError):
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
         return None
 
 
 def _pricing_fingerprint(
     pricing_catalog: Mapping[str, Any],
+    pricing_file: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> str:
     ver = str(pricing_catalog.get("catalog_version") or "unknown")
     environ = env if env is not None else os.environ
     env_override = environ.get("TOKEN_USAGE_MODEL_PRICING") or ""
     env_channel = environ.get("TOKEN_USAGE_BILLING_CHANNEL") or ""
-    env_files = [
+    host_cat = preferences.get_host_model_catalog_path(env=environ) or ""
+    extra_files = [
         f
         for f in (
+            host_cat,
             environ.get("TOKEN_USAGE_MODEL_CATALOG") or "",
             environ.get("TOKEN_USAGE_PRICING_FILE") or "",
+            pricing_file or "",
         )
         if f
     ]
-    if env_override or env_channel or env_files:
-        h = hashlib.sha256()
-        h.update(env_override.encode("utf-8"))
+    is_custom_cat = bool(
+        pricing_catalog.get("is_custom_catalog")
+        or pricing_catalog.get("is_custom_host_catalog")
+        or extra_files
+    )
+    if not env_override and not env_channel and not is_custom_cat:
+        return ver
+    h = hashlib.sha256()
+    if is_custom_cat or env_override:
+        h.update(ver.encode("utf-8", "replace"))
         h.update(b"\x00")
-        h.update(env_channel.encode("utf-8"))
-        for env_file in env_files:
-            h.update(b"\x00")
-            h.update(env_file.encode("utf-8"))
-            try:
-                st = Path(env_file).expanduser().stat()
-                h.update(f"\x00{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
-            except OSError:
-                pass
-        return f"{ver}|sha256:{h.hexdigest()[:16]}"
-    return ver
+    h.update(env_override.encode("utf-8", "replace"))
+    h.update(b"\x00")
+    h.update(env_channel.encode("utf-8", "replace"))
+    for fpath in extra_files:
+        h.update(b"\x00")
+        h.update(fpath.encode("utf-8", "replace"))
+        try:
+            st = Path(fpath).expanduser().stat()
+            h.update(f"\x00{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
+        except OSError:
+            pass
+    prefix = "custom" if (is_custom_cat or env_override) else ver
+    return f"{prefix}|sha256:{h.hexdigest()[:16]}"
 
 
 def _summarize_steps_for_cache(
@@ -206,26 +356,26 @@ def _summarize_steps_for_cache(
     env: Optional[Mapping[str, str]] = None,
     now: Optional[datetime] = None,
     since: Optional[datetime] = None,
+    until: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Parse a transcript and return compact summary + per-model + daily rollups."""
-    steps, malformed = token_usage_mod._read_jsonl_steps(tx_path)
-    parsed = token_usage_mod._parse_steps_usage(
-        path=tx_path,
-        steps=steps,
-        malformed_lines=malformed,
-        conversation_id=cid,
-        include_subagents=True,
-        since=since,
-        pricing_catalog=pricing_catalog,
-        env=env,
-        now=now,
-    )
+    """Single-pass parse of a transcript into model, daily, hourly, and 15-min rollups.
 
+    Skips speed_telemetry and cost-breakdown event collection (neither is used in
+    leaderboards or unified rollups) and preserves full float precision plus
+    priced_calls per bucket to avoid rounding drift.
+    """
+    steps, _malformed = token_usage_mod._read_jsonl_steps(tx_path)
     since_utc = token_usage_mod._utc_now(since) if since is not None else None
+    until_utc = token_usage_mod._utc_now(until) if until is not None else None
     default_price_dt = token_usage_mod._utc_now(now)
+
+    model_buckets: Dict[str, Dict[str, Any]] = {}
+    model_order: List[str] = []
     first_dt: Optional[datetime] = None
     last_dt: Optional[datetime] = None
     fallback_mtime_dt: Optional[datetime] = None
+    fallback_mtime_loaded = False
+
     daily: Dict[str, Dict[str, Any]] = {}
     hourly: Dict[str, Dict[str, Any]] = {}
     quarter_hourly: Dict[str, Dict[str, Any]] = {}
@@ -235,175 +385,294 @@ def _summarize_steps_for_cache(
         if rec is None:
             continue
         step_dt = token_usage_mod._parse_iso_timestamp(rec["created_at"])
-        if step_dt is None:
-            if fallback_mtime_dt is None:
-                try:
-                    fallback_mtime_dt = datetime.fromtimestamp(
-                        tx_path.stat().st_mtime, tz=timezone.utc
-                    )
-                except OSError:
-                    fallback_mtime_dt = None
-            step_dt = fallback_mtime_dt
-        if since_utc is not None and step_dt is not None and step_dt < since_utc:
-            continue
-        if step_dt is not None:
-            if first_dt is None or step_dt < first_dt:
-                first_dt = step_dt
-            if last_dt is None or step_dt > last_dt:
-                last_dt = step_dt
-            day_key = step_dt.strftime("%Y-%m-%d")
-            hour_key = step_dt.strftime("%Y-%m-%dT%H")
-            qh_minute = (step_dt.minute // 15) * 15
-            qh_key = f"{hour_key}:{qh_minute:02d}"
-
-            rate, _ = token_usage_mod.resolve_model_pricing(
-                rec["model"],
-                at_dt=step_dt if step_dt is not None else default_price_dt,
-                pricing_catalog=pricing_catalog,
-                env=env,
-            )
-            step_cost: Optional[float] = None
-            if rate is not None:
-                c = token_usage_mod.compute_token_cost(
-                    rec["input_tokens"],
-                    rec["cache_read_tokens"],
-                    rec["cache_creation_tokens"],
-                    rec["output_tokens"],
-                    rate,
+        if step_dt is None and not fallback_mtime_loaded:
+            fallback_mtime_loaded = True
+            try:
+                fallback_mtime_dt = datetime.fromtimestamp(
+                    tx_path.stat().st_mtime, tz=timezone.utc
                 )
-                step_cost = c["cost_usd"]
+            except OSError:
+                fallback_mtime_dt = None
+        effective_dt = step_dt if step_dt is not None else fallback_mtime_dt
+        if since_utc is not None and effective_dt is not None and effective_dt < since_utc:
+            continue
+        if until_utc is not None and effective_dt is not None and effective_dt > until_utc:
+            continue
+
+        price_dt = effective_dt if effective_dt is not None else default_price_dt
+        rate, _ = token_usage_mod.resolve_model_pricing(
+            rec["model"],
+            at_dt=price_dt,
+            pricing_catalog=pricing_catalog,
+            env=env,
+        )
+        step_cost: Optional[float] = None
+        if rate is not None:
+            c = token_usage_mod.compute_token_cost(
+                rec["input_tokens"],
+                rec["cache_read_tokens"],
+                rec["cache_creation_tokens"],
+                rec["output_tokens"],
+                rate,
+            )
+            step_cost = float(c["cost_usd"])
+            rec["priced_calls"] = 1
+            rec["unpriced_calls"] = 0
+            rec["pricing"] = token_usage_mod._pricing_meta_from_rate(rate)
+            rec.update(c)
+        else:
+            rec["priced_calls"] = 0
+            rec["unpriced_calls"] = 1
+            rec["pricing"] = None
+
+        model = rec["model"]
+        if model not in model_buckets:
+            model_buckets[model] = token_usage_mod._new_model_bucket(model, rec["created_at"])
+            model_order.append(model)
+        token_usage_mod._merge_bucket_values(model_buckets[model], rec)
+
+        if effective_dt is not None:
+            if first_dt is None or effective_dt < first_dt:
+                first_dt = effective_dt
+            if last_dt is None or effective_dt > last_dt:
+                last_dt = effective_dt
+            day_key = effective_dt.strftime("%Y-%m-%d")
+            hour_key = effective_dt.strftime("%Y-%m-%dT%H")
+            qh_minute = (effective_dt.minute // 15) * 15
+            qh_key = f"{hour_key}:{qh_minute:02d}"
 
             for rollup_map, bkey in (
                 (daily, day_key),
                 (hourly, hour_key),
                 (quarter_hourly, qh_key),
             ):
-                bucket = rollup_map.setdefault(
-                    bkey,
-                    {"tokens": 0, "output_tokens": 0, "calls": 0, "cost_usd": 0.0, "has_priced": False},
-                )
+                bucket = rollup_map.get(bkey)
+                if bucket is None:
+                    bucket = {
+                        "tokens": 0,
+                        "output_tokens": 0,
+                        "calls": 0,
+                        "priced_calls": 0,
+                        "cost_usd": 0.0,
+                    }
+                    rollup_map[bkey] = bucket
                 bucket["tokens"] += rec["total_tokens"]
                 bucket["output_tokens"] += rec["output_tokens"]
                 bucket["calls"] += 1
                 if step_cost is not None:
+                    bucket["priced_calls"] += 1
                     bucket["cost_usd"] += step_cost
-                    bucket["has_priced"] = True
 
     def _clean_rollup(raw_map: Mapping[str, Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
         out: Dict[str, Dict[str, Any]] = {}
         for k, v in raw_map.items():
+            pc = int(v["priced_calls"])
             out[k] = {
-                "tokens": v["tokens"],
-                "output_tokens": v["output_tokens"],
-                "calls": v["calls"],
-                "cost_usd": round(v["cost_usd"], 6) if v["has_priced"] else None,
+                "tokens": int(v["tokens"]),
+                "output_tokens": int(v["output_tokens"]),
+                "calls": int(v["calls"]),
+                "priced_calls": pc,
+                "cost_usd": float(v["cost_usd"]) if pc > 0 else None,
             }
         return out
 
-    daily_clean = _clean_rollup(daily)
-    hourly_clean = _clean_rollup(hourly)
-    quarter_hourly_clean = _clean_rollup(quarter_hourly)
-
-    models = parsed["models"]
-    totals = parsed["totals"]
+    models = [token_usage_mod._finalize_model_bucket(model_buckets[m]) for m in model_order]
+    totals = token_usage_mod._totals_from_models(models)
     primary_model: Optional[str] = None
     if models:
         best = max(models, key=lambda m: (m.get("total_tokens", 0), m.get("calls", 0)))
         primary_model = best.get("model")
 
+    subagent_refs = token_usage_mod.discover_subagents(tx_path, steps, current_conversation_id=cid)
     subagent_ids = [
         ref["conversation_id"].lower()
-        for ref in parsed.get("subagent_refs") or []
+        for ref in subagent_refs
         if ref.get("conversation_id")
     ]
 
     return {
         "conversation_id": cid,
         "first_activity": token_usage_mod._format_utc_iso(first_dt) if first_dt else None,
-        "last_activity": token_usage_mod._format_utc_iso(last_dt) if last_dt else parsed.get("last_activity"),
+        "last_activity": token_usage_mod._format_utc_iso(last_dt) if last_dt else None,
         "models": models,
         "totals": totals,
         "primary_model": primary_model,
         "subagent_ids": subagent_ids,
-        "daily": daily_clean,
-        "hourly": hourly_clean,
-        "quarter_hourly": quarter_hourly_clean,
+        "daily": _clean_rollup(daily),
+        "hourly": _clean_rollup(hourly),
+        "quarter_hourly": _clean_rollup(quarter_hourly),
+        "qh_loaded": True,
     }
 
 
-def _load_cached_row(
+def _load_all_cached_rows(
     con: sqlite3.Connection,
-    tx_path_str: str,
-    file_size: int,
-    mtime_ns: int,
     pricing_fp: str,
+    *,
     include_hourly: bool = False,
     include_quarter_hourly: bool = False,
-) -> Optional[Dict[str, Any]]:
+    qh_since_iso: Optional[str] = None,
+    qh_until_iso: Optional[str] = None,
+) -> Dict[Tuple[str, int, int], Dict[str, Any]]:
+    """Load all cached rows for pricing_fp in a single scan (avoiding N+1 queries and 999-param limits)."""
     hourly_expr = "hourly_json" if include_hourly else "'{}'"
-    qh_expr = "quarter_hourly_json" if include_quarter_hourly else "'{}'"
+    qh_bounded = bool(include_quarter_hourly and qh_since_iso is not None and qh_until_iso is not None)
+    if qh_bounded:
+        qh_expr = (
+            "CASE WHEN (last_activity IS NULL OR last_activity >= ?) "
+            "AND (first_activity IS NULL OR first_activity <= ?) "
+            "THEN quarter_hourly_json ELSE '{}' END"
+        )
+        query_params: Tuple[Any, ...] = (qh_since_iso, qh_until_iso, pricing_fp)
+    else:
+        qh_expr = "quarter_hourly_json" if include_quarter_hourly else "'{}'"
+        query_params = (pricing_fp,)
+    result: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
     try:
-        row = con.execute(
+        cur = con.execute(
             f"""
-            SELECT conversation_id, first_activity, last_activity,
+            SELECT transcript_path, file_size, mtime_ns,
+                   conversation_id, first_activity, last_activity,
                    calls, input_tokens, cache_read_tokens, cache_creation_tokens,
                    total_input_tokens, output_tokens, thinking_tokens, total_tokens,
                    priced_calls, unpriced_calls, cost_usd, cache_savings_usd,
                    primary_model, subagent_ids_json, models_json, daily_json,
                    {hourly_expr}, {qh_expr}
             FROM transcript_cache
-            WHERE transcript_path = ?
-              AND file_size = ?
-              AND mtime_ns = ?
-              AND pricing_version = ?
+            WHERE pricing_version = ?
             """,
-            (tx_path_str, file_size, mtime_ns, pricing_fp),
-        ).fetchone()
+            query_params,
+        )
+        for row in cur:
+            try:
+                subagent_ids = json.loads(row[19])
+                models = json.loads(row[20])
+                daily = json.loads(row[21])
+                hourly = json.loads(row[22]) if include_hourly else {}
+                quarter_hourly = json.loads(row[23]) if include_quarter_hourly else {}
+            except json.JSONDecodeError:
+                continue
+            totals = {
+                "calls": row[6],
+                "input_tokens": row[7],
+                "cache_read_tokens": row[8],
+                "cache_creation_tokens": row[9],
+                "total_input_tokens": row[10],
+                "output_tokens": row[11],
+                "thinking_tokens": row[12],
+                "total_tokens": row[13],
+                "cache_hit_rate": round((row[8] / (row[7] + row[8])) * 100.0, 1) if (row[7] + row[8]) > 0 else 0.0,
+                "model_count": len(models),
+                "priced_calls": row[14],
+                "unpriced_calls": row[15],
+                "unpriced_models": [
+                    m["model"] for m in models if int(m.get("unpriced_calls") or 0) > 0 or m.get("cost_usd") is None
+                ],
+                "pricing_complete": row[15] == 0,
+                "cost_usd": row[16],
+                "cache_savings_usd": row[17],
+            }
+            result[(row[0], int(row[1]), int(row[2]))] = {
+                "conversation_id": row[3],
+                "first_activity": row[4],
+                "last_activity": row[5],
+                "models": models,
+                "totals": totals,
+                "primary_model": row[18],
+                "subagent_ids": subagent_ids,
+                "daily": daily,
+                "hourly": hourly,
+                "quarter_hourly": quarter_hourly,
+                "qh_loaded": include_quarter_hourly,
+            }
     except sqlite3.Error:
-        return None
-    if row is None:
-        return None
-    try:
-        subagent_ids = json.loads(row[16])
-        models = json.loads(row[17])
-        daily = json.loads(row[18])
-        hourly = json.loads(row[19]) if include_hourly else {}
-        quarter_hourly = json.loads(row[20]) if include_quarter_hourly else {}
-    except json.JSONDecodeError:
-        return None
+        return {}
+    return result
 
-    totals = {
-        "calls": row[3],
-        "input_tokens": row[4],
-        "cache_read_tokens": row[5],
-        "cache_creation_tokens": row[6],
-        "total_input_tokens": row[7],
-        "output_tokens": row[8],
-        "thinking_tokens": row[9],
-        "total_tokens": row[10],
-        "cache_hit_rate": round((row[5] / (row[4] + row[5])) * 100.0, 1) if (row[4] + row[5]) > 0 else 0.0,
-        "model_count": len(models),
-        "priced_calls": row[11],
-        "unpriced_calls": row[12],
-        "unpriced_models": [
-            m["model"] for m in models if int(m.get("unpriced_calls") or 0) > 0 or m.get("cost_usd") is None
-        ],
-        "pricing_complete": row[12] == 0,
-        "cost_usd": row[13],
-        "cache_savings_usd": row[14],
-    }
-    return {
-        "conversation_id": row[0],
-        "first_activity": row[1],
-        "last_activity": row[2],
-        "models": models,
-        "totals": totals,
-        "primary_model": row[15],
-        "subagent_ids": subagent_ids,
-        "daily": daily,
-        "hourly": hourly,
-        "quarter_hourly": quarter_hourly,
-    }
+
+def _load_cached_watermark_meta(
+    con: sqlite3.Connection,
+    pricing_fp: str,
+) -> Dict[Tuple[str, int, int], Dict[str, Any]]:
+    """Lightweight scan for idle export watermark computation (skips models/daily/quarter_hourly JSON)."""
+    result: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+    try:
+        cur = con.execute(
+            """
+            SELECT transcript_path, file_size, mtime_ns, conversation_id, subagent_ids_json
+            FROM transcript_cache
+            WHERE pricing_version = ?
+            """,
+            (pricing_fp,),
+        )
+        for row in cur:
+            try:
+                subagent_ids = json.loads(row[4])
+            except json.JSONDecodeError:
+                continue
+            result[(row[0], int(row[1]), int(row[2]))] = {
+                "conversation_id": row[3],
+                "subagent_ids": subagent_ids if isinstance(subagent_ids, list) else [],
+            }
+    except sqlite3.Error:
+        return {}
+    return result
+
+
+def _load_cached_qh_only(
+    con: sqlite3.Connection,
+    pricing_fp: str,
+) -> Dict[Tuple[str, int, int], Dict[str, Any]]:
+    """Load only quarter_hourly_json for full rollup export when watermark changed."""
+    result: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+    try:
+        cur = con.execute(
+            """
+            SELECT transcript_path, file_size, mtime_ns, quarter_hourly_json
+            FROM transcript_cache
+            WHERE pricing_version = ?
+            """,
+            (pricing_fp,),
+        )
+        for row in cur:
+            try:
+                qh = json.loads(row[3])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(qh, dict):
+                result[(row[0], int(row[1]), int(row[2]))] = qh
+    except sqlite3.Error:
+        return {}
+    return result
+
+
+def _prune_stale_cached_rows(
+    con: sqlite3.Connection,
+    pricing_fp: str,
+    live_paths: Set[str],
+) -> int:
+    """Remove transcript_cache entries for vanished transcripts (when discovery was clean)."""
+    try:
+        con.execute("CREATE TEMP TABLE IF NOT EXISTS _live_tx_paths (transcript_path TEXT PRIMARY KEY)")
+        con.execute("DELETE FROM _live_tx_paths")
+        if live_paths:
+            con.executemany(
+                "INSERT OR IGNORE INTO _live_tx_paths (transcript_path) VALUES (?)",
+                [(p,) for p in live_paths],
+            )
+            cur = con.execute(
+                "DELETE FROM transcript_cache WHERE pricing_version = ? "
+                "AND transcript_path NOT IN (SELECT transcript_path FROM _live_tx_paths)",
+                (pricing_fp,),
+            )
+        else:
+            cur = con.execute(
+                "DELETE FROM transcript_cache WHERE pricing_version = ?",
+                (pricing_fp,),
+            )
+        return max(0, int(cur.rowcount or 0))
+    except sqlite3.Error:
+        return 0
 
 
 def _store_cached_row(
@@ -587,67 +856,31 @@ def _leaderboard_sort_key(entry: Mapping[str, Any], sort_by: str) -> Tuple[Any, 
         return (sav_val, totals["cache_read_tokens"], last_act, cid)
     if sort_by == "recent":
         return (last_act, totals["total_tokens"], cid)
-    # default: "tokens"
     return (totals["total_tokens"], totals["calls"], last_act, cid)
 
 
-def analyze_leaderboard(
+def _discover_conversations_checked(
     token_usage_mod: Any,
-    window_spec: Optional[str] = "all",
-    sort_by: str = "tokens",
-    limit: int = DEFAULT_LEADERBOARD_LIMIT,
-    app_data_dir: Optional[str] = None,
-    include_subagents: bool = True,
-    include_quota: bool = False,
-    quota_data: Optional[Dict[str, Any]] = None,
-    agy_bin: Optional[str] = None,
-    env: Optional[Mapping[str, str]] = None,
-    now: Optional[datetime] = None,
-    pricing_file: Optional[str] = None,
-    use_cache: bool = True,
-) -> Dict[str, Any]:
-    """Compute a historical cross-session leaderboard using the incremental SQLite index."""
-    norm_sort = (sort_by or "tokens").strip().lower()
-    if norm_sort not in VALID_SORT_BY:
-        raise ValueError(
-            f"Invalid sort_by {sort_by!r}: expected one of {', '.join(sorted(VALID_SORT_BY))}."
-        )
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_LEADERBOARD_LIMIT:
-        raise ValueError(
-            f"Invalid limit {limit!r}: expected an integer between 1 and {MAX_LEADERBOARD_LIMIT}."
-        )
+    app_dirs: List[Path],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[Path, Dict[str, str]], Dict[str, str], bool, int]:
+    """Scan app_dirs for transcripts and metadata.
 
-    effective_spec = window_spec if window_spec is not None else "all"
-    token_usage_mod.parse_time_window_spec(effective_spec)
-    pricing_catalog = token_usage_mod.load_pricing_catalog(pricing_file=pricing_file, env=env)
-    pricing_fp = _pricing_fingerprint(pricing_catalog, env=env)
-
-    if quota_data is not None:
-        resolved_quota: Optional[Dict[str, Any]] = quota_data
-    elif include_quota:
-        resolved_quota = token_usage_mod.fetch_quota_usage(agy_bin=agy_bin, env=env, now=now)
-    else:
-        resolved_quota = None
-
-    window_info, since_dt, until_dt = token_usage_mod.resolve_time_window(
-        effective_spec,
-        quota_data=resolved_quota,
-        now=now,
-        no_quota=(not include_quota and quota_data is None),
-    )
-    is_unbounded = window_info.get("mode") == "all"
-    since_iso = None if is_unbounded else token_usage_mod._format_utc_iso(since_dt)
-    granularity = _select_heatmap_granularity(window_info, since_dt=since_dt, until_dt=until_dt)
-    need_qh = granularity == "15m"
-    need_hourly = granularity in ("1h", "6h")
-
-    app_dirs = token_usage_mod._target_app_data_dirs(app_data_dir=app_data_dir, env=env)
+    Returns (discovered, titles_by_root, db_parents, any_root_accessible, discovery_errors).
+    A root is counted accessible only after brain_dir.iterdir() succeeds (or brain_dir does not exist).
+    """
     discovered: Dict[str, Dict[str, Any]] = {}
     db_titles_by_root: Dict[Path, Dict[str, str]] = {}
     all_db_parents: Dict[str, str] = {}
+    any_root_accessible = False
+    discovery_errors = 0
 
     for root in app_dirs:
         if not _safe_is_dir(root):
+            try:
+                if os.path.lexists(str(root)):
+                    discovery_errors += 1
+            except OSError:
+                discovery_errors += 1
             continue
         titles, parents = token_usage_mod._load_db_conversation_metadata(root)
         db_titles_by_root[root] = titles
@@ -656,15 +889,30 @@ def analyze_leaderboard(
                 all_db_parents.setdefault(child_k, parent_k)
 
         brain_dir = root / "brain"
+        try:
+            brain_lexists = os.path.lexists(str(brain_dir))
+        except OSError:
+            discovery_errors += 1
+            continue
+        if not brain_lexists:
+            any_root_accessible = True
+            continue
         if not _safe_is_dir(brain_dir):
+            discovery_errors += 1
             continue
         try:
             brain_resolved = brain_dir.resolve()
             entries = list(brain_dir.iterdir())
         except OSError:
+            discovery_errors += 1
             continue
+        any_root_accessible = True
         for entry in entries:
-            if not entry.is_dir():
+            try:
+                if not entry.is_dir():
+                    continue
+            except OSError:
+                discovery_errors += 1
                 continue
             cid = entry.name
             cid_key = cid.lower()
@@ -672,11 +920,19 @@ def analyze_leaderboard(
                 continue
             candidate = entry / token_usage_mod.TRANSCRIPT_SUBPATH
             try:
+                cand_exists = os.path.lexists(str(candidate))
+            except OSError:
+                discovery_errors += 1
+                continue
+            if not cand_exists:
+                continue
+            try:
                 resolved_tx = candidate.resolve()
                 if not resolved_tx.is_relative_to(brain_resolved) or not resolved_tx.is_file():
                     continue
                 st = resolved_tx.stat()
             except OSError:
+                discovery_errors += 1
                 continue
             discovered[cid_key] = {
                 "key": cid_key,
@@ -687,97 +943,24 @@ def analyze_leaderboard(
                 "mtime_ns": st.st_mtime_ns,
                 "mtime": st.st_mtime,
             }
+    return discovered, db_titles_by_root, all_db_parents, any_root_accessible, discovery_errors
 
-    db_path = get_index_db_path(app_dirs, env=env)
-    con: Optional[sqlite3.Connection] = _open_index_db(db_path) if use_cache else None
-    cache_hits = 0
-    cache_misses = 0
-    dirty_writes = 0
 
-    full_summaries: Dict[str, Dict[str, Any]] = {}
-    window_summaries: Dict[str, Dict[str, Any]] = {}
+def _discover_conversations(
+    token_usage_mod: Any,
+    app_dirs: List[Path],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[Path, Dict[str, str]], Dict[str, str], bool]:
+    """Scan app_dirs for transcripts and metadata. Returns (discovered, titles_by_root, db_parents, any_root_accessible)."""
+    discovered, titles, parents, any_acc, _errs = _discover_conversations_checked(token_usage_mod, app_dirs)
+    return discovered, titles, parents, any_acc
 
-    try:
-        for cid_key, meta in discovered.items():
-            tx_str = str(meta["tx_path"])
-            cached: Optional[Dict[str, Any]] = None
-            if con is not None:
-                cached = _load_cached_row(
-                    con,
-                    tx_str,
-                    meta["size"],
-                    meta["mtime_ns"],
-                    pricing_fp,
-                    include_hourly=need_hourly,
-                    include_quarter_hourly=need_qh,
-                )
 
-            if cached is not None:
-                cache_hits += 1
-                full_summary = cached
-            else:
-                cache_misses += 1
-                try:
-                    full_summary = _summarize_steps_for_cache(
-                        token_usage_mod=token_usage_mod,
-                        tx_path=meta["tx_path"],
-                        cid=meta["cid"],
-                        pricing_catalog=pricing_catalog,
-                        env=env,
-                        now=now,
-                        since=None,
-                    )
-                except (OSError, ValueError):
-                    continue
-                if con is not None:
-                    _store_cached_row(
-                        con, tx_str, str(meta["app_dir"]),
-                        meta["size"], meta["mtime_ns"], pricing_fp, full_summary,
-                    )
-                    dirty_writes += 1
-
-            full_summaries[cid_key] = full_summary
-
-            # Apply window filter using exact cached bounds when possible.
-            if is_unbounded:
-                window_summaries[cid_key] = full_summary
-            else:
-                last_act = full_summary.get("last_activity")
-                first_act = full_summary.get("first_activity")
-                if last_act is not None and since_iso is not None and last_act < since_iso:
-                    continue
-                if first_act is not None and since_iso is not None and first_act >= since_iso:
-                    window_summaries[cid_key] = full_summary
-                else:
-                    # Straddles window boundary -> exact step-level window parse.
-                    try:
-                        win_summary = _summarize_steps_for_cache(
-                            token_usage_mod=token_usage_mod,
-                            tx_path=meta["tx_path"],
-                            cid=meta["cid"],
-                            pricing_catalog=pricing_catalog,
-                            env=env,
-                            now=now,
-                            since=since_dt,
-                        )
-                    except (OSError, ValueError):
-                        continue
-                    if win_summary["totals"]["calls"] > 0:
-                        window_summaries[cid_key] = win_summary
-
-        if con is not None and dirty_writes > 0:
-            try:
-                con.commit()
-            except sqlite3.Error:
-                pass
-    finally:
-        if con is not None:
-            try:
-                con.close()
-            except sqlite3.Error:
-                pass
-
-    # Build cycle-safe parent map across all discovered conversations.
+def _build_parent_map(
+    token_usage_mod: Any,
+    discovered: Mapping[str, Any],
+    all_db_parents: Mapping[str, str],
+    full_summaries: Mapping[str, Mapping[str, Any]],
+) -> Dict[str, str]:
     parent_of: Dict[str, str] = {}
     for child_k, parent_k in all_db_parents.items():
         if (
@@ -798,8 +981,10 @@ def analyze_leaderboard(
             ):
                 continue
             parent_of[sub_k] = cid_key
+    return parent_of
 
-    # Map every conversation to its top-level root ancestor.
+
+def _root_of_factory(parent_of: Mapping[str, str]):
     def _root_of(node: str) -> str:
         cur = node
         seen: Set[str] = {cur}
@@ -807,8 +992,548 @@ def analyze_leaderboard(
             cur = parent_of[cur]
             seen.add(cur)
         return cur
+    return _root_of
 
-    # Group windowed summaries by top-level conversation.
+
+def collect_rollup_rows(
+    discovered: Mapping[str, Mapping[str, Any]],
+    full_summaries: Mapping[str, Mapping[str, Any]],
+    parent_of: Mapping[str, str],
+    *,
+    since_bucket: Optional[str] = None,
+    until_bucket: Optional[str] = None,
+) -> List[Tuple[str, str, int, int, int, int, float]]:
+    """Roll every discovered conversation's 15-min buckets onto its top-level root conversation."""
+    _root_of = _root_of_factory(parent_of)
+    agg: Dict[Tuple[str, str], List[Any]] = {}
+    for cid_key, summary in full_summaries.items():
+        root_key = _root_of(cid_key)
+        if root_key not in discovered:
+            root_key = cid_key
+        qh = summary.get("quarter_hourly") or {}
+        for bkey, bval in qh.items():
+            if since_bucket is not None and bkey < since_bucket:
+                continue
+            if until_bucket is not None and bkey > until_bucket:
+                continue
+            calls = int(bval.get("calls") or 0)
+            if calls <= 0:
+                continue
+            tokens = int(bval.get("tokens") or 0)
+            out_tok = int(bval.get("output_tokens") or 0)
+            if "priced_calls" in bval:
+                priced = int(bval.get("priced_calls") or 0)
+            else:
+                priced = calls if bval.get("cost_usd") is not None else 0
+            cost = float(bval["cost_usd"]) if priced > 0 and bval.get("cost_usd") is not None else 0.0
+            k = (bkey, root_key)
+            cur = agg.get(k)
+            if cur is None:
+                agg[k] = [tokens, out_tok, calls, priced, cost]
+            else:
+                cur[0] += tokens
+                cur[1] += out_tok
+                cur[2] += calls
+                cur[3] += priced
+                cur[4] += cost
+
+    rows: List[Tuple[str, str, int, int, int, int, float]] = [
+        (bkey, root_key, v[0], v[1], v[2], v[3], v[4])
+        for (bkey, root_key), v in agg.items()
+    ]
+    rows.sort(key=lambda r: (r[0], r[1]))
+    return rows
+
+
+def _compute_source_watermark(
+    discovered: Mapping[str, Mapping[str, Any]],
+    parent_of: Mapping[str, str],
+    pricing_fp: str,
+    plugin_version: str,
+    profile_label: str,
+    *,
+    skipped_cids: Optional[Mapping[str, Tuple[str, int, int]]] = None,
+) -> str:
+    """Compute a 64-char SHA-256 watermark detecting transcript edits, deletions, relinks, and label/catalog changes."""
+    _root_of = _root_of_factory(parent_of)
+    h = hashlib.sha256()
+    h.update(f"agy\0{plugin_version}\0{pricing_fp}\0{profile_label}\n".encode("utf-8", "replace"))
+    skipped = skipped_cids or {}
+    for cid_key in sorted(discovered.keys()):
+        if cid_key in skipped:
+            tx_str, sz, mt = skipped[cid_key]
+            h.update(f"skipped\0{cid_key}\0{tx_str}\0{sz}\0{mt}\n".encode("utf-8", "replace"))
+            continue
+        meta = discovered[cid_key]
+        root_key = _root_of(cid_key)
+        line = f"{meta['tx_path']}\0{meta['size']}\0{meta['mtime_ns']}\0{root_key}\n"
+        h.update(line.encode("utf-8", "replace"))
+    return h.hexdigest()
+
+
+def export_rollup(
+    token_usage_mod: Any,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    now: Optional[datetime] = None,
+    blocking_lock: bool = True,
+    deadline: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Refresh this profile's index cache and atomically publish its Format 1 unified rollup."""
+    environ = env if env is not None else os.environ
+    now_dt = token_usage_mod._utc_now(now)
+    info = unified_rollup.resolve_rollup_dir_info(env=environ)
+    base_res: Dict[str, Any] = {
+        "status": "skipped",
+        "error": None,
+        "warning": None,
+        "rollup_dir": str(info["path"]) if info["path"] is not None else None,
+        "own_source_id": "",
+        "xdg_data_home_active": info["xdg_data_home_active"],
+        "rollup_dir_env_active": info["rollup_dir_env_active"],
+    }
+
+    if unified_rollup.is_unified_disabled_by_env(env=environ):
+        base_res["status"] = "disabled"
+        return base_res
+    if preferences.env_flag("TOKEN_USAGE_CURRENT_SESSION_ONLY", env=environ) or preferences.env_flag(
+        "TOKEN_USAGE_DISABLE_LEADERBOARD", env=environ
+    ):
+        base_res["status"] = "disabled"
+        return base_res
+    if unified_rollup.export_blocked_by_isolation_env(env=environ):
+        base_res["status"] = "skipped_env_isolation"
+        return base_res
+
+    prefs = preferences.load_preferences(env=environ)
+    if prefs.get("prefs_warning") or not prefs.get("unified_rollup"):
+        base_res["status"] = "disabled"
+        return base_res
+
+    canonical_root = preferences.get_profile_canonical_root(env=environ)
+    if not canonical_root:
+        base_res["status"] = "error"
+        base_res["error"] = "missing_canonical_root"
+        return base_res
+
+    app_dirs = token_usage_mod._target_app_data_dirs(app_data_dir=None, env=environ)
+    db_path = get_index_db_path(app_dirs, env=environ)
+
+    # Capture snapshot_seq at scan start (preventing stale scans from overwriting newer ones).
+    existing_meta = unified_rollup.read_own_rollup_meta("agy", canonical_root, env=environ)
+    prev_seq = int(existing_meta["source_seq"]) if existing_meta else 0
+    snapshot_seq = max(time.time_ns(), prev_seq + 1)
+    profile_label = str(prefs.get("profile_label") or "")
+
+    rows_eager: Optional[List[Tuple[str, str, int, int, int, int, float]]] = None
+    with _try_index_refresh_lock(db_path, blocking=blocking_lock, env=environ) as got_lock:
+        if not got_lock:
+            base_res["status"] = "busy"
+            return base_res
+
+        pricing_catalog = token_usage_mod.load_pricing_catalog(pricing_file=None, env=environ)
+        pricing_fp = _pricing_fingerprint(pricing_catalog, pricing_file=None, env=environ)
+        discovered, _titles, all_db_parents, any_root_accessible, discovery_errors = (
+            _discover_conversations_checked(token_usage_mod, app_dirs)
+        )
+        # Never overwrite a valid rollup with partial/zero data if discovery hit an OSError
+        # (e.g. unreadable brain/ dir) or roots are absent when an existing rollup had history.
+        if discovery_errors > 0 or (
+            not any_root_accessible and existing_meta and existing_meta.get("first_activity")
+        ):
+            base_res["status"] = "skipped_inaccessible_roots"
+            return base_res
+
+        con = _open_index_db(db_path, read_only=False, env=environ)
+        if con is None:
+            base_res["status"] = "error"
+            base_res["error"] = "index_db_unavailable"
+            return base_res
+
+        lightweight_summaries: Dict[str, Dict[str, Any]] = {}
+        newly_parsed_qh: Dict[str, Dict[str, Any]] = {}
+        skipped_cids: Dict[str, Tuple[str, int, int]] = {}
+        dirty_writes = 0
+        try:
+            # Lightweight scan skips decoding models/daily/quarter_hourly JSON on idle refreshes.
+            cached_meta = _load_cached_watermark_meta(con, pricing_fp)
+            for cid_key, meta in discovered.items():
+                if deadline is not None and time.monotonic() >= deadline:
+                    if dirty_writes > 0:
+                        con.commit()
+                    base_res["status"] = "budget_exceeded"
+                    return base_res
+                tx_str = str(meta["tx_path"])
+                cached = cached_meta.get((tx_str, meta["size"], meta["mtime_ns"]))
+                if cached is not None:
+                    lightweight_summaries[cid_key] = cached
+                else:
+                    try:
+                        summary = _summarize_steps_for_cache(
+                            token_usage_mod=token_usage_mod,
+                            tx_path=meta["tx_path"],
+                            cid=meta["cid"],
+                            pricing_catalog=pricing_catalog,
+                            env=environ,
+                            now=now_dt,
+                            since=None,
+                        )
+                    except OSError:
+                        if dirty_writes > 0:
+                            con.commit()
+                        base_res["status"] = "error"
+                        base_res["error"] = "transcript_read_failed"
+                        return base_res
+                    except ValueError:
+                        skipped_cids[cid_key] = (tx_str, meta["size"], meta["mtime_ns"])
+                        continue
+                    _store_cached_row(
+                        con, tx_str, str(meta["app_dir"]),
+                        meta["size"], meta["mtime_ns"], pricing_fp, summary,
+                    )
+                    dirty_writes += 1
+                    if dirty_writes % COMMIT_BATCH_SIZE == 0:
+                        con.commit()
+                    lightweight_summaries[cid_key] = {
+                        "conversation_id": summary["conversation_id"],
+                        "subagent_ids": summary.get("subagent_ids") or [],
+                    }
+                    newly_parsed_qh[cid_key] = summary.get("quarter_hourly") or {}
+            if any_root_accessible and discovery_errors == 0:
+                live_paths = {str(m["tx_path"]) for m in discovered.values()}
+                if _prune_stale_cached_rows(con, pricing_fp, live_paths) > 0:
+                    dirty_writes += 1
+            if dirty_writes > 0:
+                con.commit()
+
+            parent_of = _build_parent_map(token_usage_mod, discovered, all_db_parents, lightweight_summaries)
+            watermark = _compute_source_watermark(
+                discovered,
+                parent_of,
+                pricing_fp,
+                preferences.PLUGIN_VERSION,
+                profile_label,
+                skipped_cids=skipped_cids,
+            )
+
+            watermark_matches_existing = bool(
+                existing_meta is not None
+                and existing_meta.get("source_watermark") == watermark
+                and existing_meta.get("profile_label", "") == profile_label
+                and existing_meta.get("host_label", "") == ""
+            )
+            if not watermark_matches_existing:
+                qh_map = _load_cached_qh_only(con, pricing_fp)
+                full_qh_summaries: Dict[str, Dict[str, Any]] = {}
+                for cid_key in lightweight_summaries:
+                    if cid_key in newly_parsed_qh:
+                        qh = newly_parsed_qh[cid_key]
+                    else:
+                        meta = discovered[cid_key]
+                        qh = qh_map.get((str(meta["tx_path"]), meta["size"], meta["mtime_ns"]), {})
+                    full_qh_summaries[cid_key] = {"quarter_hourly": qh}
+                rows_eager = collect_rollup_rows(discovered, full_qh_summaries, parent_of)
+        except sqlite3.Error:
+            base_res["status"] = "error"
+            base_res["error"] = "index_commit_failed"
+            return base_res
+        finally:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+    def _lazy_rows() -> List[Tuple[str, str, int, int, int, int, float]]:
+        if rows_eager is not None:
+            return rows_eager
+        ro_con = _open_index_db(db_path, read_only=True, env=environ)
+        if ro_con is None:
+            return []
+        try:
+            qh_map = _load_cached_qh_only(ro_con, pricing_fp)
+        finally:
+            try:
+                ro_con.close()
+            except sqlite3.Error:
+                pass
+        full_qh_summaries: Dict[str, Dict[str, Any]] = {}
+        for cid_key in lightweight_summaries:
+            if cid_key in newly_parsed_qh:
+                qh = newly_parsed_qh[cid_key]
+            else:
+                meta = discovered[cid_key]
+                qh = qh_map.get((str(meta["tx_path"]), meta["size"], meta["mtime_ns"]), {})
+            full_qh_summaries[cid_key] = {"quarter_hourly": qh}
+        return collect_rollup_rows(discovered, full_qh_summaries, parent_of)
+
+    is_custom_cat = bool(
+        pricing_catalog.get("is_custom_catalog")
+        or pricing_catalog.get("is_custom_host_catalog")
+    )
+    pub_catalog_ver = (
+        "custom"
+        if is_custom_cat
+        else str(pricing_catalog.get("catalog_version") or "unknown")
+    )
+
+    def _still_enabled() -> bool:
+        p = preferences.load_preferences(env=environ)
+        return not p.get("prefs_warning") and bool(p.get("unified_rollup"))
+
+    return unified_rollup.write_rollup(
+        harness="agy",
+        canonical_root=canonical_root,
+        plugin_version=preferences.PLUGIN_VERSION,
+        pricing_catalog_version=pub_catalog_ver,
+        pricing_fingerprint=pricing_fp,
+        source_watermark=watermark,
+        rows=rows_eager if rows_eager is not None else _lazy_rows,
+        profile_label=profile_label,
+        env=environ,
+        now=now_dt,
+        snapshot_seq=snapshot_seq,
+        check_enabled=_still_enabled,
+    )
+
+
+def analyze_leaderboard(
+    token_usage_mod: Any,
+    window_spec: Optional[str] = "all",
+    sort_by: str = "tokens",
+    limit: int = DEFAULT_LEADERBOARD_LIMIT,
+    app_data_dir: Optional[str] = None,
+    include_subagents: bool = True,
+    include_quota: bool = False,
+    quota_data: Optional[Dict[str, Any]] = None,
+    agy_bin: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    now: Optional[datetime] = None,
+    pricing_file: Optional[str] = None,
+    use_cache: bool = True,
+    scope: str = "harness",
+    allow_export: bool = False,
+    peer_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+    meta_cache: Optional[Dict[str, Tuple[Tuple[int, int, int], Dict[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    """Compute a historical cross-session leaderboard (and optional Unified rollup) using the SQLite index."""
+    del allow_export  # export_rollup() is the sole rollup publication path.
+    environ = env if env is not None else os.environ
+    now_dt = token_usage_mod._utc_now(now) if now is not None else None
+    norm_scope = (scope or "harness").strip().lower()
+    if norm_scope not in VALID_SCOPES:
+        raise ValueError(f"Invalid scope {scope!r}: expected 'harness' or 'unified'.")
+
+    norm_sort = (sort_by or "tokens").strip().lower()
+    if norm_sort not in VALID_SORT_BY:
+        raise ValueError(
+            f"Invalid sort_by {sort_by!r}: expected one of {', '.join(sorted(VALID_SORT_BY))}."
+        )
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_LEADERBOARD_LIMIT:
+        raise ValueError(
+            f"Invalid limit {limit!r}: expected an integer between 1 and {MAX_LEADERBOARD_LIMIT}."
+        )
+
+    prefs = preferences.load_preferences(env=environ)
+    unified_enabled = bool(prefs.get("unified_rollup"))
+    unified_disabled_by_env = bool(prefs.get("unified_rollup_disabled_by_env"))
+
+    if norm_scope == "unified":
+        if unified_disabled_by_env:
+            raise ValueError("Unified rollup is disabled by TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP.")
+        if not unified_enabled:
+            cmd = (prefs.get("admin_commands") or {}).get("enable_unified") or "token_usage_admin.py enable-unified"
+            raise ValueError(
+                "Unified rollup is not enabled for this profile. "
+                f"Enable it in Preferences or run: {cmd}"
+            )
+        if app_data_dir is not None:
+            raise ValueError("Unified scope cannot be combined with explicit app_data_dir.")
+        if pricing_file is not None:
+            raise ValueError("Unified scope cannot be combined with explicit pricing_file.")
+        if not include_subagents:
+            raise ValueError("Unified scope requires include_subagents=true.")
+
+    effective_spec = window_spec if window_spec is not None else "all"
+    token_usage_mod.parse_time_window_spec(effective_spec)
+    pricing_catalog = token_usage_mod.load_pricing_catalog(pricing_file=pricing_file, env=environ)
+    pricing_fp = _pricing_fingerprint(pricing_catalog, pricing_file=pricing_file, env=environ)
+
+    if quota_data is not None:
+        resolved_quota: Optional[Dict[str, Any]] = quota_data
+    elif include_quota and not preferences.is_quota_disabled(env=environ):
+        resolved_quota = token_usage_mod.fetch_quota_usage(agy_bin=agy_bin, env=environ, now=now_dt)
+    else:
+        resolved_quota = None
+
+    window_info, since_dt, until_dt = token_usage_mod.resolve_time_window(
+        effective_spec,
+        quota_data=resolved_quota,
+        now=now_dt,
+        no_quota=(not include_quota and quota_data is None),
+    )
+    is_unbounded = window_info.get("mode") == "all"
+    since_iso = None if is_unbounded else token_usage_mod._format_utc_iso(since_dt)
+    until_iso = token_usage_mod._format_utc_iso(until_dt)
+    granularity = _select_heatmap_granularity(window_info, since_dt=since_dt, until_dt=until_dt)
+    need_qh = granularity == "15m" or norm_scope == "unified"
+    need_hourly = granularity in ("1h", "6h")
+    since_bucket = None if is_unbounded else unified_rollup.floor_bucket_15m(since_dt)
+    until_bucket = None if is_unbounded else unified_rollup.floor_bucket_15m(until_dt)
+    qh_since_iso = f"{since_bucket}:00Z" if (not is_unbounded and since_bucket) else None
+    qh_until_iso = (
+        f"{until_bucket[:14]}{int(until_bucket[14:16]) + 14:02d}:59Z"
+        if (not is_unbounded and until_bucket and len(until_bucket) == 16)
+        else None
+    )
+
+    app_dirs = token_usage_mod._target_app_data_dirs(app_data_dir=app_data_dir, env=environ)
+    discovered, db_titles_by_root, all_db_parents, any_root_accessible, discovery_errors = (
+        _discover_conversations_checked(token_usage_mod, app_dirs)
+    )
+
+    # Explicit app_data_dir or pricing_file never writes to the profile's persistent index DB.
+    allow_persistent_cache = bool(use_cache and app_data_dir is None and pricing_file is None)
+    db_path = get_index_db_path(app_dirs, env=environ)
+
+    cache_hits = 0
+    cache_misses = 0
+    dirty_writes = 0
+    index_refresh_pending = False
+    cache_used = False
+
+    full_summaries: Dict[str, Dict[str, Any]] = {}
+    window_summaries: Dict[str, Dict[str, Any]] = {}
+
+    con: Optional[sqlite3.Connection] = None
+    lock_ctx = (
+        _try_index_refresh_lock(db_path, blocking=False, env=environ)
+        if allow_persistent_cache
+        else contextlib.nullcontext(False)
+    )
+    with lock_ctx as got_lock:
+        if allow_persistent_cache:
+            if got_lock:
+                con = _open_index_db(db_path, read_only=False, env=environ)
+                if con is None and db_path.is_file():
+                    con = _open_index_db(db_path, read_only=True, env=environ)
+                    index_refresh_pending = True
+            else:
+                index_refresh_pending = True
+                if db_path.is_file():
+                    con = _open_index_db(db_path, read_only=True, env=environ)
+
+        can_write_cache = bool(con is not None and got_lock and not index_refresh_pending)
+        cache_used = con is not None
+
+        try:
+            cached_map = (
+                _load_all_cached_rows(
+                    con,
+                    pricing_fp,
+                    include_hourly=need_hourly,
+                    include_quarter_hourly=need_qh,
+                    qh_since_iso=qh_since_iso,
+                    qh_until_iso=qh_until_iso,
+                )
+                if con is not None
+                else {}
+            )
+
+            for cid_key, meta in discovered.items():
+                tx_str = str(meta["tx_path"])
+                cached = cached_map.get((tx_str, meta["size"], meta["mtime_ns"]))
+                if cached is not None and (not need_qh or cached.get("qh_loaded")):
+                    cache_hits += 1
+                    full_summary = cached
+                else:
+                    cache_misses += 1
+                    try:
+                        full_summary = _summarize_steps_for_cache(
+                            token_usage_mod=token_usage_mod,
+                            tx_path=meta["tx_path"],
+                            cid=meta["cid"],
+                            pricing_catalog=pricing_catalog,
+                            env=environ,
+                            now=now_dt,
+                            since=None,
+                            until=None,
+                        )
+                    except (OSError, ValueError):
+                        continue
+                    if can_write_cache and con is not None:
+                        _store_cached_row(
+                            con, tx_str, str(meta["app_dir"]),
+                            meta["size"], meta["mtime_ns"], pricing_fp, full_summary,
+                        )
+                        dirty_writes += 1
+                        if dirty_writes % COMMIT_BATCH_SIZE == 0:
+                            try:
+                                con.commit()
+                            except sqlite3.Error:
+                                pass
+                    # Drop unused bucket dicts from RAM after storing in SQLite.
+                    if not need_hourly:
+                        full_summary["hourly"] = {}
+                    if not need_qh:
+                        full_summary["quarter_hourly"] = {}
+
+                full_summaries[cid_key] = full_summary
+
+                # Apply window filter (with <= until_dt upper-bound clamping on bounded windows).
+                if is_unbounded:
+                    window_summaries[cid_key] = full_summary
+                else:
+                    last_act = full_summary.get("last_activity")
+                    first_act = full_summary.get("first_activity")
+                    if last_act is not None and since_iso is not None and last_act < since_iso:
+                        continue
+                    if first_act is not None and first_act > until_iso:
+                        continue
+                    if (
+                        first_act is not None
+                        and last_act is not None
+                        and since_iso is not None
+                        and first_act >= since_iso
+                        and last_act <= until_iso
+                    ):
+                        window_summaries[cid_key] = full_summary
+                    else:
+                        try:
+                            win_summary = _summarize_steps_for_cache(
+                                token_usage_mod=token_usage_mod,
+                                tx_path=meta["tx_path"],
+                                cid=meta["cid"],
+                                pricing_catalog=pricing_catalog,
+                                env=environ,
+                                now=now_dt,
+                                since=since_dt,
+                                until=until_dt,
+                            )
+                        except (OSError, ValueError):
+                            continue
+                        if win_summary["totals"]["calls"] > 0:
+                            window_summaries[cid_key] = win_summary
+
+            if can_write_cache and con is not None:
+                if any_root_accessible and discovery_errors == 0:
+                    live_paths = {str(m["tx_path"]) for m in discovered.values()}
+                    if _prune_stale_cached_rows(con, pricing_fp, live_paths) > 0:
+                        dirty_writes += 1
+                if dirty_writes > 0:
+                    try:
+                        con.commit()
+                    except sqlite3.Error:
+                        pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+
+    parent_of = _build_parent_map(token_usage_mod, discovered, all_db_parents, full_summaries)
+    _root_of = _root_of_factory(parent_of)
+
     grouped_children: Dict[str, List[str]] = {}
     for cid_key in window_summaries:
         root_key = _root_of(cid_key) if include_subagents else cid_key
@@ -822,7 +1547,7 @@ def analyze_leaderboard(
     all_model_lists: List[List[Dict[str, Any]]] = []
     global_daily: Dict[str, Dict[str, Any]] = {}
     global_buckets: Dict[str, Dict[str, Any]] = {}
-    bucket_field = "quarter_hourly" if need_qh else ("hourly" if need_hourly else None)
+    bucket_field = "quarter_hourly" if granularity == "15m" else ("hourly" if granularity in ("1h", "6h") else None)
 
     for root_key, child_keys in grouped_children.items():
         meta = discovered[root_key]
@@ -859,7 +1584,6 @@ def analyze_leaderboard(
             datetime.fromtimestamp(meta["mtime"], tz=timezone.utc)
         )
 
-        # Merge per-session daily rollups into global daily rollups.
         session_days: Set[str] = set()
         for m in member_summaries:
             for dkey, dval in (m.get("daily") or {}).items():
@@ -938,8 +1662,16 @@ def analyze_leaderboard(
         bucket_totals=global_buckets if bucket_field is not None else None,
     )
 
-    return {
+    # Lightweight multi-profile hint so UI toggle labels accurately on first render without flicker.
+    profile_label = str(prefs.get("profile_label") or "")
+    multi_profile_hint = bool(profile_label)
+    if not multi_profile_hint and unified_enabled and not unified_disabled_by_env:
+        if unified_rollup.count_harness_profiles("agy", env=environ) >= 2:
+            multi_profile_hint = True
+
+    report: Dict[str, Any] = {
         "mode": "leaderboard",
+        "scope": norm_scope,
         "window": window_info,
         "sort_by": norm_sort,
         "limit": limit,
@@ -948,11 +1680,15 @@ def analyze_leaderboard(
         "currency": "USD",
         "pricing_catalog_version": pricing_catalog.get("catalog_version"),
         "cache_stats": {
-            "enabled": bool(use_cache and con is not None or (use_cache and (cache_hits > 0 or dirty_writes > 0))),
+            "enabled": bool(allow_persistent_cache and cache_used),
             "hits": cache_hits,
             "misses": cache_misses,
-            "db_path": str(db_path) if use_cache else None,
+            "db_path": str(db_path) if allow_persistent_cache else None,
         },
+        "index_refresh_pending": index_refresh_pending,
+        "unified_rollup_enabled": unified_enabled,
+        "unified_rollup_disabled_by_env": unified_disabled_by_env,
+        "multi_profile_hint": multi_profile_hint,
         "total_sessions": len(ranked_entries),
         "returned_sessions": len(top_entries),
         "estimated_cost_usd": combined_totals["cost_usd"],
@@ -963,3 +1699,79 @@ def analyze_leaderboard(
         "leaderboard": top_entries,
         "quota": resolved_quota,
     }
+
+    if norm_scope == "unified":
+        canonical_root = preferences.get_profile_canonical_root(env=environ)
+        rollup_info = unified_rollup.resolve_rollup_dir_info(env=environ)
+        own_meta = (
+            unified_rollup.read_own_rollup_meta("agy", canonical_root, env=environ, meta_cache=meta_cache)
+            if canonical_root
+            else None
+        )
+        own_source_id = str(own_meta.get("source_id") or "") if own_meta else ""
+        if not own_source_id and canonical_root:
+            own_source_id = unified_rollup.compute_source_id(
+                rollup_info["path"], canonical_root, env=environ, create=False
+            )
+        own_rows = collect_rollup_rows(
+            discovered,
+            full_summaries,
+            parent_of,
+            since_bucket=since_bucket,
+            until_bucket=until_bucket,
+        )
+        own_archive = own_meta.get("archive") if own_meta else None
+        all_firsts = [m["first_activity"] for m in full_summaries.values() if m.get("first_activity")]
+        all_lasts = [m["last_activity"] for m in full_summaries.values() if m.get("last_activity")]
+        if own_meta and own_meta.get("first_activity"):
+            all_firsts.append(str(own_meta["first_activity"]))
+        if own_meta and own_meta.get("last_activity"):
+            all_lasts.append(str(own_meta["last_activity"]))
+        live_own = unified_rollup.build_live_source(
+            harness="agy",
+            source_id=own_source_id,
+            plugin_version=preferences.PLUGIN_VERSION,
+            rows=own_rows,
+            profile_label=profile_label,
+            since_bucket=since_bucket,
+            until_bucket=until_bucket,
+            granularity=granularity,
+            now=until_dt,
+            archive=own_archive,
+            first_activity_override=min(all_firsts) if all_firsts else None,
+            last_activity_override=max(all_lasts) if all_lasts else None,
+        )
+        exclude = (("agy", own_source_id),) if own_source_id else ()
+        peers_res = unified_rollup.read_rollups(
+            env=environ,
+            since_bucket=since_bucket,
+            until_bucket=until_bucket,
+            exclude_source_ids=exclude,
+            peer_cache=peer_cache,
+            granularity=granularity,
+            now=until_dt,
+        )
+        export_status = {
+            "status": "read_only",
+            "error": peers_res.get("dir_error"),
+            "warning": peers_res.get("warning"),
+            "rollup_dir": peers_res.get("rollup_dir"),
+            "own_source_id": own_source_id,
+            "xdg_data_home_active": peers_res.get("xdg_data_home_active", False),
+            "rollup_dir_env_active": peers_res.get("rollup_dir_env_active", False),
+        }
+        unified_block = unified_rollup.combine(
+            [live_own] + list(peers_res.get("sources") or []),
+            since_dt=None if is_unbounded else since_dt,
+            until_dt=until_dt,
+            granularity=granularity,
+            now=until_dt,
+            window_mode=str(window_info.get("mode") or "all"),
+            export_status=export_status,
+            read_warning=peers_res.get("warning"),
+        )
+        report["unified"] = unified_block
+        if unified_block["coverage"]["multi_profile"]:
+            report["multi_profile_hint"] = True
+
+    return report

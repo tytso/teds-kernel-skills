@@ -725,6 +725,130 @@
     td.bd-cause, td.bd-prompt, th.bd-cause, th.bd-prompt { text-align: left; white-space: normal; }
     td.bd-cause, td.bd-prompt { min-width: 140px; }
     tr.bd-selected td { background: var(--bg-tertiary); }
+
+    .scope-toggle {
+      display: inline-flex;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-primary);
+      border-radius: 6px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .scope-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      font-weight: 550;
+      padding: 3px 9px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .scope-btn.active {
+      background: var(--bg-tertiary);
+      color: var(--text-primary);
+    }
+    .scope-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .unified-bar {
+      display: flex;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--bg-tertiary);
+      overflow: hidden;
+      margin-bottom: 10px;
+    }
+    .unified-seg { height: 100%; }
+    .unified-seg.h-agy { background: var(--bar-ok, #3b82f6); }
+    .unified-seg.h-claude { background: var(--bd-fresh, #a855f7); }
+    .unified-seg.h-codex { background: var(--bd-output, #10b981); }
+
+    .source-list { display: flex; flex-direction: column; gap: 6px; }
+    .source-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 9px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 6px;
+      font-size: 12px;
+    }
+    .source-row.is-missing { opacity: 0.65; }
+    .source-row.is-error { border-color: var(--text-warning); }
+    .source-left { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+    .source-title { display: flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text-primary); }
+    .source-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+    .source-dot.h-agy { background: var(--bar-ok, #3b82f6); }
+    .source-dot.h-claude { background: var(--bd-fresh, #a855f7); }
+    .source-dot.h-codex { background: var(--bd-output, #10b981); }
+    .source-meta { font-size: 11px; color: var(--text-tertiary); }
+    .source-right { display: flex; align-items: center; gap: 8px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .stale-badge {
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--bg-tertiary);
+      color: var(--text-warning);
+      font-weight: 600;
+    }
+
+    .weekly-strip { display: flex; flex-direction: column; gap: 6px; }
+    .weekly-row {
+      display: grid;
+      grid-template-columns: 78px 1fr 110px;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .weekly-label { color: var(--text-secondary); white-space: nowrap; }
+    .weekly-track { height: 8px; border-radius: 999px; background: var(--bg-tertiary); overflow: hidden; }
+    .weekly-fill { height: 100%; border-radius: 999px; background: var(--bar-ok, #3b82f6); }
+    .weekly-val { text-align: right; color: var(--text-primary); white-space: nowrap; }
+
+    .label-input-row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+    .text-input {
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      border: 1px solid var(--border-primary);
+      border-radius: 5px;
+      padding: 4px 8px;
+      font-size: 12px;
+      min-width: 140px;
+      max-width: 240px;
+    }
+    .cmd-box {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 6px;
+      padding: 6px 8px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-primary);
+      border-radius: 6px;
+    }
+    .cmd-input {
+      flex: 1;
+      min-width: 0;
+      background: transparent;
+      border: none;
+      color: var(--text-primary);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+    }
+    .settings-details {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border-secondary);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .settings-details summary { cursor: pointer; font-weight: 600; color: var(--text-primary); }
   </style>
 </head>
 <body>
@@ -771,7 +895,7 @@
 
       var PROTOCOL_VERSION = "2026-01-26";
       var APP_NAME = "Token Usage";
-      var APP_VERSION = "1.5.0";
+      var APP_VERSION = "1.6.0";
       var TOOL_SESSION = "get_conversation_token_usage";
       var TOOL_BREAKDOWN = "get_token_usage_breakdown";
       var TOOL_DETAILED_BREAKDOWN = "get_detailed_token_breakdown";
@@ -808,6 +932,8 @@
         hostCapabilities: {},
         hostContext: {},
         toolArgs: {},
+        lbToolArgs: {},
+        pendingToolInputArgs: null,
         activeView: "session",
         selectedCid: "",
         homeCid: "",
@@ -824,12 +950,25 @@
         excerptConsentOpen: false,
         livePausedReason: "",
         lastGoodUpdatedAt: "",
+        lbScope: "harness",
         lbWindow: "all",
         lbSort: "tokens",
         lbLimit: 10,
+        displayedLbScope: "harness",
+        displayedLbWindow: "all",
+        displayedLbSort: "tokens",
+        drilldownAppDataDir: "",
+        unifiedDisabledInSession: false,
+        profileLabelDraft: "",
+        profileLabelSyncedFrom: null,
+        wizardOpen: false,
         prefs: null,
         prefsOpen: false,
         prefsMessage: "",
+        prefsCommandFallback: "",
+        heatmapCacheActivity: null,
+        heatmapCacheWinKey: "",
+        heatmapCacheGrouped: null,
         update: null,
         updateBusy: false,
         updateConfirm: false,
@@ -848,6 +987,8 @@
         lastSize: { width: 0, height: 0 },
         resizeRaf: 0
       };
+
+      var PROFILE_LABEL_RE = /^[0-9A-Za-z ._-]{1,32}$/;
 
       var CSS_VAR_NAME_RE = /^--[a-zA-Z0-9_-]+$/;
       var CSS_VAR_VALUE_UNSAFE_RE = /url\s*\(|@import|[;{}<>]|expression\s*\(/i;
@@ -999,14 +1140,18 @@
         while (node.firstChild) node.removeChild(node.firstChild);
       }
 
-      function showBanner(msg) {
+      function showBanner(msg, fallbackCmd) {
         if (!msg) {
           elBanner.hidden = true;
-          elBanner.textContent = "";
+          clearChildren(elBanner);
           return;
         }
         elBanner.hidden = false;
-        elBanner.textContent = String(msg);
+        clearChildren(elBanner);
+        elBanner.appendChild(makeEl("div", "", String(msg)));
+        if (fallbackCmd && !state.prefsOpen) {
+          elBanner.appendChild(buildCopyCommandBox(fallbackCmd, "Fallback terminal command"));
+        }
       }
 
       function showNotice(msg) {
@@ -1036,6 +1181,79 @@
         elTabSession.classList.toggle("active", state.activeView === "session");
         elTabBreakdown.classList.toggle("active", state.activeView === "breakdown");
         elTabLeaderboard.classList.toggle("active", state.activeView === "leaderboard");
+        var subLocked = state.activeView === "leaderboard" && state.lbScope === "unified";
+        elSubToggle.disabled = subLocked;
+        if (elSubToggle.parentElement) {
+          elSubToggle.parentElement.setAttribute(
+            "title",
+            subLocked ? "Subagents are always included in Unified mode" : "Include spawned subagent conversations"
+          );
+        }
+      }
+
+      function shellSingleQuote(s) {
+        return "'" + String(s).replace(/'/g, "'\\''") + "'";
+      }
+
+      function settingsCommand(updates) {
+        var cmds = (state.prefs && state.prefs.admin_commands) || {};
+        var base = cmds.base || "python3 scripts/token_usage_admin.py";
+        if (!updates || typeof updates !== "object") return cmds.wizard || base;
+        if (updates.unified_rollup === true) return cmds.enable_unified || (base + " enable-unified");
+        if (updates.unified_rollup === false) return cmds.disable_unified || (base + " disable-unified");
+        if (updates.profile_label !== undefined) {
+          var lbl = String(updates.profile_label || "").trim();
+          if (!lbl) return base + " clear-label";
+          if (!PROFILE_LABEL_RE.test(lbl)) return base + " set-label -- '<label>'";
+          return base + " set-label -- " + shellSingleQuote(lbl);
+        }
+        if (updates.delete_stale_source && typeof updates.delete_stale_source === "object") {
+          var ds = updates.delete_stale_source;
+          if (/^(agy|claude|codex)$/.test(ds.harness || "") && /^[0-9a-f]{16}$/.test(ds.source_id || "")) {
+            return base + " delete-rollup " + ds.source_id + " --harness " + ds.harness;
+          }
+          return "";
+        }
+        return cmds.wizard || base;
+      }
+
+      function buildCopyCommandBox(commandText, labelText) {
+        var box = makeEl("div", "cmd-box");
+        var inp = document.createElement("input");
+        inp.type = "text";
+        inp.readOnly = true;
+        inp.className = "cmd-input";
+        inp.value = String(commandText || "");
+        inp.setAttribute("aria-label", labelText || "Terminal command");
+        inp.addEventListener("focus", function () { inp.select(); });
+        var btn = makeEl("button", "btn", "Copy command");
+        btn.type = "button";
+        btn.addEventListener("click", function () {
+          var copied = false;
+          if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            navigator.clipboard.writeText(inp.value).then(function () {
+              btn.textContent = "Copied";
+              setTimeout(function () { btn.textContent = "Copy command"; }, 1800);
+            }).catch(function () {
+              inp.focus();
+              inp.select();
+            });
+            copied = true;
+          }
+          if (!copied) {
+            inp.focus();
+            inp.select();
+            try {
+              if (document.execCommand && document.execCommand("copy")) {
+                btn.textContent = "Copied";
+                setTimeout(function () { btn.textContent = "Copy command"; }, 1800);
+              }
+            } catch (e) {}
+          }
+        });
+        box.appendChild(inp);
+        box.appendChild(btn);
+        return box;
       }
 
       function stopLiveWatch(reason) {
@@ -1116,6 +1334,22 @@
           return;
         }
 
+        var writesDisabled = Boolean(state.prefs.writes_disabled);
+
+        if (state.prefs.prefs_warning) {
+          elSettingsPanel.appendChild(makeEl("div", "settings-status settings-error", state.prefs.prefs_warning));
+        }
+        if (state.prefs.host_config && state.prefs.host_config.warning) {
+          elSettingsPanel.appendChild(makeEl("div", "settings-status settings-error", state.prefs.host_config.warning));
+        }
+        if (state.prefs.rollup_dir_warning) {
+          elSettingsPanel.appendChild(makeEl("div", "settings-status settings-error", state.prefs.rollup_dir_warning));
+        }
+        if (state.profileLabelSyncedFrom !== state.prefs) {
+          state.profileLabelDraft = String(state.prefs.profile_label || "");
+          state.profileLabelSyncedFrom = state.prefs;
+        }
+
         // Row 1: Left sidebar global entrypoint
         var r1 = makeEl("div", "settings-row");
         var i1 = makeEl("div", "settings-info");
@@ -1130,6 +1364,7 @@
         var cb1 = document.createElement("input");
         cb1.type = "checkbox";
         cb1.checked = Boolean(state.prefs.show_sidebar_entrypoint);
+        cb1.disabled = writesDisabled;
         cb1.addEventListener("change", function () {
           updatePreference({ show_sidebar_entrypoint: Boolean(cb1.checked) });
         });
@@ -1151,12 +1386,70 @@
         var cb2 = document.createElement("input");
         cb2.type = "checkbox";
         cb2.checked = Boolean(state.prefs.precision_speed_hooks);
+        cb2.disabled = writesDisabled;
         cb2.addEventListener("change", function () {
           updatePreference({ precision_speed_hooks: Boolean(cb2.checked) });
         });
         r2.appendChild(i2);
         r2.appendChild(cb2);
         elSettingsPanel.appendChild(r2);
+
+        // Row 3: Unified leaderboard (Security setting)
+        var unifiedDisabledEnv = Boolean(state.prefs.unified_rollup_disabled_by_env);
+        var r3 = makeEl("div", "settings-row");
+        var i3 = makeEl("div", "settings-info");
+        i3.appendChild(makeEl("div", "settings-name", "Unified leaderboard (combine profiles & harnesses)"));
+        i3.appendChild(
+          makeEl(
+            "div",
+            "settings-desc",
+            unifiedDisabledEnv
+              ? "Disabled by TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP."
+              : "Opt in to publish this profile's aggregate tokens, USD cost, and 15-minute UTC activity buckets to " +
+                (state.prefs.rollup_dir || "the shared rollup directory") +
+                " and read other opted-in profiles. Disabling deletes your exported rollup files."
+          )
+        );
+        if (state.prefs.unified_rollup && !unifiedDisabledEnv) {
+          var lblWrap = makeEl("div", "label-input-row");
+          var lblInput = document.createElement("input");
+          lblInput.type = "text";
+          lblInput.className = "text-input";
+          lblInput.maxLength = 32;
+          lblInput.placeholder = "Profile label (optional)";
+          lblInput.value = state.profileLabelDraft;
+          lblInput.disabled = writesDisabled;
+          lblInput.addEventListener("input", function () {
+            state.profileLabelDraft = lblInput.value;
+          });
+          var lblSave = makeEl("button", "btn", "Save");
+          lblSave.type = "button";
+          lblSave.disabled = writesDisabled;
+          lblSave.addEventListener("click", function () {
+            var val = String(state.profileLabelDraft || "").trim();
+            if (val && !PROFILE_LABEL_RE.test(val)) {
+              state.prefsMessage = "Profile label must be 1-32 ASCII characters (letters, digits, spaces, '.', '_', '-').";
+              renderSettingsPanel();
+              return;
+            }
+            updateSecuritySetting({ profile_label: val });
+          });
+          lblWrap.appendChild(lblInput);
+          lblWrap.appendChild(lblSave);
+          i3.appendChild(lblWrap);
+        }
+        var cb3 = document.createElement("input");
+        cb3.type = "checkbox";
+        cb3.checked = Boolean(state.prefs.unified_rollup);
+        cb3.disabled = writesDisabled || unifiedDisabledEnv;
+        if (unifiedDisabledEnv) cb3.setAttribute("title", "Disabled by TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP");
+        cb3.addEventListener("change", function () {
+          var desired = Boolean(cb3.checked);
+          updateSecuritySetting({ unified_rollup: desired });
+        });
+        r3.appendChild(i3);
+        r3.appendChild(cb3);
+        elSettingsPanel.appendChild(r3);
 
         var policy = state.prefs.prompt_excerpt_policy || {};
         if (policy.enabled) {
@@ -1167,7 +1460,7 @@
             "Currently enabled (" + (policy.scope || "conversation") + (policy.conversation_id ? ": " + policy.conversation_id : "") + "). Revoke to return to safe Turn N identifiers."));
           var revokeBtn = makeEl("button", "btn", "Revoke");
           revokeBtn.type = "button";
-          revokeBtn.disabled = Boolean(state.prefs.writes_disabled);
+          revokeBtn.disabled = writesDisabled;
           revokeBtn.addEventListener("click", function () {
             updateSecuritySetting({
               prompt_excerpt_policy: {
@@ -1196,9 +1489,38 @@
         if (state.prefsMessage) {
           elSettingsPanel.appendChild(makeEl("div", "settings-status", state.prefsMessage));
         }
+        if (state.prefsCommandFallback) {
+          elSettingsPanel.appendChild(buildCopyCommandBox(state.prefsCommandFallback, "Fallback terminal command"));
+        }
         if (state.updateMessage) {
           elSettingsPanel.appendChild(makeEl("div", "settings-status", state.updateMessage));
         }
+
+        // Collapsible Terminal wizard & uninstall disclosure
+        var adminCmds = state.prefs.admin_commands || {};
+        var details = document.createElement("details");
+        details.className = "settings-details";
+        details.open = Boolean(state.wizardOpen);
+        details.addEventListener("toggle", function () {
+          state.wizardOpen = Boolean(details.open);
+        });
+        details.appendChild(makeEl("summary", "", "Terminal wizard & uninstall"));
+        var hc = state.prefs.host_config || {};
+        if (hc.warning) {
+          details.appendChild(makeEl("div", "settings-status settings-error", hc.warning));
+        }
+        if (state.prefs.rollup_dir) {
+          details.appendChild(makeEl("div", "settings-desc", "Rollup directory: " + state.prefs.rollup_dir));
+        }
+        if (adminCmds.wizard) {
+          details.appendChild(makeEl("div", "settings-desc", "Interactive wizard (configure Unified, profile label, or per-profile host.json overrides):"));
+          details.appendChild(buildCopyCommandBox(adminCmds.wizard, "Admin wizard command"));
+        }
+        if (adminCmds.prepare_uninstall) {
+          details.appendChild(makeEl("div", "settings-desc", "Prepare for clean uninstall (restores statusLine/hooks and removes exported rollups):"));
+          details.appendChild(buildCopyCommandBox(adminCmds.prepare_uninstall, "Prepare uninstall command"));
+        }
+        elSettingsPanel.appendChild(details);
         notifySizeChanged();
       }
 
@@ -1414,6 +1736,10 @@
           var unwrapped = unwrapToolResult(res);
           if (unwrapped && !unwrapped.isError && unwrapped.structuredContent) {
             state.prefs = unwrapped.structuredContent;
+            if (state.prefs.unified_rollup === true && state.unifiedDisabledInSession) {
+              state.unifiedDisabledInSession = false;
+              if (state.activeView === "leaderboard") renderActiveView();
+            }
             renderSettingsPanel();
           }
         }).catch(function () {});
@@ -1465,6 +1791,7 @@
       function updateSecuritySetting(updates) {
         if (!state.hostCapabilities || !state.hostCapabilities.serverTools) return Promise.resolve(null);
         state.prefsMessage = "Saving security settings...";
+        state.prefsCommandFallback = "";
         renderSettingsPanel();
         return sendRequest("tools/call", {
           name: TOOL_UPDATE_SECURITY,
@@ -1473,25 +1800,56 @@
           var res = unwrapToolResult(result);
           if (!res || res.isError) {
             var errMsg = (res && res.content && res.content[0] && res.content[0].text) || "Failed to save security setting.";
+            var fbCmd = settingsCommand(updates);
             state.prefsMessage = errMsg;
-            showBanner(errMsg);
+            state.prefsCommandFallback = fbCmd;
+            showBanner(errMsg, fbCmd);
             renderSettingsPanel();
             return res || { isError: true };
           }
           if (res.structuredContent) {
             state.prefs = res.structuredContent;
+            state.profileLabelDraft = String(state.prefs.profile_label || "");
+            state.profileLabelSyncedFrom = state.prefs;
             if (!state.prefs.prompt_excerpt_policy || !state.prefs.prompt_excerpt_policy.enabled) {
               state.excerptMode = false;
               state.lastBreakdownReport = null;
             }
           }
-          state.prefsMessage = (res.content && res.content[0] && res.content[0].text) || "Security settings saved.";
-          renderSettingsPanel();
+          if (updates && updates.unified_rollup === false) {
+            state.unifiedDisabledInSession = true;
+            state.selectionGen += 1;
+            state.lbScope = "harness";
+            state.displayedLbScope = "harness";
+            state.lastLeaderboardReport = null;
+            state.prefsMessage = "Unified rollup disabled and exported rollup files deleted.";
+            renderSettingsPanel();
+            renderActiveView();
+            if (state.activeView === "leaderboard") triggerLeaderboardRefresh();
+          } else if (updates && updates.unified_rollup === true) {
+            state.unifiedDisabledInSession = false;
+            state.prefsMessage = "Unified rollup enabled. Exporting history...";
+            renderSettingsPanel();
+            if (state.activeView === "leaderboard") renderActiveView();
+          } else if (updates && updates.profile_label !== undefined) {
+            state.prefsMessage = updates.profile_label ? ("Profile label saved: " + updates.profile_label) : "Profile label cleared.";
+            renderSettingsPanel();
+            if (state.activeView === "leaderboard" && state.lbScope === "unified") triggerLeaderboardRefresh();
+          } else if (updates && updates.delete_stale_source) {
+            state.prefsMessage = "Removed stale peer rollup.";
+            renderSettingsPanel();
+            if (state.activeView === "leaderboard" && state.lbScope === "unified") triggerLeaderboardRefresh();
+          } else {
+            state.prefsMessage = "Security settings saved.";
+            renderSettingsPanel();
+          }
           return res;
         }).catch(function (err) {
           var msg = "Save error: " + (err && err.message ? err.message : String(err));
+          var fbCmd = settingsCommand(updates);
           state.prefsMessage = msg;
-          showBanner(msg);
+          state.prefsCommandFallback = fbCmd;
+          showBanner(msg, fbCmd);
           renderSettingsPanel();
           return { isError: true };
         });
@@ -1871,122 +2229,91 @@
         return legend;
       }
 
-      function renderHeatmapCard(activity, win) {
-        var dailySeries = (activity && Array.isArray(activity.daily_series)) ? activity.daily_series : [];
+      function fmtAgeCompact(ageSec) {
+        if (!isFiniteNum(ageSec) || Number(ageSec) < 0) return "now";
+        var s = Math.floor(Number(ageSec));
+        if (s < 60) return s + "s ago";
+        if (s < 3600) return Math.floor(s / 60) + "m ago";
+        if (s < 86400) return Math.floor(s / 3600) + "h ago";
+        return Math.floor(s / 86400) + "d ago";
+      }
+
+      function formatBySourceSuffix(bySource, unifiedSources) {
+        if (!bySource || typeof bySource !== "object" || !Array.isArray(unifiedSources)) return "";
+        var byIdx = Object.create(null);
+        for (var j = 0; j < unifiedSources.length; j++) {
+          var s = unifiedSources[j];
+          if (s && s.index !== undefined) byIdx[String(s.index)] = s;
+          else if (s) byIdx[String(j)] = s;
+        }
+        var parts = [];
+        var keys = Object.keys(bySource);
+        keys.sort(function (a, b) { return Number(bySource[b] || 0) - Number(bySource[a] || 0); });
+        for (var i = 0; i < keys.length; i++) {
+          var tok = Number(bySource[keys[i]] || 0);
+          if (!(tok > 0)) continue;
+          var src = byIdx[keys[i]];
+          var lbl = (src && (src.display_label || src.harness_label || src.harness)) || ("#" + keys[i]);
+          parts.push(lbl + " " + fmtCompact(tok));
+        }
+        return parts.length ? (" [" + parts.join(", ") + "]") : "";
+      }
+
+      function mergeBySourceMap(target, srcMap) {
+        if (!srcMap || typeof srcMap !== "object") return;
+        var keys = Object.keys(srcMap);
+        for (var i = 0; i < keys.length; i++) {
+          var k = keys[i];
+          var v = Number(srcMap[k] || 0);
+          if (v > 0) target[k] = (target[k] || 0) + v;
+        }
+      }
+
+      function groupBuckets(activity, win) {
+        var winKey = (win && win.since ? String(win.since) : "") + "|" + (win && win.until ? String(win.until) : "") + "|" + (activity && activity.granularity ? activity.granularity : "1d");
+        if (state.heatmapCacheActivity === activity && state.heatmapCacheWinKey === winKey && state.heatmapCacheGrouped) {
+          return state.heatmapCacheGrouped;
+        }
         var bucketSeries = (activity && Array.isArray(activity.bucket_series)) ? activity.bucket_series : [];
-        if (dailySeries.length === 0 && bucketSeries.length === 0) return null;
-
         var gran = (activity && typeof activity.granularity === "string") ? activity.granularity : "1d";
-        var endDate = (win && win.until) ? new Date(win.until) : new Date();
-        if (isNaN(endDate.getTime())) endDate = new Date();
-        var winSpec = (win && win.spec) ? String(win.spec) : "";
-        var winHours = (win && isFiniteNum(win.hours) && Number(win.hours) > 0) ? Number(win.hours) : 0;
+        var bySlot15 = {};
+        var byHour = {};
+        var byBlock = {};
+        var maxTok = 1;
+        var activeCount = 0;
+        var peak = null;
 
-        // 15-minute heatmap for <= 24h windows (4 quarter-hour rows x N local-hour columns)
-        if (gran === "15m" && bucketSeries.length > 0) {
-          var spanHours = winHours > 0 ? Math.ceil(winHours) : 24;
-          spanHours = Math.max(1, Math.min(24, spanHours));
-          var endHourLocal = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate(), endDate.getHours(), 0, 0, 0);
-          var bySlot = {};
-          var maxTok15 = 1;
-          var activeSlots = 0;
-          var peak15 = null;
-
+        if (gran === "15m") {
           for (var i15 = 0; i15 < bucketSeries.length; i15++) {
             var b15 = bucketSeries[i15];
             var dt15 = new Date(b15.start);
             if (isNaN(dt15.getTime())) continue;
             var qMin = Math.floor(dt15.getMinutes() / 15) * 15;
-            var k15 = fmtLocalDayKey(dt15) + "T" + pad2(dt15.getHours()) + ":" + pad2(qMin);
-            var existing15 = bySlot[k15];
-            if (!existing15) {
-              existing15 = { tokens: 0, calls: 0, sessions: 0, cost_usd: null, dt: dt15, qMin: qMin };
-              bySlot[k15] = existing15;
+            var k15 = fmtLocalDayKey(dt15) + "T" + pad2(dt15.getHours()) + ":" + pad2(qMin) + "@" + dt15.getTimezoneOffset();
+            var ex15 = bySlot15[k15];
+            if (!ex15) {
+              ex15 = { tokens: 0, calls: 0, unpriced_calls: 0, sessions: 0, hasSessions: false, cost_usd: null, dt: dt15, qMin: qMin, by_source: {} };
+              bySlot15[k15] = ex15;
             }
-            existing15.tokens += Number(b15.tokens || 0);
-            existing15.calls += Number(b15.calls || 0);
-            existing15.sessions += Number(b15.sessions || 0);
-            if (isFiniteNum(b15.cost_usd)) {
-              existing15.cost_usd = (existing15.cost_usd || 0) + Number(b15.cost_usd);
+            ex15.tokens += Number(b15.tokens || 0);
+            ex15.calls += Number(b15.calls || 0);
+            ex15.unpriced_calls += Number(b15.unpriced_calls || 0);
+            if (isFiniteNum(b15.sessions)) {
+              ex15.sessions += Number(b15.sessions);
+              ex15.hasSessions = true;
             }
+            if (isFiniteNum(b15.cost_usd)) ex15.cost_usd = (ex15.cost_usd || 0) + Number(b15.cost_usd);
+            mergeBySourceMap(ex15.by_source, b15.by_source);
           }
-          Object.keys(bySlot).forEach(function (k) {
-            var v = bySlot[k];
+          Object.keys(bySlot15).forEach(function (k) {
+            var v = bySlot15[k];
             if (v.tokens > 0) {
-              activeSlots += 1;
-              if (v.tokens > maxTok15) maxTok15 = v.tokens;
-              if (!peak15 || v.tokens > peak15.tokens) peak15 = v;
+              activeCount += 1;
+              if (v.tokens > maxTok) maxTok = v.tokens;
+              if (!peak || v.tokens > peak.tokens) peak = v;
             }
           });
-
-          var card15 = makeEl("div", "card");
-          var hdr15 = makeEl("div", "card-header");
-          hdr15.appendChild(makeEl("h2", "card-title", "Activity Heatmap (" + (winSpec || (spanHours + "h")) + " · 15m)"));
-          hdr15.appendChild(makeEl("span", "card-note", fmtInt(activeSlots) + " active 15m " + (activeSlots === 1 ? "slot" : "slots")));
-          card15.appendChild(hdr15);
-
-          var wrap15 = makeEl("div", "heatmap-wrap");
-          var mat15 = makeEl("div", "heatmap-matrix");
-          mat15.style.gridTemplateColumns = "auto repeat(" + spanHours + ", 13px)";
-
-          // Column axis header row (local hours)
-          mat15.appendChild(makeEl("div", "heatmap-row-label", ""));
-          var step15 = spanHours <= 8 ? 1 : (spanHours <= 12 ? 2 : 3);
-          for (var c15 = 0; c15 < spanHours; c15++) {
-            var colH = new Date(endHourLocal.getTime() - (spanHours - 1 - c15) * 3600000);
-            var showLbl15 = (c15 === 0 || c15 === spanHours - 1 || (c15 % step15 === 0 && (spanHours - 1 - c15) >= 2));
-            mat15.appendChild(makeEl("div", "heatmap-col-label", showLbl15 ? pad2(colH.getHours()) : ""));
-          }
-
-          // 4 quarter-hour rows
-          var qLabels = [":00", ":15", ":30", ":45"];
-          for (var r15 = 0; r15 < 4; r15++) {
-            var qm = r15 * 15;
-            mat15.appendChild(makeEl("div", "heatmap-row-label", qLabels[r15]));
-            for (var c15b = 0; c15b < spanHours; c15b++) {
-              var colHb = new Date(endHourLocal.getTime() - (spanHours - 1 - c15b) * 3600000);
-              var slotKey = fmtLocalDayKey(colHb) + "T" + pad2(colHb.getHours()) + ":" + pad2(qm);
-              var rec15 = bySlot[slotKey];
-              var endMin = qm + 15;
-              var endHr = colHb.getHours() + (endMin === 60 ? 1 : 0);
-              var rangeStr = fmtLocalMonthDay(colHb) + ", " + pad2(colHb.getHours()) + ":" + pad2(qm) +
-                "–" + pad2(endHr % 24) + ":" + pad2(endMin % 60);
-              var tip15 = rangeStr + " · 0 tokens";
-              var tok15 = rec15 ? rec15.tokens : 0;
-              if (rec15 && tok15 > 0) {
-                tip15 = rangeStr + " · " + fmtCompact(tok15) + " tokens" +
-                  (isFiniteNum(rec15.cost_usd) ? " · " + fmtUsd(rec15.cost_usd, false, "-") : "") +
-                  " · " + fmtInt(rec15.calls) + (rec15.calls === 1 ? " call" : " calls") +
-                  " · " + fmtInt(rec15.sessions) + (rec15.sessions === 1 ? " session" : " sessions");
-              }
-              var cell15 = makeEl("div", heatLevelClass(tok15, maxTok15, "md"));
-              cell15.setAttribute("title", tip15);
-              mat15.appendChild(cell15);
-            }
-          }
-          wrap15.appendChild(mat15);
-          card15.appendChild(wrap15);
-
-          var peakText15 = "";
-          if (peak15) {
-            peakText15 = "Peak: " + fmtLocalMonthDay(peak15.dt) + " " +
-              pad2(peak15.dt.getHours()) + ":" + pad2(peak15.qMin) +
-              " (" + fmtCompact(peak15.tokens) + " tokens)";
-          }
-          card15.appendChild(buildHeatmapLegend(peakText15));
-          return card15;
-        }
-
-        // Hourly heatmap for <= 7d windows (N local-day rows x 24 local-hour columns)
-        if (gran === "1h" && bucketSeries.length > 0) {
-          var spanDays7 = winHours > 0 ? Math.ceil(winHours / 24) : 7;
-          spanDays7 = Math.max(1, Math.min(14, spanDays7));
-          var endDay7 = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate(), 0, 0, 0, 0);
-          var byHour = {};
-          var maxTok1h = 1;
-          var activeHours = 0;
-          var peak1h = null;
-
+        } else if (gran === "1h") {
           for (var i1h = 0; i1h < bucketSeries.length; i1h++) {
             var b1h = bucketSeries[i1h];
             var dt1h = new Date(b1h.start);
@@ -1994,83 +2321,28 @@
             var k1h = fmtLocalDayKey(dt1h) + "T" + pad2(dt1h.getHours());
             var ex1h = byHour[k1h];
             if (!ex1h) {
-              ex1h = { tokens: 0, calls: 0, sessions: 0, cost_usd: null, dt: dt1h };
+              ex1h = { tokens: 0, calls: 0, unpriced_calls: 0, sessions: 0, hasSessions: false, cost_usd: null, dt: dt1h, by_source: {} };
               byHour[k1h] = ex1h;
             }
             ex1h.tokens += Number(b1h.tokens || 0);
             ex1h.calls += Number(b1h.calls || 0);
-            ex1h.sessions += Number(b1h.sessions || 0);
-            if (isFiniteNum(b1h.cost_usd)) {
-              ex1h.cost_usd = (ex1h.cost_usd || 0) + Number(b1h.cost_usd);
+            ex1h.unpriced_calls += Number(b1h.unpriced_calls || 0);
+            if (isFiniteNum(b1h.sessions)) {
+              ex1h.sessions += Number(b1h.sessions);
+              ex1h.hasSessions = true;
             }
+            if (isFiniteNum(b1h.cost_usd)) ex1h.cost_usd = (ex1h.cost_usd || 0) + Number(b1h.cost_usd);
+            mergeBySourceMap(ex1h.by_source, b1h.by_source);
           }
           Object.keys(byHour).forEach(function (k) {
             var v = byHour[k];
             if (v.tokens > 0) {
-              activeHours += 1;
-              if (v.tokens > maxTok1h) maxTok1h = v.tokens;
-              if (!peak1h || v.tokens > peak1h.tokens) peak1h = v;
+              activeCount += 1;
+              if (v.tokens > maxTok) maxTok = v.tokens;
+              if (!peak || v.tokens > peak.tokens) peak = v;
             }
           });
-
-          var card7 = makeEl("div", "card");
-          var hdr7 = makeEl("div", "card-header");
-          hdr7.appendChild(makeEl("h2", "card-title", "Activity Heatmap (" + (winSpec || (spanDays7 + "d")) + " · hourly)"));
-          hdr7.appendChild(makeEl("span", "card-note", fmtInt(activeHours) + " active " + (activeHours === 1 ? "hour" : "hours") + " · " + fmtInt(activity.active_days || 0) + " active days"));
-          card7.appendChild(hdr7);
-
-          var wrap7 = makeEl("div", "heatmap-wrap");
-          var mat7 = makeEl("div", "heatmap-matrix");
-          mat7.style.gridTemplateColumns = "auto repeat(24, 13px)";
-
-          // Hour header row
-          mat7.appendChild(makeEl("div", "heatmap-row-label", ""));
-          for (var h7 = 0; h7 < 24; h7++) {
-            var showH7 = (h7 % 3 === 0 || h7 === 23);
-            mat7.appendChild(makeEl("div", "heatmap-col-label", showH7 ? pad2(h7) : ""));
-          }
-
-          // Day rows (oldest -> today)
-          for (var r7 = 0; r7 < spanDays7; r7++) {
-            var rowD7 = new Date(endDay7.getTime() - (spanDays7 - 1 - r7) * 86400000);
-            var dayK7 = fmtLocalDayKey(rowD7);
-            mat7.appendChild(makeEl("div", "heatmap-row-label", fmtLocalDayShort(rowD7)));
-            for (var h7b = 0; h7b < 24; h7b++) {
-              var rec7 = byHour[dayK7 + "T" + pad2(h7b)];
-              var range7 = fmtLocalMonthDay(rowD7) + ", " + pad2(h7b) + ":00–" + pad2((h7b + 1) % 24) + ":00";
-              var tip7 = range7 + " · 0 tokens";
-              var tok7 = rec7 ? rec7.tokens : 0;
-              if (rec7 && tok7 > 0) {
-                tip7 = range7 + " · " + fmtCompact(tok7) + " tokens" +
-                  (isFiniteNum(rec7.cost_usd) ? " · " + fmtUsd(rec7.cost_usd, false, "-") : "") +
-                  " · " + fmtInt(rec7.calls) + (rec7.calls === 1 ? " call" : " calls") +
-                  " · " + fmtInt(rec7.sessions) + (rec7.sessions === 1 ? " session" : " sessions");
-              }
-              var cell7 = makeEl("div", heatLevelClass(tok7, maxTok1h, "md"));
-              cell7.setAttribute("title", tip7);
-              mat7.appendChild(cell7);
-            }
-          }
-          wrap7.appendChild(mat7);
-          card7.appendChild(wrap7);
-
-          var peakText7 = "";
-          if (peak1h) {
-            peakText7 = "Peak: " + fmtLocalMonthDay(peak1h.dt) + " " + pad2(peak1h.dt.getHours()) + ":00 (" + fmtCompact(peak1h.tokens) + " tokens)";
-          }
-          card7.appendChild(buildHeatmapLegend(peakText7));
-          return card7;
-        }
-
-        // 6-hour block heatmap for <= 35d windows (4 local 6h rows x N local-day columns)
-        if (gran === "6h" && bucketSeries.length > 0) {
-          var spanDays30 = winHours > 0 ? Math.ceil(winHours / 24) : 30;
-          spanDays30 = Math.max(7, Math.min(35, spanDays30));
-          var endDay30 = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate(), 0, 0, 0, 0);
-          var byBlock = {};
-          var maxTok6h = 1;
-          var peak6h = null;
-
+        } else if (gran === "6h") {
           for (var i6h = 0; i6h < bucketSeries.length; i6h++) {
             var b6h = bucketSeries[i6h];
             var dt6h = new Date(b6h.start);
@@ -2079,27 +2351,207 @@
             var k6h = fmtLocalDayKey(dt6h) + "#" + blk;
             var ex6h = byBlock[k6h];
             if (!ex6h) {
-              ex6h = { tokens: 0, calls: 0, cost_usd: null, dt: dt6h, blk: blk };
+              ex6h = { tokens: 0, calls: 0, unpriced_calls: 0, cost_usd: null, dt: dt6h, blk: blk, by_source: {} };
               byBlock[k6h] = ex6h;
             }
             ex6h.tokens += Number(b6h.tokens || 0);
             ex6h.calls += Number(b6h.calls || 0);
-            if (isFiniteNum(b6h.cost_usd)) {
-              ex6h.cost_usd = (ex6h.cost_usd || 0) + Number(b6h.cost_usd);
-            }
+            ex6h.unpriced_calls += Number(b6h.unpriced_calls || 0);
+            if (isFiniteNum(b6h.cost_usd)) ex6h.cost_usd = (ex6h.cost_usd || 0) + Number(b6h.cost_usd);
+            mergeBySourceMap(ex6h.by_source, b6h.by_source);
           }
           Object.keys(byBlock).forEach(function (k) {
             var v = byBlock[k];
             if (v.tokens > 0) {
-              if (v.tokens > maxTok6h) maxTok6h = v.tokens;
-              if (!peak6h || v.tokens > peak6h.tokens) peak6h = v;
+              if (v.tokens > maxTok) maxTok = v.tokens;
+              if (!peak || v.tokens > peak.tokens) peak = v;
             }
           });
+        }
+
+        var grouped = {
+          bySlot15: bySlot15,
+          byHour: byHour,
+          byBlock: byBlock,
+          maxTok: maxTok,
+          activeCount: activeCount,
+          peak: peak
+        };
+        state.heatmapCacheActivity = activity;
+        state.heatmapCacheWinKey = winKey;
+        state.heatmapCacheGrouped = grouped;
+        return grouped;
+      }
+
+      function localCalendarDayDiff(startD, endD) {
+        var sUtc = Date.UTC(startD.getFullYear(), startD.getMonth(), startD.getDate());
+        var eUtc = Date.UTC(endD.getFullYear(), endD.getMonth(), endD.getDate());
+        return Math.round((eUtc - sUtc) / 86400000);
+      }
+
+      function floorLocalHourMs(d) {
+        return d.getTime() - (d.getMinutes() * 60000 + d.getSeconds() * 1000 + d.getMilliseconds());
+      }
+
+      function renderHeatmapCard(activity, win, unifiedSources) {
+        var isUnified = Array.isArray(unifiedSources);
+        var dailySeries = (activity && Array.isArray(activity.daily_series)) ? activity.daily_series : [];
+        var bucketSeries = (activity && Array.isArray(activity.bucket_series)) ? activity.bucket_series : [];
+        if (dailySeries.length === 0 && bucketSeries.length === 0) return null;
+
+        var gran = (activity && typeof activity.granularity === "string") ? activity.granularity : "1d";
+        var endDate = (win && win.until) ? new Date(win.until) : new Date();
+        if (isNaN(endDate.getTime())) endDate = new Date();
+        var startDate = (win && win.since) ? new Date(win.since) : null;
+        if (startDate && isNaN(startDate.getTime())) startDate = null;
+        var winSpec = (win && win.spec) ? String(win.spec) : "";
+        var winHours = (win && isFiniteNum(win.hours) && Number(win.hours) > 0) ? Number(win.hours) : 0;
+
+        // 15-minute heatmap for <= 24h windows (4 quarter-hour rows x N local-hour columns)
+        if (gran === "15m" && bucketSeries.length > 0) {
+          var endHourEpochMs = floorLocalHourMs(endDate);
+          var spanHours = winHours > 0 ? Math.ceil(winHours) : 24;
+          if (startDate) {
+            var startHourEpochMs = floorLocalHourMs(startDate);
+            var actualSpan = Math.round((endHourEpochMs - startHourEpochMs) / 3600000) + 1;
+            if (actualSpan > spanHours) spanHours = actualSpan;
+          }
+          spanHours = Math.max(1, Math.min(26, spanHours));
+          var grp15 = groupBuckets(activity, win);
+
+          var card15 = makeEl("div", "card");
+          var hdr15 = makeEl("div", "card-header");
+          hdr15.appendChild(makeEl("h2", "card-title", "Activity Heatmap (" + (winSpec || (spanHours + "h")) + " · 15m)"));
+          hdr15.appendChild(makeEl("span", "card-note", fmtInt(grp15.activeCount) + " active 15m " + (grp15.activeCount === 1 ? "slot" : "slots")));
+          card15.appendChild(hdr15);
+
+          var wrap15 = makeEl("div", "heatmap-wrap");
+          var mat15 = makeEl("div", "heatmap-matrix");
+          mat15.style.gridTemplateColumns = "auto repeat(" + spanHours + ", 13px)";
+
+          mat15.appendChild(makeEl("div", "heatmap-row-label", ""));
+          var step15 = spanHours <= 8 ? 1 : (spanHours <= 12 ? 2 : 3);
+          for (var c15 = 0; c15 < spanHours; c15++) {
+            var colH = new Date(endHourEpochMs - (spanHours - 1 - c15) * 3600000);
+            var showLbl15 = (c15 === 0 || c15 === spanHours - 1 || (c15 % step15 === 0 && (spanHours - 1 - c15) >= 2));
+            mat15.appendChild(makeEl("div", "heatmap-col-label", showLbl15 ? pad2(colH.getHours()) : ""));
+          }
+
+          var qLabels = [":00", ":15", ":30", ":45"];
+          for (var r15 = 0; r15 < 4; r15++) {
+            var qm = r15 * 15;
+            mat15.appendChild(makeEl("div", "heatmap-row-label", qLabels[r15]));
+            for (var c15b = 0; c15b < spanHours; c15b++) {
+              var colHb = new Date(endHourEpochMs - (spanHours - 1 - c15b) * 3600000);
+              var slotKey = fmtLocalDayKey(colHb) + "T" + pad2(colHb.getHours()) + ":" + pad2(qm) + "@" + colHb.getTimezoneOffset();
+              var rec15 = grp15.bySlot15[slotKey];
+              var endMin = qm + 15;
+              var endHr = colHb.getHours() + (endMin === 60 ? 1 : 0);
+              var rangeStr = fmtLocalMonthDay(colHb) + ", " + pad2(colHb.getHours()) + ":" + pad2(qm) +
+                "–" + pad2(endHr % 24) + ":" + pad2(endMin % 60);
+              var tip15 = rangeStr + " · 0 tokens";
+              var tok15 = rec15 ? rec15.tokens : 0;
+              if (rec15 && tok15 > 0) {
+                tip15 = rangeStr + " · " + fmtCompact(tok15) + " tokens" +
+                  (isFiniteNum(rec15.cost_usd) ? " · " + fmtUsd(rec15.cost_usd, rec15.unpriced_calls > 0, "-") : "") +
+                  " · " + fmtInt(rec15.calls) + (rec15.calls === 1 ? " call" : " calls") +
+                  (rec15.hasSessions ? (" · " + fmtInt(rec15.sessions) + (rec15.sessions === 1 ? " session" : " sessions")) : "") +
+                  (isUnified ? formatBySourceSuffix(rec15.by_source, unifiedSources) : "");
+              }
+              var cell15 = makeEl("div", heatLevelClass(tok15, grp15.maxTok, "md"));
+              cell15.setAttribute("title", tip15);
+              mat15.appendChild(cell15);
+            }
+          }
+          wrap15.appendChild(mat15);
+          card15.appendChild(wrap15);
+
+          var peakText15 = "";
+          if (grp15.peak) {
+            peakText15 = "Peak: " + fmtLocalMonthDay(grp15.peak.dt) + " " +
+              pad2(grp15.peak.dt.getHours()) + ":" + pad2(grp15.peak.qMin) +
+              " (" + fmtCompact(grp15.peak.tokens) + " tokens)";
+          }
+          card15.appendChild(buildHeatmapLegend(peakText15));
+          return card15;
+        }
+
+        // Hourly heatmap for <= 7d windows (N local-day rows x 24 local-hour columns, DST-safe calendar stepping)
+        if (gran === "1h" && bucketSeries.length > 0) {
+          var spanDays7 = winHours > 0 ? Math.ceil(winHours / 24) : 7;
+          if (startDate) {
+            var dDiff7 = localCalendarDayDiff(startDate, endDate) + 1;
+            if (dDiff7 > spanDays7) spanDays7 = dDiff7;
+          }
+          spanDays7 = Math.max(1, Math.min(14, spanDays7));
+          var grp1h = groupBuckets(activity, win);
+
+          var card7 = makeEl("div", "card");
+          var hdr7 = makeEl("div", "card-header");
+          hdr7.appendChild(makeEl("h2", "card-title", "Activity Heatmap (" + (winSpec || (spanDays7 + "d")) + " · hourly)"));
+          hdr7.appendChild(makeEl("span", "card-note", fmtInt(grp1h.activeCount) + " active " + (grp1h.activeCount === 1 ? "hour" : "hours") + " · " + fmtInt(activity.active_days || 0) + " active days" + (isUnified ? " (UTC)" : "")));
+          card7.appendChild(hdr7);
+
+          var wrap7 = makeEl("div", "heatmap-wrap");
+          var mat7 = makeEl("div", "heatmap-matrix");
+          mat7.style.gridTemplateColumns = "auto repeat(24, 13px)";
+
+          mat7.appendChild(makeEl("div", "heatmap-row-label", ""));
+          for (var h7 = 0; h7 < 24; h7++) {
+            var showH7 = (h7 % 3 === 0 || h7 === 23);
+            mat7.appendChild(makeEl("div", "heatmap-col-label", showH7 ? pad2(h7) : ""));
+          }
+
+          for (var r7 = 0; r7 < spanDays7; r7++) {
+            var rowD7 = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate() - (spanDays7 - 1 - r7), 0, 0, 0, 0);
+            var dayK7 = fmtLocalDayKey(rowD7);
+            mat7.appendChild(makeEl("div", "heatmap-row-label", fmtLocalDayShort(rowD7)));
+            for (var h7b = 0; h7b < 24; h7b++) {
+              var rec7 = grp1h.byHour[dayK7 + "T" + pad2(h7b)];
+              var range7 = fmtLocalMonthDay(rowD7) + ", " + pad2(h7b) + ":00–" + pad2((h7b + 1) % 24) + ":00";
+              var tip7 = range7 + " · 0 tokens";
+              var tok7 = rec7 ? rec7.tokens : 0;
+              if (rec7 && tok7 > 0) {
+                // Omit non-deduplicable sessions on merged 1h unified slots (4x15m).
+                var sessPart7 = (!isUnified && rec7.hasSessions)
+                  ? (" · " + fmtInt(rec7.sessions) + (rec7.sessions === 1 ? " session" : " sessions"))
+                  : "";
+                tip7 = range7 + " · " + fmtCompact(tok7) + " tokens" +
+                  (isFiniteNum(rec7.cost_usd) ? " · " + fmtUsd(rec7.cost_usd, rec7.unpriced_calls > 0, "-") : "") +
+                  " · " + fmtInt(rec7.calls) + (rec7.calls === 1 ? " call" : " calls") +
+                  sessPart7 +
+                  (isUnified ? formatBySourceSuffix(rec7.by_source, unifiedSources) : "");
+              }
+              var cell7 = makeEl("div", heatLevelClass(tok7, grp1h.maxTok, "md"));
+              cell7.setAttribute("title", tip7);
+              mat7.appendChild(cell7);
+            }
+          }
+          wrap7.appendChild(mat7);
+          card7.appendChild(wrap7);
+
+          var peakText7 = "";
+          if (grp1h.peak) {
+            peakText7 = "Peak: " + fmtLocalMonthDay(grp1h.peak.dt) + " " + pad2(grp1h.peak.dt.getHours()) + ":00 (" + fmtCompact(grp1h.peak.tokens) + " tokens)";
+          }
+          card7.appendChild(buildHeatmapLegend(peakText7));
+          return card7;
+        }
+
+        // 6-hour block heatmap for <= 35d windows (4 local 6h rows x N local-day columns, DST-safe)
+        if (gran === "6h" && bucketSeries.length > 0) {
+          var spanDays30 = winHours > 0 ? Math.ceil(winHours / 24) : 30;
+          if (startDate) {
+            var dDiff30 = localCalendarDayDiff(startDate, endDate) + 1;
+            if (dDiff30 > spanDays30) spanDays30 = dDiff30;
+          }
+          spanDays30 = Math.max(7, Math.min(36, spanDays30));
+          var grp6h = groupBuckets(activity, win);
 
           var card30 = makeEl("div", "card");
           var hdr30 = makeEl("div", "card-header");
           hdr30.appendChild(makeEl("h2", "card-title", "Activity Heatmap (" + (winSpec || (spanDays30 + "d")) + " · 6h)"));
-          var note30 = [fmtInt(activity.active_days || 0) + " active days"];
+          var note30 = [fmtInt(activity.active_days || 0) + " active days" + (isUnified ? " (UTC)" : "")];
           if (Number(activity.current_streak_days || 0) > 0) {
             note30.push("streak " + activity.current_streak_days + "d (best " + (activity.longest_streak_days || 0) + "d)");
           }
@@ -2110,10 +2562,9 @@
           var mat30 = makeEl("div", "heatmap-matrix");
           mat30.style.gridTemplateColumns = "auto repeat(" + spanDays30 + ", 11px)";
 
-          // Date header row (every 7 days + end)
           mat30.appendChild(makeEl("div", "heatmap-row-label", ""));
           for (var c30 = 0; c30 < spanDays30; c30++) {
-            var colD30 = new Date(endDay30.getTime() - (spanDays30 - 1 - c30) * 86400000);
+            var colD30 = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate() - (spanDays30 - 1 - c30), 0, 0, 0, 0);
             var showD30 = (c30 === 0 || (c30 % 7 === 0 && (spanDays30 - 1 - c30) >= 4) || c30 === spanDays30 - 1);
             var lbl30 = showD30 ? ((colD30.getMonth() + 1) + "/" + colD30.getDate()) : "";
             mat30.appendChild(makeEl("div", "heatmap-col-label left", lbl30));
@@ -2124,17 +2575,18 @@
           for (var r30 = 0; r30 < 4; r30++) {
             mat30.appendChild(makeEl("div", "heatmap-row-label", blockLabels[r30]));
             for (var c30b = 0; c30b < spanDays30; c30b++) {
-              var colD30b = new Date(endDay30.getTime() - (spanDays30 - 1 - c30b) * 86400000);
-              var rec30 = byBlock[fmtLocalDayKey(colD30b) + "#" + r30];
+              var colD30b = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate() - (spanDays30 - 1 - c30b), 0, 0, 0, 0);
+              var rec30 = grp6h.byBlock[fmtLocalDayKey(colD30b) + "#" + r30];
               var range30 = fmtLocalMonthDay(colD30b) + ", " + blockRanges[r30];
               var tip30 = range30 + " · 0 tokens";
               var tok30 = rec30 ? rec30.tokens : 0;
               if (rec30 && tok30 > 0) {
                 tip30 = range30 + " · " + fmtCompact(tok30) + " tokens" +
-                  (isFiniteNum(rec30.cost_usd) ? " · " + fmtUsd(rec30.cost_usd, false, "-") : "") +
-                  " · " + fmtInt(rec30.calls) + (rec30.calls === 1 ? " call" : " calls");
+                  (isFiniteNum(rec30.cost_usd) ? " · " + fmtUsd(rec30.cost_usd, rec30.unpriced_calls > 0, "-") : "") +
+                  " · " + fmtInt(rec30.calls) + (rec30.calls === 1 ? " call" : " calls") +
+                  (isUnified ? formatBySourceSuffix(rec30.by_source, unifiedSources) : "");
               }
-              var cell30 = makeEl("div", heatLevelClass(tok30, maxTok6h));
+              var cell30 = makeEl("div", heatLevelClass(tok30, grp6h.maxTok));
               cell30.setAttribute("title", tip30);
               mat30.appendChild(cell30);
             }
@@ -2143,16 +2595,16 @@
           card30.appendChild(wrap30);
 
           var peakText30 = "";
-          if (peak6h) {
-            peakText30 = "Peak: " + fmtLocalMonthDay(peak6h.dt) + " " +
-              pad2(peak6h.blk * 6) + "–" + pad2((peak6h.blk + 1) * 6) + "h (" +
-              fmtCompact(peak6h.tokens) + " tokens)";
+          if (grp6h.peak) {
+            peakText30 = "Peak: " + fmtLocalMonthDay(grp6h.peak.dt) + " " +
+              pad2(grp6h.peak.blk * 6) + "–" + pad2((grp6h.peak.blk + 1) * 6) + "h (" +
+              fmtCompact(grp6h.peak.tokens) + " tokens)";
           }
           card30.appendChild(buildHeatmapLegend(peakText30));
           return card30;
         }
 
-        // Default / All Time: daily calendar heatmap (26w wide / 12w narrow)
+        // Default / All Time: daily UTC calendar heatmap (26w wide / 12w narrow)
         if (dailySeries.length === 0) return null;
         var byDate = {};
         var maxTokens = 1;
@@ -2169,7 +2621,7 @@
 
         var card = makeEl("div", "card");
         var hdr = makeEl("div", "card-header");
-        hdr.appendChild(makeEl("h2", "card-title", "Activity Heatmap (" + weeks + "w)"));
+        hdr.appendChild(makeEl("h2", "card-title", "Activity Heatmap (" + weeks + "w" + (isUnified ? " · UTC" : "") + ")"));
         var noteParts = [fmtInt(activity.active_days || 0) + " active days"];
         if (Number(activity.current_streak_days || 0) > 0) {
           noteParts.push("streak " + activity.current_streak_days + "d (best " + (activity.longest_streak_days || 0) + "d)");
@@ -2187,8 +2639,9 @@
           var tip = iso + " · 0 tokens";
           if (rec && tok > 0) {
             tip = iso + " · " + fmtCompact(tok) + " tokens" +
-              (isFiniteNum(rec.cost_usd) ? " · " + fmtUsd(rec.cost_usd, false, "-") : "") +
-              " · " + fmtInt(rec.sessions || 0) + " sessions";
+              (isFiniteNum(rec.cost_usd) ? " · " + fmtUsd(rec.cost_usd, Number(rec.unpriced_calls || 0) > 0, "-") : "") +
+              " · " + fmtInt(rec.sessions || 0) + " sessions" +
+              (isUnified ? formatBySourceSuffix(rec.by_source, unifiedSources) : "");
           }
           var cell = makeEl("div", heatLevelClass(tok, maxTokens));
           cell.setAttribute("title", tip);
@@ -2201,7 +2654,145 @@
         if (activity.peak_day && activity.peak_day.date) {
           peakText = "Peak: " + activity.peak_day.date + " (" + fmtCompact(activity.peak_day.tokens) + " tokens)";
         }
+        if (activity.clipped_at_archived_before) {
+          peakText = (peakText ? peakText + " · " : "") + "Older archived history summarized in totals";
+        }
         card.appendChild(buildHeatmapLegend(peakText));
+        return card;
+      }
+
+      function renderUnifiedSourcesCard(unified) {
+        var sources = Array.isArray(unified.sources) ? unified.sources : [];
+        if (!sources.length) return null;
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Breakdown by Source"));
+        var cov = unified.coverage || {};
+        hdr.appendChild(makeEl("span", "card-note", fmtInt(cov.active_sources || 0) + " active"));
+        card.appendChild(hdr);
+
+        var totalTok = Number((unified.combined_totals && unified.combined_totals.total_tokens) || 0);
+        if (totalTok > 0) {
+          var bar = makeEl("div", "unified-bar");
+          for (var i = 0; i < sources.length; i++) {
+            var s = sources[i];
+            var stot = s && s.available && s.totals ? Number(s.totals.total_tokens || 0) : 0;
+            if (stot <= 0) continue;
+            var pct = Math.max(0, Math.min(100, (stot / totalTok) * 100));
+            if (!Number.isFinite(pct) || pct <= 0) continue;
+            var hCls = s.harness === "claude" ? "h-claude" : (s.harness === "codex" ? "h-codex" : "h-agy");
+            var seg = makeEl("div", "unified-seg " + hCls);
+            seg.style.width = pct.toFixed(2) + "%";
+            seg.setAttribute("title", (s.display_label || s.harness_label || "") + ": " + fmtCompact(stot) + " tokens (" + pct.toFixed(1) + "%)");
+            bar.appendChild(seg);
+          }
+          card.appendChild(bar);
+        }
+
+        var list = makeEl("div", "source-list");
+        var canCall = Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
+        sources.forEach(function (s) {
+          var cls = "source-row" + (s.reason === "missing" ? " is-missing" : (!s.available ? " is-error" : ""));
+          var row = makeEl("div", cls);
+          var left = makeEl("div", "source-left");
+          var title = makeEl("div", "source-title");
+          var dotCls = s.harness === "claude" ? "h-claude" : (s.harness === "codex" ? "h-codex" : "h-agy");
+          title.appendChild(makeEl("span", "source-dot " + dotCls));
+          title.appendChild(makeEl("span", "", s.display_label || s.harness_label || s.harness || "unknown"));
+          if (s.stale) title.appendChild(makeEl("span", "stale-badge", "stale"));
+          left.appendChild(title);
+
+          var metaTxt = "";
+          if (s.available) {
+            if (s.is_own) {
+              metaTxt = "live";
+            } else {
+              var ver = String(s.verified_at || "");
+              var hhmm = ver.length >= 16 ? (ver.slice(11, 16) + " UTC") : "";
+              metaTxt = (hhmm ? ("as of " + hhmm + ", ") : "") + fmtAgeCompact(s.age_seconds);
+            }
+            if (s.archived_before) {
+              metaTxt += s.clipped_at_archived_before
+                ? (" · clipped at " + s.archived_before)
+                : (" · archived < " + s.archived_before);
+            }
+          } else if (s.reason === "missing") {
+            metaTxt = "Not enabled / no rollup file";
+          } else if (s.reason === "incompatible") {
+            metaTxt = s.version_skew === "newer" ? "Newer format — update this plugin" : "Older format — update peer plugin";
+          } else if (s.reason === "too_large") {
+            metaTxt = "Skipped (exceeds safety size/row limit)";
+          } else if (s.reason === "timeout") {
+            metaTxt = "Skipped (read budget exceeded)";
+          } else {
+            metaTxt = "Skipped (unreadable rollup file)";
+          }
+          left.appendChild(makeEl("div", "source-meta", metaTxt));
+          row.appendChild(left);
+
+          var right = makeEl("div", "source-right");
+          if (s.available && s.totals) {
+            var valTxt = fmtCompact(s.totals.total_tokens || 0) + " tok";
+            if (isFiniteNum(s.totals.cost_usd)) {
+              valTxt += " · " + fmtUsd(s.totals.cost_usd, Number(s.totals.unpriced_calls || 0) > 0, "-");
+            }
+            valTxt += " · " + fmtInt(s.totals.sessions || 0) + "s";
+            right.appendChild(makeEl("span", "", valTxt));
+          } else {
+            right.appendChild(makeEl("span", "", "-"));
+          }
+          if (canCall && s.evictable_stale && !s.is_own && s.source_id && !(state.prefs && state.prefs.writes_disabled)) {
+            var rmBtn = makeEl("button", "btn", "Remove stale");
+            rmBtn.type = "button";
+            rmBtn.addEventListener("click", function () {
+              updateSecuritySetting({
+                delete_stale_source: { harness: s.harness, source_id: s.source_id }
+              });
+            });
+            right.appendChild(rmBtn);
+          }
+          row.appendChild(right);
+          list.appendChild(row);
+        });
+        card.appendChild(list);
+        return card;
+      }
+
+      function renderWeeklyStripCard(unified, win) {
+        var weeks = Array.isArray(unified.weekly_series) ? unified.weekly_series : [];
+        if (weeks.length < 2) return null;
+        if (win && win.mode && String(win.mode).toLowerCase() !== "all" && isFiniteNum(win.hours) && Number(win.hours) <= 168) {
+          return null;
+        }
+        var maxTok = 1;
+        for (var i = 0; i < weeks.length; i++) {
+          var t = Number(weeks[i].tokens || 0);
+          if (t > maxTok) maxTok = t;
+        }
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Weekly Trend (ISO Weeks · UTC)"));
+        hdr.appendChild(makeEl("span", "card-note", weeks.length + " weeks"));
+        card.appendChild(hdr);
+
+        var strip = makeEl("div", "weekly-strip");
+        weeks.forEach(function (w) {
+          var row = makeEl("div", "weekly-row");
+          var lbl = String(w.week || "") + (w.partial ? "*" : "");
+          row.appendChild(makeEl("span", "weekly-label", lbl));
+          var track = makeEl("div", "weekly-track");
+          var tok = Number(w.tokens || 0);
+          var pct = Math.max(0, Math.min(100, (tok / maxTok) * 100));
+          var fill = makeEl("div", "weekly-fill");
+          fill.style.width = (tok > 0 ? Math.max(2, pct) : 0).toFixed(1) + "%";
+          track.appendChild(fill);
+          row.appendChild(track);
+          var valStr = fmtCompact(tok) + (isFiniteNum(w.cost_usd) ? (" · " + fmtUsd(w.cost_usd, Number(w.unpriced_calls || 0) > 0, "-")) : "");
+          row.appendChild(makeEl("span", "weekly-val", valStr));
+          row.setAttribute("title", (w.week || "") + " (" + (w.start_date || "") + ".." + (w.end_date || "") + "): " + fmtInt(tok) + " tokens · " + fmtInt(w.active_days || 0) + " active days" + (w.partial ? " (partial week)" : ""));
+          strip.appendChild(row);
+        });
+        card.appendChild(strip);
         return card;
       }
 
@@ -2209,6 +2800,7 @@
         if (!state.homeCid) return;
         state.selectionGen += 1;
         state.isDrilldown = false;
+        state.drilldownAppDataDir = "";
         state.selectedCid = state.homeCid;
         state.selectedName = "";
         state.excerptMode = false;
@@ -2636,7 +3228,46 @@
         clearChildren(elContent);
         elConvChip.hidden = true;
 
+        var unifiedMode = state.lbScope === "unified" && Boolean(report && report.unified);
+        var showUnifiedToggle = !state.unifiedDisabledInSession && Boolean(
+          (report && report.unified_rollup_enabled === true) ||
+          (state.prefs && state.prefs.unified_rollup === true)
+        );
+        var isMultiProfile = Boolean(
+          (report && report.unified && report.unified.coverage && report.unified.coverage.multi_profile) ||
+          (report && report.multi_profile_hint) ||
+          (state.prefs && state.prefs.profile_label)
+        );
+
         var filterBar = makeEl("div", "filter-bar");
+        if (showUnifiedToggle) {
+          var scopeToggle = makeEl("div", "scope-toggle");
+          var harnessBtn = makeEl("button", "scope-btn" + (state.lbScope !== "unified" ? " active" : ""), isMultiProfile ? "This profile" : "This harness");
+          harnessBtn.type = "button";
+          harnessBtn.addEventListener("click", function () {
+            if (state.lbScope === "harness") return;
+            state.lbScope = "harness";
+            updateControls();
+            triggerLeaderboardRefresh();
+          });
+          var unifiedBtn = makeEl("button", "scope-btn" + (state.lbScope === "unified" ? " active" : ""), "Unified");
+          unifiedBtn.type = "button";
+          if (state.lbToolArgs && state.lbToolArgs.app_data_dir) {
+            unifiedBtn.disabled = true;
+            unifiedBtn.setAttribute("title", "Unified view is unavailable when an explicit app_data_dir override is active.");
+          } else {
+            unifiedBtn.addEventListener("click", function () {
+              if (state.lbScope === "unified") return;
+              state.lbScope = "unified";
+              updateControls();
+              triggerLeaderboardRefresh();
+            });
+          }
+          scopeToggle.appendChild(harnessBtn);
+          scopeToggle.appendChild(unifiedBtn);
+          filterBar.appendChild(scopeToggle);
+        }
+
         var pills = makeEl("div", "pill-group");
         var windows = [
           { id: "24h", label: "24h" },
@@ -2661,48 +3292,98 @@
           return;
         }
 
-        var totals = report.combined_totals || {};
-        var activity = report.activity || {};
+        if (report.index_refresh_pending) {
+          elContent.appendChild(makeEl("div", "muted-notice", "Local index refresh in progress — showing committed snapshot."));
+        }
+        if (unifiedMode && report.unified && report.unified.export) {
+          var uExp = report.unified.export;
+          if (uExp.error) {
+            elContent.appendChild(makeEl("div", "settings-status settings-error", "Unified rollup error: " + uExp.error));
+          }
+          if (uExp.warning) {
+            elContent.appendChild(makeEl("div", "muted-notice", "Unified rollup warning: " + uExp.warning));
+          }
+        }
+
+        var totals = unifiedMode ? (report.unified.combined_totals || {}) : (report.combined_totals || {});
+        var activity = unifiedMode ? (report.unified.activity || {}) : (report.activity || {});
         var grid = makeEl("div", "kpi-grid");
 
         var c1 = makeEl("div", "kpi");
         c1.appendChild(makeEl("div", "kpi-label", "Total Tokens"));
         c1.appendChild(makeEl("div", "kpi-value", fmtCompact(totals.total_tokens || 0)));
-        c1.appendChild(makeEl("div", "kpi-sub", fmtInt(totals.calls || 0) + " calls · " + fmtPct(totals.cache_hit_rate || 0) + " cache"));
+        c1.appendChild(makeEl("div", "kpi-sub", unifiedMode
+          ? (fmtInt(totals.calls || 0) + " calls · " + fmtInt((report.unified.coverage && report.unified.coverage.active_sources) || 0) + " active sources")
+          : (fmtInt(totals.calls || 0) + " calls · " + fmtPct(totals.cache_hit_rate || 0) + " cache")));
         grid.appendChild(c1);
 
         var c2 = makeEl("div", "kpi");
         c2.appendChild(makeEl("div", "kpi-label", "Est. Cost"));
         c2.appendChild(makeEl("div", "kpi-value", isFiniteNum(totals.cost_usd) ? fmtUsd(totals.cost_usd, Number(totals.unpriced_calls || 0) > 0, "N/A") : "N/A"));
-        var savSub = isFiniteNum(totals.cache_savings_usd) && Number(totals.cache_savings_usd) > 0
-          ? "saved " + fmtUsd(totals.cache_savings_usd, false, "-") + " via cache" : "API-equivalent USD";
-        c2.appendChild(makeEl("div", "kpi-sub", savSub));
+        var costSub;
+        if (unifiedMode) {
+          var cov = report.unified.coverage || {};
+          if (cov.clipped_at_archived_before && cov.archived_before_min) {
+            costSub = "clipped at " + cov.archived_before_min;
+          } else if (cov.has_archived_history && cov.archived_before_min) {
+            costSub = "incl. archived < " + cov.archived_before_min;
+          } else {
+            costSub = Number(totals.unpriced_calls || 0) > 0 ? "partial (some unpriced calls)" : "API-equivalent USD";
+          }
+        } else {
+          costSub = isFiniteNum(totals.cache_savings_usd) && Number(totals.cache_savings_usd) > 0
+            ? "saved " + fmtUsd(totals.cache_savings_usd, false, "-") + " via cache" : "API-equivalent USD";
+        }
+        c2.appendChild(makeEl("div", "kpi-sub", costSub));
         grid.appendChild(c2);
 
         var c3 = makeEl("div", "kpi");
         c3.appendChild(makeEl("div", "kpi-label", "Sessions"));
-        c3.appendChild(makeEl("div", "kpi-value", fmtInt(report.total_sessions || 0)));
-        c3.appendChild(makeEl("div", "kpi-sub", (report.window && report.window.label) || "All Time"));
+        c3.appendChild(makeEl("div", "kpi-value", fmtInt(unifiedMode ? (totals.sessions || 0) : (report.total_sessions || 0))));
+        var winSub = (report.window && report.window.label) || "All Time";
+        if (unifiedMode && report.window && String(report.window.mode || "all").toLowerCase() !== "all") {
+          winSub += " (15m UTC)";
+        }
+        c3.appendChild(makeEl("div", "kpi-sub", winSub));
         grid.appendChild(c3);
 
         var c4 = makeEl("div", "kpi");
-        c4.appendChild(makeEl("div", "kpi-label", "Activity"));
+        c4.appendChild(makeEl("div", "kpi-label", unifiedMode ? "Active Days" : "Activity"));
         c4.appendChild(makeEl("div", "kpi-value", fmtInt(activity.active_days || 0) + "d"));
-        var streakSub = (activity.current_streak_days || 0) + "d streak · best " + (activity.longest_streak_days || 0) + "d";
+        var streakSub = (activity.current_streak_days || 0) + "d streak · best " + (activity.longest_streak_days || 0) + "d" + (unifiedMode ? " (UTC)" : "");
         c4.appendChild(makeEl("div", "kpi-sub", streakSub));
         grid.appendChild(c4);
 
         elContent.appendChild(grid);
 
-        var heatCard = renderHeatmapCard(activity, report.window);
+        var ownLabel = "Antigravity";
+        if (unifiedMode) {
+          var srcCard = renderUnifiedSourcesCard(report.unified);
+          if (srcCard) elContent.appendChild(srcCard);
+          var uSources = report.unified.sources || [];
+          for (var si = 0; si < uSources.length; si++) {
+            if (uSources[si] && uSources[si].is_own && uSources[si].display_label) {
+              ownLabel = uSources[si].display_label;
+              break;
+            }
+          }
+        }
+
+        var heatCard = renderHeatmapCard(activity, report.window, unifiedMode ? report.unified.sources : null);
         if (heatCard) elContent.appendChild(heatCard);
 
+        if (unifiedMode) {
+          var wkCard = renderWeeklyStripCard(report.unified, report.window);
+          if (wkCard) elContent.appendChild(wkCard);
+        }
+
         // Top Sessions table
+        var isBounded = Boolean(report.window && String(report.window.mode || "all").toLowerCase() !== "all");
         var entries = Array.isArray(report.leaderboard) ? report.leaderboard : [];
         var lbCard = makeEl("div", "card");
         var lbHdr = makeEl("div", "card-header");
         var lbHdrLeft = makeEl("div", "card-header-left");
-        lbHdrLeft.appendChild(makeEl("h2", "card-title", "Top Sessions"));
+        lbHdrLeft.appendChild(makeEl("h2", "card-title", unifiedMode ? (ownLabel + " Top Sessions" + (isBounded ? " (exact window)" : "")) : "Top Sessions"));
 
         var sortSel = document.createElement("select");
         sortSel.className = "select-ctrl";
@@ -2727,7 +3408,7 @@
         });
         lbHdrLeft.appendChild(sortSel);
         lbHdr.appendChild(lbHdrLeft);
-        lbHdr.appendChild(makeEl("span", "card-note", "Click a row to inspect"));
+        lbHdr.appendChild(makeEl("span", "card-note", unifiedMode ? ("Click a row · " + ownLabel + " only") : "Click a row to inspect"));
         lbCard.appendChild(lbHdr);
 
         if (entries.length === 0) {
@@ -2776,7 +3457,7 @@
           lbCard.appendChild(wrap);
         }
         elContent.appendChild(lbCard);
-        elContent.appendChild(renderModelsCard(report, "Combined Models Consumed"));
+        elContent.appendChild(renderModelsCard(report, unifiedMode ? (ownLabel + " Models Consumed") : "Combined Models Consumed"));
       }
 
       function renderActiveView() {
@@ -2800,17 +3481,45 @@
         if (elUpdatedAt) elUpdatedAt.textContent = "Updated " + state.lastGoodUpdatedAt;
 
         if (report.mode === "leaderboard") {
+          // Reject late or host-delivered unified payloads after local opt-out.
+          if (state.unifiedDisabledInSession && (report.scope === "unified" || report.unified)) {
+            if (fromHost) state.pendingToolInputArgs = null;
+            return;
+          }
+          if (fromHost && state.pendingToolInputArgs) {
+            state.lbToolArgs = Object.assign({}, state.pendingToolInputArgs);
+            state.pendingToolInputArgs = null;
+          }
           state.lastLeaderboardReport = report;
-          if (report.window && report.window.spec) state.lbWindow = report.window.spec;
-          if (report.sort_by) state.lbSort = report.sort_by;
+          var resolvedScope = (report.scope === "unified" && report.unified) ? "unified" : "harness";
+          state.lbScope = resolvedScope;
+          state.displayedLbScope = resolvedScope;
+          if (report.window && report.window.spec) {
+            state.lbWindow = report.window.spec;
+            state.displayedLbWindow = report.window.spec;
+          }
+          if (report.sort_by) {
+            state.lbSort = report.sort_by;
+            state.displayedLbSort = report.sort_by;
+          }
           if (fromHost) {
             state.selectionGen += 1;
             state.isDrilldown = false;
+            state.drilldownAppDataDir = "";
             state.selectedName = "";
             state.activeView = "leaderboard";
           }
           renderActiveView();
           return;
+        }
+
+        if (fromHost && state.pendingToolInputArgs) {
+          var nextArgs = Object.assign({}, state.toolArgs);
+          delete nextArgs.conversation_id;
+          delete nextArgs.transcript_path;
+          delete nextArgs.app_data_dir;
+          state.toolArgs = Object.assign(nextArgs, state.pendingToolInputArgs);
+          state.pendingToolInputArgs = null;
         }
 
         var cid = report.conversation_id || "";
@@ -2855,7 +3564,12 @@
         if (state.inFlightRpc || !state.pendingNavigationRefresh) return;
         var next = state.pendingNavigationRefresh;
         state.pendingNavigationRefresh = null;
-        if (next.view === "leaderboard") triggerLeaderboardRefresh();
+        if (next.view === "leaderboard") {
+          if (next.lbScope !== undefined) state.lbScope = next.lbScope;
+          if (next.lbWindow !== undefined) state.lbWindow = next.lbWindow;
+          if (next.lbSort !== undefined) state.lbSort = next.lbSort;
+          triggerLeaderboardRefresh();
+        }
         else if (next.view === "breakdown") triggerBreakdownRefresh(next.opts);
         else triggerSessionRefresh(next.forceQuota, next.includeQuota, next.overrideCid, next.opts);
       }
@@ -2864,17 +3578,18 @@
         if (view !== "session" && view !== "leaderboard" && view !== "breakdown") return;
         if (view === "leaderboard" && state.liveEnabled) stopLiveWatch("");
         state.activeView = view;
-        if (view === "breakdown") {
+        if (view === "leaderboard") {
+          state.selectionGen += 1;
+          state.isDrilldown = false;
+          state.drilldownAppDataDir = "";
+          state.selectedName = "";
+          renderActiveView();
+          if (!state.lastLeaderboardReport) triggerLeaderboardRefresh();
+        } else if (view === "breakdown") {
           renderActiveView();
           if (!reportMatchesSelection(state.lastBreakdownReport, true)) {
             triggerBreakdownRefresh();
           }
-        } else if (view === "leaderboard") {
-          state.selectionGen += 1;
-          state.isDrilldown = false;
-          state.selectedName = "";
-          renderActiveView();
-          if (!state.lastLeaderboardReport) triggerLeaderboardRefresh();
         } else {
           renderActiveView();
           if (!reportMatchesSelection(state.lastSessionReport, false)) {
@@ -2903,9 +3618,16 @@
         var res = unwrapToolResult(params);
         if (!res) return;
         if (res.isError) {
+          if (fromHost) state.pendingToolInputArgs = null;
           var errText = "Failed to load token usage.";
           if (Array.isArray(res.content) && res.content[0] && typeof res.content[0].text === "string") {
             errText = res.content[0].text;
+          }
+          if (opts && opts.rollbackLeaderboard && opts.selGen === state.selectionGen && opts.reqGen === state.requestGen) {
+            state.lbScope = state.displayedLbScope;
+            state.lbWindow = state.displayedLbWindow;
+            state.lbSort = state.displayedLbSort;
+            renderActiveView();
           }
           if (fromLive) {
             stopLiveWatch("Live paused — " + errText);
@@ -2935,7 +3657,8 @@
         if (!state.isDrilldown && !overrideCid && state.toolArgs.transcript_path) {
           args.transcript_path = state.toolArgs.transcript_path;
         }
-        if (state.toolArgs.app_data_dir) args.app_data_dir = state.toolArgs.app_data_dir;
+        var activeAppDir = state.isDrilldown ? state.drilldownAppDataDir : state.toolArgs.app_data_dir;
+        if (activeAppDir) args.app_data_dir = activeAppDir;
         return args;
       }
 
@@ -3001,7 +3724,8 @@
         var cid = breakdownTargetCid();
         if (cid) args.conversation_id = cid;
         if (!state.isDrilldown && state.toolArgs.transcript_path) args.transcript_path = state.toolArgs.transcript_path;
-        if (state.toolArgs.app_data_dir) args.app_data_dir = state.toolArgs.app_data_dir;
+        var bdAppDir = state.isDrilldown ? state.drilldownAppDataDir : state.toolArgs.app_data_dir;
+        if (bdAppDir) args.app_data_dir = bdAppDir;
         // Live polling never calls the detailed endpoint unless excerptMode is active and explicitly opted in.
         var useDetailed = Boolean(state.excerptMode && (!fromLive || (state.prefs && state.prefs.prompt_excerpt_policy && state.prefs.prompt_excerpt_policy.enabled)));
         var toolName = useDetailed ? TOOL_DETAILED_BREAKDOWN : TOOL_BREAKDOWN;
@@ -3025,6 +3749,9 @@
       function drillIntoSession(cid, name) {
         state.selectionGen += 1;
         state.isDrilldown = true;
+        state.drilldownAppDataDir = (state.lbToolArgs && typeof state.lbToolArgs.app_data_dir === "string")
+          ? state.lbToolArgs.app_data_dir
+          : "";
         state.selectedCid = cid || "";
         state.selectedName = name || "";
         state.excerptMode = false;
@@ -3039,7 +3766,14 @@
       function triggerLeaderboardRefresh() {
         if (!state.hostCapabilities || !state.hostCapabilities.serverTools) return Promise.resolve();
         if (state.inFlightRpc) {
-          state.pendingNavigationRefresh = { view: "leaderboard" };
+          state.selectionGen += 1;
+          state.pendingNavigationRefresh = {
+            view: "leaderboard",
+            lbScope: state.lbScope,
+            lbWindow: state.lbWindow,
+            lbSort: state.lbSort
+          };
+          if (state.activeView === "leaderboard") renderActiveView();
           return Promise.resolve();
         }
         state.inFlightRpc = true;
@@ -3049,28 +3783,43 @@
         var selGen = state.selectionGen;
         updateControls();
         showBanner("");
+        var reqScope = state.lbScope === "unified" ? "unified" : "harness";
         var args = {
           window: state.lbWindow,
+          scope: reqScope,
           sort_by: state.lbSort,
           limit: state.lbLimit,
-          include_subagents: Boolean(elSubToggle.checked),
+          include_subagents: reqScope === "unified" ? true : Boolean(elSubToggle.checked),
           include_quota: false,
           format: "markdown"
         };
-        if (state.toolArgs.app_data_dir) args.app_data_dir = state.toolArgs.app_data_dir;
+        if (reqScope !== "unified" && state.lbToolArgs && state.lbToolArgs.app_data_dir) {
+          args.app_data_dir = state.lbToolArgs.app_data_dir;
+        }
         return sendRequest("tools/call", {
           name: TOOL_LEADERBOARD,
           arguments: args
         }, REPORT_REQUEST_TIMEOUT_MS).then(function (result) {
           state.inFlightRpc = false;
-          handleToolResult(result, { fromHost: false, fromLive: false, selGen: selGen, reqGen: reqGen });
+          handleToolResult(result, {
+            fromHost: false,
+            fromLive: false,
+            selGen: selGen,
+            reqGen: reqGen,
+            rollbackLeaderboard: true
+          });
           drainPendingNavigationRefresh();
         }).catch(function (err) {
           state.inFlightRpc = false;
           state.loading = false;
-          updateControls();
           if (selGen === state.selectionGen && reqGen === state.requestGen) {
+            state.lbScope = state.displayedLbScope;
+            state.lbWindow = state.displayedLbWindow;
+            state.lbSort = state.displayedLbSort;
+            renderActiveView();
             showBanner("Leaderboard failed: " + (err && err.message ? err.message : String(err)));
+          } else {
+            updateControls();
           }
           drainPendingNavigationRefresh();
         });
@@ -3127,12 +3876,8 @@
         var params = msg.params || {};
         if (method === "ui/notifications/tool-input") {
           if (params.arguments && typeof params.arguments === "object") {
-            // Replace per-call target keys rather than merging so stale transcript_path/conversation_id never leaks.
-            var nextArgs = Object.assign({}, state.toolArgs);
-            delete nextArgs.conversation_id;
-            delete nextArgs.transcript_path;
-            delete nextArgs.app_data_dir;
-            state.toolArgs = Object.assign(nextArgs, params.arguments);
+            // Buffer tool-input args and commit to lbToolArgs vs toolArgs when tool-result reveals report.mode.
+            state.pendingToolInputArgs = Object.assign({}, params.arguments);
             if (typeof params.arguments.conversation_id === "string" && params.arguments.conversation_id) {
               state.selectedCid = params.arguments.conversation_id;
               if (!state.homeCid) state.homeCid = params.arguments.conversation_id;
@@ -3147,6 +3892,7 @@
         } else if (method === "ui/notifications/tool-result") {
           handleToolResult(params, { fromHost: true });
         } else if (method === "ui/notifications/tool-cancelled") {
+          state.pendingToolInputArgs = null;
           state.loading = false;
           updateControls();
           if (state.liveEnabled) stopLiveWatch("Live paused — request cancelled.");
@@ -3187,12 +3933,13 @@
       elSettingsBtn.addEventListener("click", function () {
         state.prefsOpen = !state.prefsOpen;
         state.prefsMessage = "";
+        state.prefsCommandFallback = "";
         if (state.updateConfirm) {
           state.updateConfirm = false;
           state.updateMessage = "";
         }
         renderSettingsPanel();
-        if (state.prefsOpen && !state.prefs) loadPreferences();
+        if (state.prefsOpen) loadPreferences();
         if (state.prefsOpen && !state.updateBusy && !state.updatePollTimer) checkForPluginUpdate(false);
       });
       document.addEventListener("visibilitychange", function () {

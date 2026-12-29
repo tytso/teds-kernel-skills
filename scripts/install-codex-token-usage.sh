@@ -1,30 +1,70 @@
 #!/bin/bash
+set -euo pipefail
 
-case "$1" in
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
+
+case "${1:-}" in
     install)
 	echo "Installing the official version of token-usage"
-	codex plugin marketplace add https://github.com/tytso/codex-token-usage
-	if [ $? -ne 0 ] ; then
-	    codex plugin marketplace remove teds-token-usage
+	if ! codex plugin marketplace add https://github.com/tytso/codex-token-usage; then
+	    codex plugin marketplace remove teds-token-usage || true
 	    codex plugin marketplace add https://github.com/tytso/codex-token-usage
 	fi
 	codex plugin add token-usage@teds-token-usage
 	;;
     install-dev)
 	echo "Installing the development version of token-usage"
-	codex plugin marketplace add ./codex-plugins/token-usage
-	if [ $? -ne 0 ] ; then
-	    codex plugin marketplace remove teds-token-usage
-	    codex plugin marketplace add ./codex-plugins/token-usage
+	if ! codex plugin marketplace add "$REPO_ROOT/codex-plugins/token-usage"; then
+	    codex plugin marketplace remove teds-token-usage || true
+	    codex plugin marketplace add "$REPO_ROOT/codex-plugins/token-usage"
 	fi
 	codex plugin add token-usage@teds-token-usage
 	;;
     uninstall)
+	force=0
+	if [ "${2:-}" = "--force" ]; then
+	    force=1
+	elif [ -n "${2:-}" ]; then
+	    echo "Usage: $0 install|install-dev|uninstall [--force]" >&2
+	    exit 2
+	fi
 	echo "Uninstalling the token-usage plugin"
+	ADMIN="$(python3 -c '
+import os, sys
+from pathlib import Path
+
+cache = Path(sys.argv[1]) / "plugins" / "cache" / "teds-token-usage" / "token-usage"
+def ver_key(p: Path):
+    text = p.name.strip().lstrip("vV").split("+", 1)[0]
+    pre = 0 if "-" in text else 1
+    parts = text.split("-", 1)[0].split(".")
+    nums = tuple(int(x) for x in parts) if all(x.isascii() and x.isdigit() for x in parts) else ()
+    return (1 if nums else 0, nums, pre, p.name)
+if cache.is_dir():
+    cands = [d for d in cache.iterdir() if d.is_dir() and (d / "scripts" / "token_usage_admin.py").is_file()]
+    cands.sort(key=ver_key, reverse=True)
+    if cands:
+        print(cands[0] / "scripts" / "token_usage_admin.py")
+' "$CODEX_DIR" 2>/dev/null || true)"
+	if [ -z "$ADMIN" ] && [ -f "$REPO_ROOT/codex-plugins/token-usage/scripts/token_usage_admin.py" ]; then
+	    ADMIN="$REPO_ROOT/codex-plugins/token-usage/scripts/token_usage_admin.py"
+	fi
+	if [ -n "$ADMIN" ] && [ -f "$ADMIN" ]; then
+	    if ! python3 -I "$ADMIN" prepare-uninstall --yes; then
+		if [ "$force" -ne 1 ]; then
+		    echo "Error: prepare-uninstall failed; aborting uninstall (rerun with 'uninstall --force' to proceed anyway)." >&2
+		    exit 1
+		fi
+		echo "Warning: prepare-uninstall failed; continuing because --force was specified." >&2
+	    fi
+	fi
+	codex plugin remove token-usage@teds-token-usage || true
 	codex plugin marketplace remove teds-token-usage
 	;;
     *)
-	echo "Usage: $0 install|install-dev|uninstall"
+	echo "Usage: $0 install|install-dev|uninstall [--force]"
 	exit 1
+	;;
 esac
-

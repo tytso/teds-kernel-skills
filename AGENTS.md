@@ -31,7 +31,8 @@ up in that mirror, where the other variants don't exist.
   surface).
 - Files shared byte-for-byte must stay identical across variants. Today
   these are `scripts/self_update.py`, `scripts/cost_attribution.py`,
-  `tests/test_self_update.py` and `tests/test_cost_attribution.py`; the
+  `scripts/unified_rollup.py`, `tests/test_self_update.py`,
+  `tests/test_cost_attribution.py`, and `tests/test_unified_rollup.py`; the
   `SHARED_FILES` list in `tests/test_self_update.py` checks them. Edit one
   copy, then copy it to the other two.
 - Run every variant's test suite (`python3 -m unittest discover -s tests`
@@ -77,7 +78,8 @@ Each variant records its version in three places, which must agree:
 
 - the manifest: `plugin.json` (agy), `.claude-plugin/plugin.json` (Claude
   Code) or `.codex-plugin/plugin.json` (Codex)
-- `SERVER_VERSION` in `scripts/mcp_server.py`
+- `PLUGIN_VERSION` in `scripts/preferences.py` (which `SERVER_VERSION` in
+  `scripts/mcp_server.py` imports)
 - `APP_VERSION` in `ui/app.html`
 
 The variants have separate version numbers. Bump each variant you change.

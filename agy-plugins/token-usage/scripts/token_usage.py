@@ -34,6 +34,7 @@ import cost_attribution  # noqa: E402
 import history_index  # noqa: E402
 import preferences  # noqa: E402
 import speed_telemetry  # noqa: E402
+import unified_rollup  # noqa: E402
 
 UUID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
@@ -433,11 +434,89 @@ def _merge_catalog_prefixes(
     return list(override) + [(k, v) for k, v in base if k not in override_keys]
 
 
+MAX_CATALOG_BYTES = 4 * 1024 * 1024
+
+
+def _read_bounded_catalog_json(
+    path: Path,
+    *,
+    strict_raise: bool = False,
+    allow_symlinks: bool = False,
+    check_host_owner_mode: bool = False,
+) -> Optional[Mapping[str, Any]]:
+    """Read a JSON model/pricing catalog enforcing regular file and 4 MiB cap."""
+    raw_str = str(path)
+    try:
+        if not allow_symlinks and os.name == "nt":
+            lst = os.lstat(raw_str)
+            if unified_rollup._is_reparse_or_symlink(lst):
+                if strict_raise:
+                    raise ValueError(f"Pricing file must not be a symlink or reparse point: {path}")
+                return None
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        if not allow_symlinks:
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(raw_str, flags)
+    except FileNotFoundError:
+        if strict_raise:
+            raise FileNotFoundError(f"Pricing file not found: {path}") from None
+        return None
+    except OSError as exc:
+        if strict_raise:
+            raise ValueError(f"Cannot open pricing file {path}: {exc}") from exc
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            if strict_raise:
+                raise ValueError(f"Pricing file must be a regular file: {path}")
+            return None
+        if check_host_owner_mode and hasattr(os, "getuid"):
+            if st.st_uid not in unified_rollup._trusted_system_uids() or not unified_rollup.is_safe_posix_mode(st):
+                if strict_raise:
+                    raise ValueError(f"Pricing file has unsafe owner or permissions: {path}")
+                return None
+        if st.st_size > MAX_CATALOG_BYTES:
+            if strict_raise:
+                raise ValueError(f"Pricing file exceeds {MAX_CATALOG_BYTES // (1024 * 1024)} MiB limit: {path}")
+            return None
+        chunks: List[bytes] = []
+        total = 0
+        while total <= MAX_CATALOG_BYTES:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_CATALOG_BYTES:
+            if strict_raise:
+                raise ValueError(f"Pricing file exceeds {MAX_CATALOG_BYTES // (1024 * 1024)} MiB limit: {path}")
+            return None
+        raw_text = b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        if strict_raise:
+            raise ValueError(f"Failed to read pricing file {path}: {exc}") from exc
+        return None
+    finally:
+        os.close(fd)
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        if strict_raise:
+            raise ValueError(f"Invalid JSON in pricing file {path}: {exc}") from exc
+        return None
+    if not isinstance(payload, Mapping):
+        if strict_raise:
+            raise ValueError(f"Pricing file {path} must contain a JSON object.")
+        return None
+    return payload
+
+
 def load_pricing_catalog(
     pricing_file: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Load the bundled model catalog merged with env/explicit catalog files."""
+    """Load the bundled model catalog merged with host.json, env, and explicit catalog files."""
     builtin = _load_builtin_pricing_catalog()
     pricing: Dict[str, Dict[str, Any]] = dict(builtin["pricing"])
     context_limits: Dict[str, int] = dict(builtin.get("context_limits") or {})
@@ -445,16 +524,46 @@ def load_pricing_catalog(
     placeholders: Dict[str, str] = dict(builtin["placeholders"])
     channel: Optional[str] = builtin.get("channel")
     catalog_version: Optional[str] = builtin["catalog_version"]
+    is_custom_host_catalog = False
+    is_custom_catalog = False
 
     environ = env if env is not None else os.environ
+
+    # Precedence: explicit pricing_file > env vars > host.json model_catalog > bundled.
+    host_cat_path = preferences.get_host_model_catalog_path(env=environ)
+    if host_cat_path:
+        host_payload = _read_bounded_catalog_json(
+            Path(host_cat_path),
+            strict_raise=False,
+            allow_symlinks=False,
+            check_host_owner_mode=True,
+        )
+        if host_payload is not None:
+            parsed = _parse_pricing_payload(host_payload, source="pricing_file")
+            if (
+                parsed["pricing"]
+                or parsed["placeholders"]
+                or parsed["context_limits"]
+                or parsed["context_prefixes"]
+            ):
+                pricing.update(parsed["pricing"])
+                context_limits.update(parsed["context_limits"])
+                context_prefixes = _merge_catalog_prefixes(
+                    context_prefixes, parsed["context_prefixes"]
+                )
+                placeholders.update(parsed["placeholders"])
+                if parsed["channel"]:
+                    channel = parsed["channel"]
+                if parsed["catalog_version"]:
+                    catalog_version = parsed["catalog_version"]
+                is_custom_host_catalog = True
+                is_custom_catalog = True
+
     for env_var in ("TOKEN_USAGE_MODEL_CATALOG", "TOKEN_USAGE_PRICING_FILE"):
         env_file = environ.get(env_var)
         if isinstance(env_file, str) and env_file.strip():
             env_path = Path(env_file.strip()).expanduser()
-            try:
-                env_payload = json.loads(env_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                env_payload = None
+            env_payload = _read_bounded_catalog_json(env_path, strict_raise=False, allow_symlinks=True)
             if isinstance(env_payload, Mapping):
                 parsed = _parse_pricing_payload(env_payload, source="pricing_file")
                 if (
@@ -473,21 +582,14 @@ def load_pricing_catalog(
                         channel = parsed["channel"]
                     if parsed["catalog_version"]:
                         catalog_version = parsed["catalog_version"]
+                    is_custom_catalog = True
 
     if pricing_file is not None:
         if not isinstance(pricing_file, str) or not pricing_file.strip():
             raise ValueError(f"Invalid pricing_file: {pricing_file!r}")
         explicit_path = Path(pricing_file.strip()).expanduser()
-        if not explicit_path.is_file():
-            raise FileNotFoundError(f"Pricing file not found: {explicit_path}")
-        try:
-            explicit_payload = json.loads(explicit_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid JSON in pricing file {explicit_path}: {exc}") from exc
-        if not isinstance(explicit_payload, Mapping):
-            raise ValueError(
-                f"Pricing file {explicit_path} must contain a JSON object."
-            )
+        explicit_payload = _read_bounded_catalog_json(explicit_path, strict_raise=True, allow_symlinks=True)
+        assert explicit_payload is not None
         parsed = _parse_pricing_payload(explicit_payload, source="pricing_file")
         if not parsed["pricing"]:
             raise ValueError(
@@ -503,6 +605,7 @@ def load_pricing_catalog(
             channel = parsed["channel"]
         if parsed["catalog_version"]:
             catalog_version = parsed["catalog_version"]
+        is_custom_catalog = True
 
     return {
         "pricing": pricing,
@@ -511,6 +614,8 @@ def load_pricing_catalog(
         "placeholders": placeholders,
         "channel": channel,
         "catalog_version": catalog_version,
+        "is_custom_host_catalog": is_custom_host_catalog,
+        "is_custom_catalog": is_custom_catalog,
     }
 
 
@@ -811,14 +916,22 @@ def find_agy_executable(
     home = Path(environ.get("HOME") or str(Path.home()))
     candidates: List[str] = []
 
-    if agy_bin:
-        candidates.append(agy_bin)
-    env_agy_bin = environ.get("AGY_BIN")
+    if isinstance(agy_bin, str) and agy_bin.strip():
+        candidates.append(agy_bin.strip())
+    env_agy_bin = (environ.get("AGY_BIN") or "").strip()
     if env_agy_bin:
         candidates.append(env_agy_bin)
-    env_agentapi = environ.get("ANTIGRAVITY_AGENTAPI_EXE")
+    env_agentapi = (environ.get("ANTIGRAVITY_AGENTAPI_EXE") or "").strip()
     if env_agentapi:
         candidates.append(env_agentapi)
+    if not (
+        (isinstance(agy_bin, str) and agy_bin.strip())
+        or env_agy_bin
+        or env_agentapi
+    ):
+        hc_cli = preferences.load_host_config(env=environ)["overrides"].get("cli_bin")
+        if isinstance(hc_cli, str) and hc_cli.strip():
+            candidates.append(hc_cli.strip())
 
     which_path = shutil.which("agy", path=environ.get("PATH") if env is not None else None)
     if which_path:
@@ -1420,29 +1533,92 @@ def _max_transcript_bytes(env: Optional[Mapping[str, str]] = None) -> int:
     return MAX_TRANSCRIPT_BYTES
 
 
+def _explicit_allowed_app_data_norms(env: Optional[Mapping[str, str]] = None) -> Set[str]:
+    environ = env if env is not None else os.environ
+    extra = environ.get("TOKEN_USAGE_ALLOWED_APP_DATA_DIRS")
+    out: Set[str] = set()
+    if isinstance(extra, str) and extra.strip():
+        for part in extra.split(os.pathsep):
+            cleaned = part.strip()
+            if cleaned and "\x00" not in cleaned:
+                try:
+                    out.add(os.path.normcase(str(Path(cleaned).expanduser().resolve())))
+                except OSError:
+                    continue
+    return out
+
+
+def _is_safe_default_subdir(
+    entry: Path,
+    gemini_dir: Path,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Reject a symlinked built-in default subdir escaping ~/.gemini unless allowlisted."""
+    try:
+        st = os.lstat(str(entry))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if unified_rollup._is_reparse_or_symlink(st):
+        try:
+            resolved_entry = entry.resolve()
+            resolved_gemini = gemini_dir.resolve()
+            if resolved_entry.is_relative_to(resolved_gemini):
+                return True
+            if os.path.normcase(str(resolved_entry)) in _explicit_allowed_app_data_norms(env=env):
+                return True
+            return False
+        except OSError:
+            return False
+    return stat.S_ISDIR(st.st_mode)
+
+
+def get_skipped_default_subdir_warnings(env: Optional[Mapping[str, str]] = None) -> List[str]:
+    """Return actionable warnings for built-in default surfaces skipped due to external symlinks."""
+    environ = env if env is not None else os.environ
+    if not preferences.is_default_agy_profile(env=environ):
+        return []
+    home = _resolve_home_dir(environ)
+    gemini_dir = home / ".gemini"
+    warnings: List[str] = []
+    for sub in DEFAULT_APP_DATA_SUBDIRS:
+        cand = gemini_dir / sub
+        if os.path.lexists(str(cand)) and not _is_safe_default_subdir(cand, gemini_dir, env=environ):
+            warnings.append(
+                f"Skipped relocated symlink {cand} pointing outside {gemini_dir}; "
+                "add its target to TOKEN_USAGE_ALLOWED_APP_DATA_DIRS to include it."
+            )
+    return warnings
+
+
 def allowed_app_data_roots(env: Optional[Mapping[str, str]] = None) -> List[Path]:
     """Return resolved Antigravity app data roots permitted for MCP tool access."""
     environ = env if env is not None else os.environ
     raw_roots: List[Path] = []
-    for entry in _candidate_app_data_dirs(app_data_dir=None, env=environ):
-        raw_roots.append(entry)
-    home = _resolve_home_dir(environ)
-    gemini_dir = home / ".gemini"
-    try:
-        if gemini_dir.is_dir():
-            for child in gemini_dir.iterdir():
-                if child.is_dir() and child.name.lower().startswith("antigravity"):
-                    raw_roots.append(child)
-    except OSError:
-        pass
-    for base in _os_app_data_bases(environ):
-        try:
-            if base.is_dir():
-                for child in base.iterdir():
-                    if child.is_dir() and child.name.lower().startswith("antigravity"):
-                        raw_roots.append(child)
-        except OSError:
-            pass
+    default_profile = preferences.is_default_agy_profile(env=environ)
+    iso_root = None if default_profile else preferences.get_isolated_profile_root(env=environ)
+
+    if not default_profile:
+        # Alternate isolated profile: strictly scoped to this profile (+ explicit allowlist);
+        # fail closed with no scan roots if iso_root could not be validated.
+        if iso_root is not None:
+            raw_roots.append(iso_root)
+    else:
+        for entry in _candidate_app_data_dirs(app_data_dir=None, env=environ):
+            raw_roots.append(entry)
+        home = _resolve_home_dir(environ)
+        gemini_dir = home / ".gemini"
+        for sub in DEFAULT_APP_DATA_SUBDIRS:
+            cand = gemini_dir / sub
+            if _is_safe_default_subdir(cand, gemini_dir, env=environ) and cand.is_dir():
+                raw_roots.append(cand)
+        for base in _os_app_data_bases(environ):
+            for sub in DEFAULT_APP_DATA_SUBDIRS:
+                cand = base / sub
+                if _is_safe_default_subdir(cand, base, env=environ) and cand.is_dir():
+                    raw_roots.append(cand)
+
     env_tx = environ.get("ANTIGRAVITY_TRANSCRIPT_PATH")
     if isinstance(env_tx, str) and env_tx.strip() and "\x00" not in env_tx:
         try:
@@ -1479,16 +1655,34 @@ def is_allowed_app_data_dir(
 ) -> bool:
     """Return True if path resolves to a recognized/allowed Antigravity app data root."""
     environ = env if env is not None else os.environ
+    expanded = path.expanduser()
+    # Reject symlinked built-in default subdirs escaping ~/.gemini (using resolved parent).
+    home = _resolve_home_dir(environ)
+    gemini_dir = home / ".gemini"
     try:
-        resolved = path.expanduser().resolve()
+        if os.path.normcase(str(expanded.parent.resolve())) == os.path.normcase(
+            str(gemini_dir.resolve())
+        ) and expanded.name in DEFAULT_APP_DATA_SUBDIRS:
+            if not _is_safe_default_subdir(expanded, gemini_dir, env=environ):
+                return False
+    except OSError:
+        return False
+
+    try:
+        resolved = expanded.resolve()
     except OSError:
         return False
     norm = os.path.normcase(str(resolved))
     for root in allowed_app_data_roots(env=environ):
         if norm == os.path.normcase(str(root)):
             return True
-    # Also accept direct children named antigravity* under ~/.gemini or OS app data bases
-    parent_bases: List[Path] = [_resolve_home_dir(environ) / ".gemini"] + _os_app_data_bases(environ)
+
+    # Isolated alternate profiles never fall back to built-in default roots.
+    if not preferences.is_default_agy_profile(env=environ):
+        return False
+
+    # Default profile strictly allows the 3 built-in DEFAULT_APP_DATA_SUBDIRS (never antigravity* wildcards).
+    parent_bases: List[Path] = [gemini_dir] + _os_app_data_bases(environ)
     for base in parent_bases:
         try:
             base_resolved = base.expanduser().resolve()
@@ -1496,7 +1690,7 @@ def is_allowed_app_data_dir(
             continue
         if (
             os.path.normcase(str(resolved.parent)) == os.path.normcase(str(base_resolved))
-            and resolved.name.lower().startswith("antigravity")
+            and resolved.name in DEFAULT_APP_DATA_SUBDIRS
         ):
             return True
     return False
@@ -1507,22 +1701,35 @@ def _candidate_app_data_dirs(
     env: Optional[Mapping[str, str]] = None,
 ) -> List[Path]:
     environ = env if env is not None else os.environ
-    raw: List[str] = []
     if app_data_dir:
-        raw.append(app_data_dir)
+        return [Path(app_data_dir).expanduser()]
+
+    # Alternate isolated profile: scan strictly its own validated root, never DEFAULT_APP_DATA_SUBDIRS.
+    if not preferences.is_default_agy_profile(env=environ):
+        iso_root = preferences.get_isolated_profile_root(env=environ)
+        return [iso_root] if iso_root is not None else []
+
+    raw: List[Path] = []
     env_dir = environ.get("ANTIGRAVITY_APP_DATA_DIR")
-    if env_dir:
-        raw.append(env_dir)
+    if isinstance(env_dir, str) and env_dir.strip():
+        expanded_env = preferences._expand_abs_path(env_dir, env=environ)
+        if expanded_env is not None:
+            raw.append(expanded_env)
+    derived = preferences.derive_plugin_data_app_root(env=environ)
+    if derived is not None:
+        raw.append(derived)
+
     home = _resolve_home_dir(environ)
     gemini_dir = home / ".gemini"
     for subdir in DEFAULT_APP_DATA_SUBDIRS:
-        raw.append(str(gemini_dir / subdir))
+        cand = gemini_dir / subdir
+        if _is_safe_default_subdir(cand, gemini_dir, env=environ):
+            raw.append(cand)
 
     seen: Set[str] = set()
     out: List[Path] = []
-    for entry in raw:
-        expanded = Path(entry).expanduser()
-        key = os.path.normpath(str(expanded))
+    for expanded in raw:
+        key = os.path.normcase(os.path.normpath(str(expanded)))
         if key not in seen:
             seen.add(key)
             out.append(expanded)
@@ -3045,7 +3252,7 @@ def analyze_conversation(
 
     if quota_data is not None:
         resolved_quota: Optional[Dict[str, Any]] = quota_data
-    elif include_quota:
+    elif include_quota and not preferences.is_quota_disabled(env=env):
         resolved_quota = fetch_quota_usage(agy_bin=agy_bin, env=env)
     else:
         resolved_quota = None
@@ -3128,8 +3335,12 @@ def analyze_leaderboard(
     now: Optional[datetime] = None,
     pricing_file: Optional[str] = None,
     use_cache: bool = True,
+    scope: str = "harness",
+    allow_export: bool = False,
+    peer_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+    meta_cache: Optional[Dict[str, Tuple[Tuple[int, int, int], Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
-    """Compute a historical cross-session leaderboard across local conversations."""
+    """Compute a historical cross-session leaderboard (and optional Unified rollup)."""
     return history_index.analyze_leaderboard(
         token_usage_mod=sys.modules[__name__],
         window_spec=window_spec,
@@ -3144,6 +3355,10 @@ def analyze_leaderboard(
         now=now,
         pricing_file=pricing_file,
         use_cache=use_cache,
+        scope=scope,
+        allow_export=allow_export,
+        peer_cache=peer_cache,
+        meta_cache=meta_cache,
     )
 
 
@@ -3189,7 +3404,7 @@ def analyze_all_conversations(
 
     if quota_data is not None:
         resolved_quota: Optional[Dict[str, Any]] = quota_data
-    elif include_quota:
+    elif include_quota and not preferences.is_quota_disabled(env=env):
         resolved_quota = fetch_quota_usage(agy_bin=agy_bin, env=env, now=now)
     else:
         resolved_quota = None
@@ -4693,8 +4908,92 @@ def _append_leaderboard_markdown_table(
         )
 
 
+def _format_age_compact(age_seconds: Optional[int]) -> str:
+    if age_seconds is None or age_seconds < 0:
+        return "now"
+    if age_seconds < 60:
+        return f"{age_seconds}s ago"
+    if age_seconds < 3600:
+        return f"{age_seconds // 60}m ago"
+    if age_seconds < 86400:
+        return f"{age_seconds // 3600}h ago"
+    return f"{age_seconds // 86400}d ago"
+
+
+def _unified_source_status_text(src: Mapping[str, Any]) -> str:
+    if src.get("available"):
+        if src.get("is_own"):
+            return "live"
+        ver = str(src.get("verified_at") or "")
+        hhmm = ver[11:16] + " UTC" if len(ver) >= 16 else ""
+        age = _format_age_compact(src.get("age_seconds"))
+        parts = f"as of {hhmm}, {age}" if hhmm else age
+        if src.get("stale"):
+            parts += " (stale)"
+        return parts
+    reason = str(src.get("reason") or "unreadable")
+    if reason == "missing":
+        return "not enabled / no data"
+    if reason == "incompatible":
+        skew = src.get("version_skew")
+        return "newer format — update plugin" if skew == "newer" else "older format — update peer"
+    if reason == "too_large":
+        return "skipped (too large)"
+    if reason == "timeout":
+        return "skipped (timed out)"
+    return "skipped (unreadable)"
+
+
+def _own_display_label(unified: Mapping[str, Any], default: str = "Antigravity") -> str:
+    for s in unified.get("sources") or []:
+        if s.get("is_own") and s.get("display_label"):
+            return str(s["display_label"])
+    return default
+
+
+def _unified_coverage_notes(report: Mapping[str, Any], unified: Mapping[str, Any]) -> List[str]:
+    cov = unified.get("coverage") or {}
+    notes: List[str] = []
+    active = int(cov.get("active_sources") or 0)
+    notes.append(f"{active} source{'s' if active != 1 else ''} active")
+    if cov.get("clipped_at_archived_before") and cov.get("archived_before_min"):
+        notes.append(f"window clipped at archived_before {cov['archived_before_min']}")
+    elif cov.get("has_archived_history") and cov.get("archived_before_min"):
+        notes.append(f"includes archived history before {cov['archived_before_min']}")
+    if report.get("index_refresh_pending"):
+        notes.append("local index refresh in progress")
+    exp = unified.get("export") or {}
+    if exp.get("error"):
+        notes.append(f"export error: {_strip_control_chars(exp['error'])}")
+    if exp.get("warning"):
+        notes.append(_strip_control_chars(exp["warning"]))
+    return notes
+
+
+def _show_weekly_section(report: Mapping[str, Any], unified: Mapping[str, Any]) -> bool:
+    weeks = unified.get("weekly_series") or []
+    if len(weeks) < 2:
+        return False
+    win = report.get("window") or {}
+    if str(win.get("mode") or "all").lower() != "all":
+        hrs = win.get("hours")
+        if isinstance(hrs, (int, float)) and hrs <= 168.0:
+            return False
+    return True
+
+
+def _format_unified_cost(totals: Mapping[str, Any], *, markdown: bool) -> str:
+    partial = int(totals.get("unpriced_calls") or 0) > 0
+    return format_cost_usd(
+        totals.get("cost_usd"),
+        partial=partial,
+        escape_dollar=markdown,
+        unknown="-",
+    )
+
+
 def format_leaderboard_markdown(report: Mapping[str, Any]) -> str:
-    """Render a historical cross-session leaderboard as Markdown."""
+    """Render a historical cross-session (or Unified) leaderboard as Markdown."""
     window = report.get("window") or {}
     label = window.get("label") or "All Time"
     sort_by = report.get("sort_by") or "tokens"
@@ -4702,8 +5001,66 @@ def format_leaderboard_markdown(report: Mapping[str, Any]) -> str:
     models = report.get("combined_models") or []
     entries = report.get("leaderboard") or []
     activity = report.get("activity") or {}
+    unified = report.get("unified") if report.get("scope") == "unified" else None
 
-    lines: List[str] = [
+    if isinstance(unified, Mapping):
+        u_totals = unified.get("combined_totals") or {}
+        u_act = unified.get("activity") or {}
+        eff_win = unified.get("effective_window") or {}
+        own_label = _own_display_label(unified)
+        is_bounded = str(window.get("mode") or "all").lower() != "all"
+
+        lines: List[str] = [
+            f"## Unified Token Usage ({_md_escape(label)})",
+            "",
+            f"- **Combined Total Tokens**: **{int(u_totals.get('total_tokens') or 0):,}**",
+            f"- **Combined Estimated Cost (API-equiv.)**: {_format_unified_cost(u_totals, markdown=True)}",
+            f"- **Combined Sessions**: {int(u_totals.get('sessions') or 0):,} ({int(u_totals.get('calls') or 0):,} calls)",
+            f"- **Coverage**: {_md_escape('; '.join(_unified_coverage_notes(report, unified)))}",
+        ]
+        if is_bounded and eff_win.get("start_utc") and eff_win.get("end_utc_exclusive"):
+            lines.append(
+                f"- **Effective Window (15m UTC)**: {_md_code(eff_win['start_utc'], in_table=False)} to "
+                f"{_md_code(eff_win['end_utc_exclusive'], in_table=False)}"
+            )
+        u_act_line = _format_activity_line(u_act, markdown=True)
+        if u_act_line:
+            lines.append(f"- **Activity (UTC)**: {u_act_line}")
+
+        lines.extend(["", "### Breakdown by Source", "", "| Source | Tokens | Est. Cost | Sessions | Status |", "| --- | ---: | ---: | ---: | --- |"])
+        for src in unified.get("sources") or []:
+            dl = _md_escape(src.get("display_label") or src.get("harness_label") or src.get("harness") or "")
+            st_txt = _md_escape(_unified_source_status_text(src))
+            st_tot = src.get("totals")
+            if src.get("available") and isinstance(st_tot, Mapping):
+                lines.append(
+                    f"| {dl} | {int(st_tot.get('total_tokens') or 0):,} | "
+                    f"{_format_unified_cost(st_tot, markdown=True)} | "
+                    f"{int(st_tot.get('sessions') or 0):,} | {st_txt} |"
+                )
+            else:
+                lines.append(f"| {dl} | - | - | - | {st_txt} |")
+
+        if _show_weekly_section(report, unified):
+            lines.extend(["", "### Last 8 ISO Weeks (UTC)", "", "| Week | Range (UTC) | Tokens | Est. Cost | Active Days |", "| --- | --- | ---: | ---: | ---: |"])
+            for w in unified.get("weekly_series") or []:
+                wk = _md_escape(w.get("week") or "") + (" *" if w.get("partial") else "")
+                rng = _md_escape(f"{w.get('start_date', '')}..{w.get('end_date', '')}")
+                w_cost = _format_unified_cost(w, markdown=True)
+                lines.append(
+                    f"| {wk} | {rng} | {int(w.get('tokens') or 0):,} | {w_cost} | {int(w.get('active_days') or 0)} |"
+                )
+
+        sess_heading = f"### {_md_escape(own_label)} Top Sessions" + (" (exact window)" if is_bounded else "")
+        lines.extend(["", sess_heading, ""])
+        _append_leaderboard_markdown_table(lines, entries)
+        if models:
+            lines.extend(["", f"### {_md_escape(own_label)} Models Consumed", ""])
+            _append_markdown_model_table(lines, models, totals)
+        _append_markdown_quota(lines, report.get("quota"), heading="### Rolling Quota Remaining")
+        return "\n".join(lines)
+
+    lines = [
         f"## Token Usage Leaderboard ({_md_escape(label)})",
         "",
         f"- **Ranked By**: {_md_code(sort_by, in_table=False)} (Top {len(entries)} of {int(report.get('total_sessions') or 0):,} sessions)",
@@ -4711,6 +5068,8 @@ def format_leaderboard_markdown(report: Mapping[str, Any]) -> str:
         f"- **Estimated Cost (API-equiv.)**: {_format_cost_summary(totals, markdown=True)}",
         f"- **Total Model Calls**: {totals['calls']:,} ({totals['cache_hit_rate']:.1f}% cache hit)",
     ]
+    if report.get("index_refresh_pending"):
+        lines.append("- **Index Status**: local index refresh in progress (serving cached snapshot)")
     act_line = _format_activity_line(activity, markdown=True)
     if act_line:
         lines.append(f"- **Activity**: {act_line}")
@@ -4725,7 +5084,7 @@ def format_leaderboard_markdown(report: Mapping[str, Any]) -> str:
 
 
 def format_leaderboard_artifact(report: Mapping[str, Any]) -> str:
-    """Render a rich GitHub Flavored Markdown leaderboard dashboard for the Artifacts pane."""
+    """Render a rich GitHub Flavored Markdown leaderboard (or Unified) dashboard for the Artifacts pane."""
     window = report.get("window") or {}
     label = window.get("label") or "All Time"
     sort_by = report.get("sort_by") or "tokens"
@@ -4733,6 +5092,65 @@ def format_leaderboard_artifact(report: Mapping[str, Any]) -> str:
     models = report.get("combined_models") or []
     entries = report.get("leaderboard") or []
     activity = report.get("activity") or {}
+    unified = report.get("unified") if report.get("scope") == "unified" else None
+
+    if isinstance(unified, Mapping):
+        u_totals = unified.get("combined_totals") or {}
+        u_act = unified.get("activity") or {}
+        eff_win = unified.get("effective_window") or {}
+        own_label = _own_display_label(unified)
+        is_bounded = str(window.get("mode") or "all").lower() != "all"
+
+        lines: List[str] = [
+            f"# Unified Token Usage ({_md_escape(label)})",
+            "",
+            "| Metric | Value |",
+            "| --- | --- |",
+            f"| **Window** | {_md_escape(label)} |",
+            f"| **Combined Total Tokens** | **{int(u_totals.get('total_tokens') or 0):,}** |",
+            f"| **Combined Estimated Cost** | {_format_unified_cost(u_totals, markdown=True)} |",
+            f"| **Combined Sessions** | {int(u_totals.get('sessions') or 0):,} ({int(u_totals.get('calls') or 0):,} calls) |",
+            f"| **Coverage** | {_md_escape('; '.join(_unified_coverage_notes(report, unified)))} |",
+        ]
+        if is_bounded and eff_win.get("start_utc") and eff_win.get("end_utc_exclusive"):
+            lines.append(
+                f"| **Effective Window (15m UTC)** | {_md_code(eff_win['start_utc'])} to {_md_code(eff_win['end_utc_exclusive'])} |"
+            )
+        u_act_line = _format_activity_line(u_act, markdown=True)
+        if u_act_line:
+            lines.append(f"| **Activity (UTC)** | {u_act_line} |")
+
+        lines.extend(["", "## Breakdown by Source", "", "| Source | Tokens | Est. Cost | Sessions | Status |", "| --- | ---: | ---: | ---: | --- |"])
+        for src in unified.get("sources") or []:
+            dl = _md_escape(src.get("display_label") or src.get("harness_label") or src.get("harness") or "")
+            st_txt = _md_escape(_unified_source_status_text(src))
+            st_tot = src.get("totals")
+            if src.get("available") and isinstance(st_tot, Mapping):
+                lines.append(
+                    f"| {dl} | {int(st_tot.get('total_tokens') or 0):,} | "
+                    f"{_format_unified_cost(st_tot, markdown=True)} | "
+                    f"{int(st_tot.get('sessions') or 0):,} | {st_txt} |"
+                )
+            else:
+                lines.append(f"| {dl} | - | - | - | {st_txt} |")
+
+        if _show_weekly_section(report, unified):
+            lines.extend(["", "## Last 8 ISO Weeks (UTC)", "", "| Week | Range (UTC) | Tokens | Est. Cost | Active Days |", "| --- | --- | ---: | ---: | ---: |"])
+            for w in unified.get("weekly_series") or []:
+                wk = _md_escape(w.get("week") or "") + (" *" if w.get("partial") else "")
+                rng = _md_escape(f"{w.get('start_date', '')}..{w.get('end_date', '')}")
+                lines.append(
+                    f"| {wk} | {rng} | {int(w.get('tokens') or 0):,} | {_format_unified_cost(w, markdown=True)} | {int(w.get('active_days') or 0)} |"
+                )
+
+        sess_heading = f"## {_md_escape(own_label)} Top Sessions" + (" (exact window)" if is_bounded else "")
+        lines.extend(["", sess_heading, ""])
+        _append_leaderboard_markdown_table(lines, entries)
+        if models:
+            lines.extend(["", f"## {_md_escape(own_label)} Models Consumed", ""])
+            _append_markdown_model_table(lines, models, totals)
+        _append_artifact_quota(lines, report.get("quota"))
+        return "\n".join(lines)
 
     compact_breakdown = (
         f"in {format_compact_tokens(totals['input_tokens'])}"
@@ -4740,7 +5158,7 @@ def format_leaderboard_artifact(report: Mapping[str, Any]) -> str:
         f" · out {format_compact_tokens(totals['output_tokens'])}"
     )
 
-    lines: List[str] = [
+    lines = [
         f"# Token Usage Leaderboard ({_md_escape(label)})",
         "",
         "| Metric | Value |",
@@ -4754,6 +5172,8 @@ def format_leaderboard_artifact(report: Mapping[str, Any]) -> str:
     act_line = _format_activity_line(activity, markdown=True)
     if act_line:
         lines.append(f"| **Activity** | {act_line} |")
+    if report.get("index_refresh_pending"):
+        lines.append("| **Status** | Local history index refresh in progress; totals may update shortly |")
 
     lines.extend(["", "## Top Sessions", ""])
     _append_leaderboard_markdown_table(lines, entries)
@@ -4767,7 +5187,7 @@ def format_leaderboard_artifact(report: Mapping[str, Any]) -> str:
 
 
 def format_leaderboard_text(report: Mapping[str, Any]) -> str:
-    """Render a historical cross-session leaderboard as aligned plain text."""
+    """Render a historical cross-session (or Unified) leaderboard as aligned plain text."""
     window = report.get("window") or {}
     label = _strip_control_chars(window.get("label") or "All Time")
     sort_by = _strip_control_chars(report.get("sort_by") or "tokens")
@@ -4775,17 +5195,74 @@ def format_leaderboard_text(report: Mapping[str, Any]) -> str:
     models = report.get("combined_models") or []
     entries = report.get("leaderboard") or []
     activity = report.get("activity") or {}
+    unified = report.get("unified") if report.get("scope") == "unified" else None
 
-    lines: List[str] = [
-        f"Token Usage Leaderboard ({label})",
-        f"Ranked By       : {sort_by} (Top {len(entries)} of {int(report.get('total_sessions') or 0):,} sessions)",
-        f"Grand Total     : {totals['total_tokens']:,} tokens ({totals['calls']:,} calls)",
-        f"Estimated Cost  : {_format_cost_summary(totals, markdown=False)}",
-    ]
-    act_line = _format_activity_line(activity, markdown=False)
-    if act_line:
-        lines.append(f"Activity        : {act_line}")
-    lines.append("")
+    lines: List[str] = []
+    own_label = _own_display_label(unified) if isinstance(unified, Mapping) else "Antigravity"
+    is_bounded = str(window.get("mode") or "all").lower() != "all"
+
+    if isinstance(unified, Mapping):
+        u_totals = unified.get("combined_totals") or {}
+        u_act = unified.get("activity") or {}
+        eff_win = unified.get("effective_window") or {}
+        lines.extend([
+            f"Unified Token Usage ({label})",
+            f"Combined Total  : {int(u_totals.get('total_tokens') or 0):,} tokens ({int(u_totals.get('calls') or 0):,} calls, {int(u_totals.get('sessions') or 0):,} sessions)",
+            f"Estimated Cost  : {_format_unified_cost(u_totals, markdown=False)}",
+            f"Coverage        : {'; '.join(_unified_coverage_notes(report, unified))}",
+        ])
+        if is_bounded and eff_win.get("start_utc") and eff_win.get("end_utc_exclusive"):
+            lines.append(f"Effective (15m) : {eff_win['start_utc']} to {eff_win['end_utc_exclusive']}")
+        u_act_line = _format_activity_line(u_act, markdown=False)
+        if u_act_line:
+            lines.append(f"Activity (UTC)  : {u_act_line}")
+        lines.extend(["", "Breakdown by Source"])
+        s_headers = ["Source", "Tokens", "Est. Cost", "Sessions", "Status"]
+        s_rows: List[List[str]] = []
+        for src in unified.get("sources") or []:
+            dl = _strip_control_chars(src.get("display_label") or src.get("harness_label") or src.get("harness") or "")
+            st_txt = _strip_control_chars(_unified_source_status_text(src))
+            st_tot = src.get("totals")
+            if src.get("available") and isinstance(st_tot, Mapping):
+                s_rows.append([
+                    dl,
+                    f"{int(st_tot.get('total_tokens') or 0):,}",
+                    _format_unified_cost(st_tot, markdown=False),
+                    f"{int(st_tot.get('sessions') or 0):,}",
+                    st_txt,
+                ])
+            else:
+                s_rows.append([dl, "-", "-", "-", st_txt])
+        if s_rows:
+            sw = [max(len(s_headers[i]), *(len(r[i]) for r in s_rows)) for i in range(len(s_headers))]
+            lines.append("  ".join([s_headers[0].ljust(sw[0]), s_headers[1].rjust(sw[1]), s_headers[2].rjust(sw[2]), s_headers[3].rjust(sw[3]), s_headers[4].ljust(sw[4])]))
+            lines.append("  ".join("-" * w for w in sw))
+            for r in s_rows:
+                lines.append("  ".join([r[0].ljust(sw[0]), r[1].rjust(sw[1]), r[2].rjust(sw[2]), r[3].rjust(sw[3]), r[4].ljust(sw[4])]))
+
+        if _show_weekly_section(report, unified):
+            lines.extend(["", "Last 8 ISO Weeks (UTC)"])
+            for w in unified.get("weekly_series") or []:
+                wk = _strip_control_chars(w.get("week") or "") + ("*" if w.get("partial") else " ")
+                lines.append(
+                    f"  {wk} ({w.get('start_date', '')}..{w.get('end_date', '')}): "
+                    f"{int(w.get('tokens') or 0):>12,} tokens  {_format_unified_cost(w, markdown=False):>9}  "
+                    f"{int(w.get('active_days') or 0)}d"
+                )
+        lines.extend(["", f"{_strip_control_chars(own_label)} Top Sessions" + (" (exact window)" if is_bounded else "")])
+    else:
+        lines.extend([
+            f"Token Usage Leaderboard ({label})",
+            f"Ranked By       : {sort_by} (Top {len(entries)} of {int(report.get('total_sessions') or 0):,} sessions)",
+            f"Grand Total     : {totals['total_tokens']:,} tokens ({totals['calls']:,} calls)",
+            f"Estimated Cost  : {_format_cost_summary(totals, markdown=False)}",
+        ])
+        act_line = _format_activity_line(activity, markdown=False)
+        if act_line:
+            lines.append(f"Activity        : {act_line}")
+        if report.get("index_refresh_pending"):
+            lines.append("Status          : Local history index refresh in progress; totals may update shortly.")
+        lines.append("")
 
     if not entries:
         lines.append("No conversations with model usage found in this window.")
@@ -4835,7 +5312,8 @@ def format_leaderboard_text(report: Mapping[str, Any]) -> str:
             lines.append(_fmt_lb_row(r))
 
     if models:
-        lines.extend(["", "Combined Models Consumed"])
+        mod_hdr = f"{_strip_control_chars(own_label)} Models Consumed" if isinstance(unified, Mapping) else "Combined Models Consumed"
+        lines.extend(["", mod_hdr])
         _append_text_model_table(lines, models, totals)
     _append_text_quota(lines, report.get("quota"))
     return "\n".join(lines)
@@ -5172,7 +5650,7 @@ def pin_conversation(
             "Cross-session queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY "
             f"and {SESSION_ID_ENV_VARS[0]} is not set."
         )
-    if transcript_path:
+    if transcript_path is not None:
         raise ValueError("Explicit transcript_path is disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY.")
     if conversation_id and conversation_id.strip().lower() != pinned.lower():
         raise ValueError(
@@ -5304,6 +5782,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Show a ranked historical cross-session leaderboard (defaults to window 'all').",
     )
     parser.add_argument(
+        "--unified",
+        action="store_true",
+        help="Combine opted-in profiles and harnesses in --leaderboard mode (read-only).",
+    )
+    parser.add_argument(
         "--top",
         type=int,
         default=None,
@@ -5368,14 +5851,22 @@ def _is_within(path: str, root: str) -> bool:
 
 
 def _is_plugin_state(path: str, env: Optional[Mapping[str, str]] = None) -> bool:
-    """Return True for the preferences or update status file.
-
-    Environment overrides can place either one in the reports directory. The
-    file system may ignore case, so compare without it.
-    """
+    """Return True for preferences, host.json, history index, or update status files."""
     import self_update
 
-    for state in (preferences.get_preferences_path(env=env), self_update.status_path("agy", env)):
+    hc_env = preferences.host_config_env(env=env)
+    idx_path = history_index.get_index_db_path([], env=env)
+    state_dir = preferences.get_state_dir(env=env)
+    protected = (
+        preferences.get_preferences_path(env=env),
+        preferences.get_host_config_path(env=env),
+        idx_path,
+        Path(f"{idx_path}-wal"),
+        Path(f"{idx_path}-shm"),
+        state_dir / "history_index.sqlite3",
+        self_update.status_path("agy", hc_env),
+    )
+    for state in protected:
         if os.path.realpath(state).casefold() == path.casefold():
             return True
         try:
@@ -5532,15 +6023,33 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps(prefs, indent=2))
         else:
             print(f"Preferences file        : {prefs['prefs_path']}")
+            print(f"State directory         : {prefs['state_dir']} (default_profile={prefs['is_default_profile']})")
             print(f"show_sidebar_entrypoint : {prefs['show_sidebar_entrypoint']}")
             print(f"precision_speed_hooks   : {prefs['precision_speed_hooks']}")
             print(f"agy_statusline          : {prefs['agy_statusline']}")
+            print(f"unified_rollup          : {prefs['unified_rollup']}")
+            if prefs.get("profile_label"):
+                print(f"profile_label           : {_strip_control_chars(prefs['profile_label'])}")
+            print(f"rollup_dir              : {prefs.get('rollup_dir') or '(unavailable)'}")
+            if prefs.get("unified_rollup_disabled_by_env"):
+                print("unified_rollup env      : disabled by TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP")
             print(f"prompt_excerpt_policy   : {json.dumps(prefs['prompt_excerpt_policy'])}")
+            if prefs.get("prefs_warning"):
+                print(f"prefs warning           : {_strip_control_chars(prefs['prefs_warning'])}")
+            hc = prefs.get("host_config") or {}
+            print(f"host.json               : {hc.get('path')} (exists={hc.get('exists')})")
+            if hc.get("overrides"):
+                print(f"host.json overrides     : {json.dumps(hc['overrides'])}")
+            if hc.get("warning"):
+                print(f"host.json warning       : {_strip_control_chars(hc['warning'])}")
             print(f"hooks.json              : {prefs['hooks_path']} (enabled={prefs['hooks_enabled_on_disk']}, writable={prefs['hooks_writable']})")
             print(
                 f"agy settings.json       : {prefs['statusline_settings_path']} "
                 f"(enabled={prefs['statusline_enabled_on_disk']}, writable={prefs['statusline_writable']})"
             )
+            admin_cmds = prefs.get("admin_commands") or {}
+            if admin_cmds.get("wizard"):
+                print(f"Admin wizard            : {admin_cmds['wizard']}")
             if prefs.get("env_overrides"):
                 print(f"env overrides           : {prefs['env_overrides']}")
         return 0
@@ -5553,6 +6062,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     leaderboard_mode = bool(args.leaderboard or args.top is not None)
+    if args.unified and not leaderboard_mode:
+        print("Error: --unified can only be used with --leaderboard.", file=sys.stderr)
+        return 2
+    if args.unified and args.format == "statusline":
+        print("Error: --unified cannot be combined with --format statusline.", file=sys.stderr)
+        return 2
+    if args.unified and (args.app_data_dir is not None or args.pricing_file is not None or args.no_subagents):
+        print(
+            "Error: --unified cannot be combined with --app-data-dir, --pricing-file, or --no-subagents.",
+            file=sys.stderr,
+        )
+        return 2
     try:
         if leaderboard_mode:
             check_leaderboard_allowed()
@@ -5641,11 +6162,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 include_quota=include_quota,
                 pricing_file=args.pricing_file,
                 use_cache=not args.no_cache,
+                scope="unified" if args.unified else "harness",
+                allow_export=False,
             )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
-        except OSError as exc:
+        except (OSError, sqlite3.Error) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
@@ -5695,7 +6218,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
-        except OSError as exc:
+        except (OSError, sqlite3.Error) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
