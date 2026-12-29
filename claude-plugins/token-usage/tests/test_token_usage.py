@@ -2262,7 +2262,12 @@ class TestUnifiedRollupAdminAndProfileIsolationClaude(unittest.TestCase):
             md = token_usage.format_leaderboard_markdown(rep)
             self.assertIn("Unified Token Usage", md)
             self.assertIn("Claude Code (Work)", md)
-            self.assertIn("\\$", md)
+            self.assertIn("`$", md)
+            self.assertNotIn("\\$", md)
+            self.assertEqual(token_usage.format_cost_usd(0.085, escape_dollar=True), "`$0.085`")
+            self.assertEqual(token_usage.format_cost_usd(0.00005, escape_dollar=True), "`<$0.0001`")
+            self.assertEqual(token_usage.format_cost_usd(1.25, partial=True, escape_dollar=True), "`$1.25+`")
+            self.assertEqual(token_usage.format_cost_usd(None, escape_dollar=True), "-")
 
     def test_scoped_mark_duplicates_missing_cost_retention_and_memory_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

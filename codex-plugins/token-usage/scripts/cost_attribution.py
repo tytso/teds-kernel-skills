@@ -344,18 +344,26 @@ def _fmt_duration(seconds: float) -> str:
 
 
 def format_cost(value: Any, escape_dollar: bool = False) -> str:
-    """Format USD the way the reports' compact cost columns do."""
+    """Format USD the way the reports' compact cost columns do.
+
+    When ``escape_dollar`` is true, wrap the formatted amount in a Markdown
+    inline code span (e.g. `` `$0.085` ``) rather than backslash-escaping ``$``.
+    Code spans suppress KaTeX/LaTeX inline math parsing in web and desktop
+    renderers while avoiding literal ``\\$`` backslashes in TUI renderers that
+    do not unescape CommonMark backslash escapes.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
         return "-"
     val = max(0.0, float(value))
-    sym = r"\$" if escape_dollar else "$"
     if val == 0.0:
-        return f"{sym}0.00"
-    if val < 0.001:
-        return f"<{sym}0.001"
-    if val < 0.9995:
-        return f"{sym}{val:.3f}"
-    return f"{sym}{val:,.2f}"
+        formatted = "$0.00"
+    elif val < 0.001:
+        formatted = "<$0.001"
+    elif val < 0.9995:
+        formatted = f"${val:.3f}"
+    else:
+        formatted = f"${val:,.2f}"
+    return f"`{formatted}`" if escape_dollar else formatted
 
 
 class _Bucket:
@@ -1166,7 +1174,7 @@ def format_markdown(
                 )
         lines += ["", f"_{_METHOD_NOTE}_"]
         if breakdown.get("unpriced_calls"):
-            lines.append(f"_{breakdown['unpriced_calls']} unpriced call(s) are counted at \\$0._")
+            lines.append(f"_{breakdown['unpriced_calls']} unpriced call(s) are counted at `$0`._")
     lines.append(f"_{_UNTRUSTED_DATA_NOTE}_")
     return lines
 

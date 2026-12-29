@@ -91,11 +91,15 @@ single-file vanilla HTML/CSS/JS panel.
   new input or large context. Hints are short: a file basename, the first word
   of a command, a URL hostname, an MCP server name, or a safe subagent role
   identifier.
-- **Pricing**: Prices each response with `scripts/model_catalog.json`, reports
-  savings from cached input, and marks partial totals with `+` when a model is
-  unpriced (unknown models are never given placeholder prices). Cache writes
-  default to the input rate. Priority / fast service tiers are priced at
-  standard rates.
+- **Pricing & KaTeX safety**: Prices each response with
+  `scripts/model_catalog.json`, reports savings from cached input, and marks
+  partial totals with `+` when a model is unpriced (unknown models are never
+  given placeholder prices). Cache writes default to the input rate. Priority /
+  fast service tiers are priced at standard rates. In Markdown output,
+  formatted dollar amounts are wrapped in inline code spans (e.g.
+  `` `$0.085` ``) instead of backslash-escaped `\$`, suppressing KaTeX math
+  parsing in web/desktop renderers without showing a literal backslash in
+  terminal UIs.
 - **Context window**: Reports the context used by the latest response against
   the model's usable window, both as Codex records them, with a `>= 80%`
   warning. `TOKEN_USAGE_MODEL_CONTEXT_LIMITS` applies only to rollouts that do

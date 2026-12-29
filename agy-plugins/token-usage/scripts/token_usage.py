@@ -3641,32 +3641,41 @@ def format_cost_usd(
     escape_dollar: bool = False,
     unknown: str = "-",
 ) -> str:
-    """Format a USD cost value cleanly, optionally escaping '$' for KaTeX safety."""
+    """Format a USD cost value cleanly.
+
+    When ``escape_dollar`` is true, wrap the formatted amount in a Markdown
+    inline code span (e.g. `` `$0.085` ``) rather than backslash-escaping ``$``.
+    Code spans suppress KaTeX/LaTeX inline math parsing in web and desktop
+    renderers while avoiding literal ``\\$`` backslashes in TUI renderers that
+    do not unescape CommonMark backslash escapes.
+    """
     if cost_usd is None or isinstance(cost_usd, bool) or not isinstance(cost_usd, (int, float)):
         return unknown
     val = float(cost_usd)
     if not math.isfinite(val):
         return unknown
     val = max(0.0, val)
-    sym = r"\$" if escape_dollar else "$"
     suffix = "+" if partial else ""
     if compact:
         if val == 0.0:
-            return f"{sym}0.00{suffix}"
-        if val < 0.001:
-            return f"<{sym}0.001{suffix}"
-        if val < 0.9995:
-            return f"{sym}{val:.3f}{suffix}"
-        return f"{sym}{val:,.2f}{suffix}"
-    if val == 0.0:
-        return f"{sym}0.00{suffix}"
-    if val < 0.0001:
-        return f"<{sym}0.0001{suffix}"
-    if val < 0.00995:
-        return f"{sym}{val:.4f}{suffix}"
-    if val < 0.9995:
-        return f"{sym}{val:.3f}{suffix}"
-    return f"{sym}{val:,.2f}{suffix}"
+            formatted = f"$0.00{suffix}"
+        elif val < 0.001:
+            formatted = f"<$0.001{suffix}"
+        elif val < 0.9995:
+            formatted = f"${val:.3f}{suffix}"
+        else:
+            formatted = f"${val:,.2f}{suffix}"
+    elif val == 0.0:
+        formatted = f"$0.00{suffix}"
+    elif val < 0.0001:
+        formatted = f"<$0.0001{suffix}"
+    elif val < 0.00995:
+        formatted = f"${val:.4f}{suffix}"
+    elif val < 0.9995:
+        formatted = f"${val:.3f}{suffix}"
+    else:
+        formatted = f"${val:,.2f}{suffix}"
+    return f"`{formatted}`" if escape_dollar else formatted
 
 
 def _format_cost_summary(

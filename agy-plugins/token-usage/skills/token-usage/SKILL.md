@@ -163,8 +163,9 @@ the **Artifacts** side pane.
 3. **Chat response**:
    - **If `token_usage.md` was written**: Reply concisely with a 1-line
      headline containing the exact grand total tokens, estimated API-equivalent
-     cost (escaping literal `$` as `\$` for KaTeX safety in chat, e.g.
-     `Est. Cost: \$0.45`, or `N/A` if unpriced), generation speed when available
+     cost (wrapping dollar amounts in inline code spans for portable KaTeX and
+     TUI rendering, e.g. ``Est. Cost: `$0.45` ``, or `N/A` if unpriced),
+     generation speed when available
      (e.g. `Speed: 94.2 tok/s`), models consumed, current context window size
      (and model maximum context size / `% used` when available), and primary
      5-hour / weekly quota remaining (or top session for leaderboards), plus a

@@ -1882,10 +1882,17 @@ class TestUnifiedRollupAdminAndProfileIsolationCodex(unittest.TestCase):
         self.assertEqual(lb_obj["scope"], "unified")
         self.assertIsNotNone(lb_obj["unified"])
 
-        # Unified-first markdown + KaTeX \$ escaping.
+        # Unified-first markdown: untrusted title $ is still escaped, formatted costs use code spans.
         md = token_usage.format_leaderboard_markdown(lb_obj)
         self.assertIn("## Unified Token Usage", md)
-        self.assertIn("\\$", md)
+        self.assertIn("Check \\$50 cost", md)
+        self.assertIn("`$0.056`", md)
+        self.assertIn("**`$0.056`**", md)
+        self.assertNotIn("\\$0.056", md)
+        self.assertEqual(token_usage.format_cost_usd(0.085, escape_dollar=True), "`$0.085`")
+        self.assertEqual(token_usage.format_cost_usd(0.00005, escape_dollar=True), "`<$0.0001`")
+        self.assertEqual(token_usage.format_cost_usd(1.25, partial=True, escape_dollar=True), "`$1.25+`")
+        self.assertEqual(token_usage.format_cost_usd(None, escape_dollar=True), "-")
 
         # Hardened format_html escaping.
         html = token_usage.format_html({"evil": "</script><!-- -->\u2028\u2029"})

@@ -111,7 +111,10 @@ packages required).
   without cache write rates uses Claude's standard multipliers (1.25x input for
   5-minute writes, 2x for 1-hour writes). Unknown/unpriced models are never
   assigned placeholder rates; partial cost totals are suffixed with `+`.
-- **KaTeX safety**: In Markdown output, literal `$` is escaped as `\$`.
+- **KaTeX safety**: In Markdown output, formatted dollar amounts are wrapped in
+  inline code spans (e.g. `` `$0.085` ``) instead of backslash-escaped `\$`,
+  suppressing KaTeX math parsing in web/desktop renderers without showing a
+  literal backslash in terminal UIs.
 - **Context window limit resolution**: Resolved in precedence order from
   `--max-context-tokens`, live status line input,
   `TOKEN_USAGE_MODEL_CONTEXT_LIMITS`, or the built-in model table. Renders a

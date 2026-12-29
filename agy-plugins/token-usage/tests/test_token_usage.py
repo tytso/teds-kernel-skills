@@ -2788,14 +2788,19 @@ class TestUnifiedRollupAdminAndProfileIsolationAgy(unittest.TestCase):
                 self.assertEqual(token_usage_admin.main(["export-rollup"], env=env), 0)
             self.assertEqual(len(list(rollups.glob("*.sqlite3"))), 1)
 
-            # Read-only CLI --leaderboard --unified works and escapes KaTeX $ in Markdown.
+            # Read-only CLI --leaderboard --unified works and wraps costs in code spans (no \$).
             md_buf = io.StringIO()
             with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch("sys.stdout", md_buf):
                 self.assertEqual(token_usage.main(["--leaderboard", "--unified", "--format", "markdown", "--no-quota"]), 0)
             md_out = md_buf.getvalue()
             self.assertIn("Unified Token Usage", md_out)
             self.assertIn("Antigravity (Work)", md_out)
-            self.assertIn("\\$", md_out)
+            self.assertIn("`$", md_out)
+            self.assertNotIn("\\$", md_out)
+            self.assertEqual(token_usage.format_cost_usd(0.085, escape_dollar=True), "`$0.085`")
+            self.assertEqual(token_usage.format_cost_usd(0.00005, escape_dollar=True), "`<$0.0001`")
+            self.assertEqual(token_usage.format_cost_usd(1.25, partial=True, escape_dollar=True), "`$1.25+`")
+            self.assertEqual(token_usage.format_cost_usd(None, escape_dollar=True), "-")
 
             # Interactive wizard stdin simulation: actions 1, 2, 3 (invalid choice), 4 (set+clear), 0 (quit), and EOFError (V-M25).
             wiz_out = io.StringIO()

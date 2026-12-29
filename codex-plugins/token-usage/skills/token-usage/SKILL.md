@@ -60,8 +60,9 @@ you need it.
      speed when measured (e.g. `Speed: 94.2 tok/s`), models consumed, context
      window used / maximum, and 5-hour / weekly limits remaining.
 
-   Escape each literal dollar sign in your reply with a backslash so that costs
-   are not rendered as math.
+   Wrap dollar amounts in inline code spans (e.g. `` `$0.45` ``) so costs are
+   never parsed as math in web/desktop renderers and never show a literal
+   backslash in terminal UIs.
 
 ## Cost breakdown (`breakdown`)
 

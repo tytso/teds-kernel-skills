@@ -111,7 +111,10 @@ packages required).
   own transcripts, and `CHECKPOINT` compaction steps reset the context ledger.
 - **Pricing & KaTeX safety**: Unknown/unpriced models are never assigned
   placeholder rates; partial cost totals are suffixed with `+`. In Markdown and
-  Artifacts output, literal `$` is escaped as `\$` for KaTeX safety.
+  Artifacts output, formatted dollar amounts are wrapped in inline code spans
+  (e.g. `` `$0.085` ``) instead of backslash-escaped `\$`, which suppresses
+  KaTeX math parsing in web/desktop renderers without showing a literal
+  backslash in terminal UIs.
 - **Context window limit resolution**: Resolved in precedence order from
   `--max-context-tokens`, live `statusLine` stdin telemetry,
   `TOKEN_USAGE_MODEL_CONTEXT_LIMITS`, or the built-in model catalog. Renders a

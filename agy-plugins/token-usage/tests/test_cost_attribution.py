@@ -493,6 +493,25 @@ class TestHints(unittest.TestCase):
         self.assertNotIn("\x1b", raw_text)
         self.assertIn("[⚡1]", raw_text)
 
+    def test_markdown_costs_use_code_spans_not_backslash_escapes(self) -> None:
+        self.assertEqual(ca.format_cost(0.0, escape_dollar=True), "`$0.00`")
+        self.assertEqual(ca.format_cost(0.0002, escape_dollar=True), "`<$0.001`")
+        self.assertEqual(ca.format_cost(0.085, escape_dollar=True), "`$0.085`")
+        self.assertEqual(ca.format_cost(12.5, escape_dollar=True), "`$12.50`")
+        self.assertEqual(ca.format_cost(None, escape_dollar=True), "-")
+        self.assertEqual(ca.format_cost(0.085, escape_dollar=False), "$0.085")
+
+        rows = steady(2)
+        unpriced = row(30, write=100)
+        for k in ("input_cost_usd", "cache_write_cost_usd", "cache_read_cost_usd", "output_cost_usd", "cost_usd"):
+            unpriced[k] = None
+        rows.append(unpriced)
+        bd = ca.build_breakdown(rows)
+        md = "\n".join(ca.format_markdown(bd))
+        self.assertIn("`$", md)
+        self.assertIn("counted at `$0`._", md)
+        self.assertNotIn("\\$", md)
+
     def test_summary(self) -> None:
         rows = steady(6)
         rows.append(row(70, read=21_400, write=200, out=8000))
