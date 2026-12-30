@@ -248,7 +248,7 @@ server will never see it.
    Claude would also apply to Antigravity and could break its separate profiles.
    Put such rules in each variant's `preferences.py`, which is allowed to differ.
 3. **Don't treat the Claude or Codex index as a cache.**
-4. **Aligned doesn't mean identical.** `AGENTS.md` asks for a change to be made in
+4. **Aligned doesn't mean identical.** [common-plugins/AGENTS.md](AGENTS.md) asks for a change to be made in
    all three variants, adapted to each. When a harness is left out because it
    works differently, say why in the commit message.
 
