@@ -3516,23 +3516,6 @@ def analyze_conversation(
         collect_events=include_breakdown or full_breakdown,
         include_prompt_previews=want_previews,
     )
-    breakdown_extra: Dict[str, Any] = {}
-    if full_breakdown:
-        breakdown = _build_breakdown(
-            main.pop("breakdown_rows", None) or [],
-            breakdown_top,
-            include_prompt_previews=want_previews,
-            summary_only=False,
-        )
-        breakdown_extra["breakdown_summary"] = cost_attribution.summary(breakdown)
-        breakdown_extra["breakdown"] = breakdown
-    elif include_breakdown:
-        breakdown_extra["breakdown_summary"] = _build_breakdown(
-            main.pop("breakdown_rows", None) or [],
-            breakdown_top,
-            summary_only=True,
-        )
-
     all_model_lists = [main["models"]] + [s["models"] for s in main["subagents"]]
     combined_models, combined_totals = _aggregate_models(all_model_lists)
     main_speed = main.get("speed") or {}
@@ -3563,6 +3546,31 @@ def analyze_conversation(
         source=max_ctx_source,
         runtime_used_percent=runtime_used_percent,
     )
+
+    breakdown_extra: Dict[str, Any] = {}
+    if full_breakdown:
+        rows = main.pop("breakdown_rows", None) or []
+        _attach_row_context_limits(
+            rows,
+            {"latest_model": main["latest_model"], "max_context_tokens": ctx_info["max_tokens"]},
+            override_max_tokens=max_context_tokens,
+            env=env,
+            pricing_catalog=pricing_catalog,
+        )
+        breakdown = _build_breakdown(
+            rows,
+            breakdown_top,
+            include_prompt_previews=want_previews,
+            summary_only=False,
+        )
+        breakdown_extra["breakdown_summary"] = cost_attribution.summary(breakdown)
+        breakdown_extra["breakdown"] = breakdown
+    elif include_breakdown:
+        breakdown_extra["breakdown_summary"] = _build_breakdown(
+            main.pop("breakdown_rows", None) or [],
+            breakdown_top,
+            summary_only=True,
+        )
 
     if quota_data is not None:
         resolved_quota: Optional[Dict[str, Any]] = quota_data
@@ -3604,6 +3612,34 @@ def analyze_conversation(
 DEFAULT_BREAKDOWN_SPIKES = 5
 DEFAULT_BREAKDOWN_TURNS = 10
 MAX_BREAKDOWN_TOP = 50
+
+
+def _attach_row_context_limits(
+    rows: List[Dict[str, Any]],
+    report: Mapping[str, Any],
+    *,
+    override_max_tokens: Optional[int] = None,
+    env: Optional[Mapping[str, str]] = None,
+    pricing_catalog: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Set each breakdown row's max_context_tokens from its own model.
+
+    The session's resolved limit may come from the running harness, which
+    knows better than the catalog, but it describes only the latest model.
+    """
+    limits: Dict[Any, Optional[int]] = {}
+    if report.get("latest_model"):
+        limits[report["latest_model"]] = report.get("max_context_tokens")
+    for row in rows:
+        model = row.get("model")
+        if model not in limits:
+            limits[model] = resolve_model_max_context(
+                model,
+                override_max_tokens=override_max_tokens,
+                env=env,
+                pricing_catalog=pricing_catalog,
+            )[0]
+        row["max_context_tokens"] = limits[model]
 
 
 def _build_breakdown(

@@ -25,6 +25,9 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
   which turns were the most expensive, for the current conversation or any
   conversation on the leaderboard. Open it from the **Breakdown** tab or by asking in chat. The per-tool split is an estimate:
   tool results are sized from their text.
+  In the panel, hover over a bar in the **Cost per Call** chart to see its
+  turn and tokens, or click it for that call's cost, context use, speed,
+  cache hit rate and top tools.
 - **Context window usage**: Track your current conversation's context window
   size against the active model's maximum capacity with a visual fill bar, plus
   a warning at 80% or higher so you know when to run `/compact`.

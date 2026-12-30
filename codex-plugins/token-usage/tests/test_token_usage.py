@@ -723,6 +723,17 @@ class TestCostBreakdown(CodexHomeCase):
         self.assertAlmostEqual(bd["attributed_cost_usd"], bd["total_cost_usd"], places=5)
         shell = next(b for b in bd["buckets"] if b["name"] == "shell")
         self.assertEqual(shell["result_tokens"], 10000)
+        # Every call carries what the panel's per-call statistics need.
+        points = bd["series"]
+        self.assertEqual(
+            sum(p["in"] + p["cr"] + p["cw"] + p["o"] for p in points), report["combined_totals"]["total_tokens"]
+        )
+        self.assertEqual(sum("v" in p for p in points), report["speed"]["measured_calls"])
+        self.assertGreater(report["speed"]["measured_calls"], 0)
+        self.assertEqual(
+            bd["series_models"][points[-1]["m"]],
+            {"model": report["latest_model"], "max_context_tokens": report["max_context_tokens"]},
+        )
         self.assertIn("Where the cost went", token_usage.format_markdown(report))
         res = self._call(mcp_server.BREAKDOWN_TOOL_NAME, {"conversation_id": PARENT, "format": "text"})
         self.assertFalse(res["isError"], res)
@@ -993,8 +1004,9 @@ function makeElement(tag, id) {
     getAttribute(k) { return this.attrs[k] !== undefined ? this.attrs[k] : null; },
     addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
     click() { (this.listeners.click || []).forEach(fn => fn({ preventDefault() {} })); },
-    dispatch(ev) { (this.listeners[ev] || []).forEach(fn => fn({ preventDefault() {} })); },
-    getBoundingClientRect() { return { width: 640, height: 480 }; },
+    dispatch(ev, props) { (this.listeners[ev] || []).forEach(fn => fn(Object.assign({ preventDefault() {} }, props))); },
+    focus() { makeElement.focused = this; },
+    getBoundingClientRect() { return { left: 0, width: 640, height: 480 }; },
   };
   return el;
 }
@@ -1034,6 +1046,7 @@ function bootPanel(opts = {}) {
   const doc = {
     hidden: false,
     visibilityState: 'visible',
+    get activeElement() { return makeElement.focused || null; },
     documentElement: makeElement('html'),
     body: makeElement('body'),
     getElementById(id) { return byId[id] || null; },
@@ -1070,7 +1083,7 @@ function bootPanel(opts = {}) {
   function toolCalls() {
     return sent.filter(m => m.method === 'tools/call');
   }
-  return { win, byId, sent, timers, fromHost, replyTo, toolCalls };
+  return { win, doc, byId, sent, timers, fromHost, replyTo, toolCalls };
 }
 
 function makeSessionReport(cid, cost, subagents = true) {
@@ -1200,6 +1213,127 @@ async function flush() {
   const snap = bootPanel({ snapshot: makeBreakdownReport('cid-snap', 0.33, true, false) });
   assert.strictEqual(snap.sent.length, 0);
   assert(findText(snap.byId.content).includes('Turn 1'));
+
+  // Cost per Call: hovering names the call, and clicking opens and closes its statistics.
+  const findByClass = (node, cls) => {
+    if (node && [node.className, (node.attrs || {}).class].some(c => String(c || '').split(' ').includes(cls))) return node;
+    for (const ch of (node && node.children) || []) { const hit = findByClass(ch, cls); if (hit) return hit; }
+    return null;
+  };
+  const makeCallsReport = (cid, count, excerpts) => {
+    const report = makeBreakdownReport(cid, 0.10, true, excerpts);
+    Object.assign(report.breakdown, {
+      calls: count,
+      spikes: [{ cause: 'Cache miss', cost_usd: 0.05, baseline_usd: 0.01, when: '2026-12-01T10:00:01Z' }],
+      series_models: [{ model: 'model-x', max_context_tokens: 10000 }],
+      series_tools: ['Bash', 'Read'],
+      series: Array.from({ length: count }, (_, i) => ({
+        i, t: new Date(Date.UTC(2026, 11, 1, 10, 0, i)).toISOString(), c: 0.01, a: null, s: i === 1 ? 0 : null,
+        n: 1 + Math.floor(i / 2), m: 0, in: 100 + i, cr: 300, cw: 50, o: 40, v: 12.5, k: [1, 0],
+      })),
+    });
+    if (excerpts) report.breakdown.turn_prompts = { 1: 'Secret <b>prompt</b>' };
+    return report;
+  };
+  const cp = bootPanel();
+  cp.replyTo(cp.sent.find(m => m.method === 'ui/initialize'), { hostCapabilities: {}, hostContext: {} });
+  await flush();
+  const show = report => cp.fromHost({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: report } });
+  const part = cls => findByClass(cp.byId.content, cls);
+  // The mock chart is 640px wide and starts at 0.
+  const over = (i, count) => ({ clientX: (i + 0.5) * 640 / count });
+  const boxText = () => part('bd-call-box') ? findText(part('bd-call-box')) : '';
+
+  show(makeCallsReport('cid-C', 4, false));
+  assert.strictEqual(part('bd-chart').style.minWidth, '48px');
+  assert.strictEqual(part('bd-tip').hidden, true);
+  part('bd-chart').dispatch('mousemove', over(2, 4));
+  assert.strictEqual(part('bd-tip').hidden, false);
+  assert(findText(part('bd-tip')).includes('Turn 2'));
+  assert(findText(part('bd-tip')).includes('492 tokens'), findText(part('bd-tip')));
+  part('bd-chart').dispatch('mouseleave');
+  assert.strictEqual(part('bd-tip').hidden, true);
+
+  part('bd-chart').dispatch('click', over(1, 4));
+  for (const want of ['Turn 1', 'call 2 of 2', 'model-x', 'Cache miss', '491', '$0.010', '4.9% of 10,000', '12.5 tok/s', '74.8%', 'Share', '10%', 'Top tools: Read, Bash']) {
+    assert(boxText().includes(want), want + ' not in ' + boxText());
+  }
+  // The call's spike and turn are pointed out in the tables; turn 2 has no row there.
+  const marked = node => (node.classList && node.classList.contains('bd-selected') ? [findText(node)] : [])
+    .concat(...(node.children || []).map(marked));
+  assert.strictEqual(marked(cp.byId.content).length, 2);
+  assert(marked(cp.byId.content)[0].includes('Cache miss') && marked(cp.byId.content)[1].includes('Turn 1'));
+  part('bd-chart').dispatch('click', over(3, 4));
+  assert(boxText().includes('Turn 2') && !boxText().includes('Cache miss'));
+  assert.strictEqual(marked(cp.byId.content).length, 0);
+  part('bd-chart').dispatch('click', over(3, 4));
+  assert.strictEqual(boxText(), '');
+  part('bd-chart').dispatch('click', over(0, 4));
+  part('bd-call-close').dispatch('click', { detail: 1 });
+  assert.strictEqual(boxText(), '');
+
+  // Keyboard: Enter opens, a refresh keeps the box and the focus, Escape closes.
+  part('bd-chart').focus();
+  part('bd-chart').dispatch('keydown', { key: 'Home' });
+  part('bd-chart').dispatch('keydown', { key: 'ArrowRight' });
+  part('bd-chart').dispatch('keydown', { key: 'Enter' });
+  assert(boxText().includes('call 2 of 2'));
+  const oldChart = part('bd-chart');
+  show(makeCallsReport('cid-C', 6, false));
+  assert.notStrictEqual(part('bd-chart'), oldChart);
+  assert(boxText().includes('call 2 of 2'));
+  assert.strictEqual(cp.doc.activeElement, part('bd-chart'));
+  assert.strictEqual(part('bd-chart').attrs['aria-valuenow'], '2');
+  part('bd-chart').dispatch('keydown', { key: 'Escape' });
+  assert.strictEqual(boxText(), '');
+
+  // The tooltip is redrawn only for another bar, or once the chart has scrolled.
+  part('bd-chart').dispatch('mousemove', over(2, 6));
+  part('bd-tip').style.left = 'kept';
+  part('bd-chart').dispatch('mousemove', over(2, 6));
+  assert.strictEqual(part('bd-tip').style.left, 'kept');
+  part('bd-chart-scroll').dispatch('scroll');
+  part('bd-chart').dispatch('mousemove', over(2, 6));
+  assert.notStrictEqual(part('bd-tip').style.left, 'kept');
+
+  // A refresh keeps the box on the same one of two like calls, even as its output grows.
+  const twins = makeCallsReport('cid-C', 4, false);
+  twins.breakdown.series[1] = Object.assign({}, twins.breakdown.series[0], { i: 1 });
+  show(twins);
+  part('bd-chart').dispatch('click', over(0, 4));
+  assert(boxText().includes('call 1 of 2'));
+  const grown = JSON.parse(JSON.stringify(twins));
+  Object.assign(grown.breakdown.series[0], { o: 90, c: 0.02 });
+  show(grown);
+  assert(boxText().includes('call 1 of 2') && boxText().includes('$0.020'), boxText());
+
+  // Calls are not counted for a turn that lost some of them to the series limit.
+  Object.assign(grown.breakdown, { series_truncated: true, series_cut_turns: [2] });
+  show(grown);
+  assert(boxText().includes('call 1 of 2'));
+  part('bd-chart').dispatch('click', over(2, 4));
+  assert(boxText().includes('Turn 2') && !boxText().includes('call 1 of'), boxText());
+  part('bd-chart').dispatch('click', over(2, 4));
+
+  // Another session starts with the box closed. Excerpts name the turn, as plain text.
+  part('bd-chart').dispatch('click', over(0, 6));
+  show(makeCallsReport('cid-D', 1000, true));
+  assert.strictEqual(boxText(), '');
+  assert.strictEqual(part('bd-chart').style.minWidth, '12000px');
+  part('bd-chart').dispatch('mousemove', over(0, 1000));
+  assert(findText(part('bd-tip')).includes('Turn 1: Secret <b>prompt</b>'));
+
+  // Calls that are unpriced or untimed say so, and older reports still render.
+  const partial = makeCallsReport('cid-E', 2, false);
+  delete partial.breakdown.series[0].v;
+  delete partial.breakdown.series[0].k;
+  partial.breakdown.series[0].u = 1;
+  partial.breakdown.series[1] = { i: 1, t: '2026-12-01T10:00:01Z', c: 0.01, a: null, s: null };
+  show(partial);
+  part('bd-chart').dispatch('click', over(0, 2));
+  assert(boxText().includes('unpriced model') && boxText().includes('not measured') && boxText().includes('Top tools: -'));
+  part('bd-chart').dispatch('click', over(1, 2));
+  assert(boxText().includes('Call 2') && boxText().includes('not recorded') && !boxText().includes('NaN'));
 
   // Unified always counts subagents. So does a session opened from it, and then the user's choice returns.
   const last = panel => { const c = panel.toolCalls(); return c[c.length - 1]; };

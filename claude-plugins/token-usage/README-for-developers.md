@@ -171,6 +171,11 @@ The panel calls the latter whenever ⚙ Preferences is open.
   and turns; default 5 spikes, 10 turns) and `format` (`"markdown"` |
   `"artifact"` | `"text"` | `"json"`). The JSON report's `breakdown` holds
   `buckets`, `spikes`, `turns` and a per-call `series` (capped at 2000 points).
+  Each `series` point has the call's turn, tokens, cost and speed under short
+  keys, which `_build_detailed_turns_and_series` in `cost_attribution.py`
+  documents; `series_models` holds each model's name and context window size,
+  `series_tools` the tool names, and `series_cut_turns` the turns that lost
+  calls to the cap.
 
 - **`get_token_usage_leaderboard`**
   - `window` *(string, default `"all"`)*: `"all"`, `"<N>d"` (`"7d"`, `"30d"`),

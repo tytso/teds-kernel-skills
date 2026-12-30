@@ -33,6 +33,8 @@ plus:
                   left as it was)
   reset_context   True when the context was compacted before this call
   cache_ttl_seconds  prompt cache lifetime of what this call wrote (optional)
+  tps             measured output tokens per second (optional)
+  max_context_tokens  context window size of the call's model (optional)
 
 How a call's cost is attributed (every dollar lands in exactly one bucket, so
 the buckets add up to the session cost):
@@ -414,14 +416,35 @@ def _assign_turn(
     return turn if turn is not None else turn_starts[0][1]
 
 
+def _top_tools(share: Mapping[str, float]) -> List[str]:
+    """Return the tools that account for most of a cost, costliest first."""
+    return sorted((n for n in share if n not in _SPECIAL_KINDS), key=lambda n: -share[n])[:3]
+
+
 def _build_detailed_turns_and_series(
     calls_out: List[Dict[str, Any]],
     *,
     total_cost: float,
     top_turns: int,
     include_prompt_previews: bool,
-) -> Tuple[List[Dict[str, Any]], int, List[Dict[str, Any]], bool]:
-    """Aggregate per-turn cost summaries and the bounded per-call chart series."""
+) -> Tuple[List[Dict[str, Any]], int, Dict[str, Any]]:
+    """Aggregate per-turn cost summaries and the bounded per-call chart series.
+
+    The last item returned holds the breakdown's `series*` and `turn_prompts`
+    keys. Series points use short keys, and leave out what does not apply,
+    because there can be MAX_SERIES_POINTS of them:
+
+      i  call index        t  time            c  cost in USD
+      a  subagent id       l  subagent label  s  index into spikes
+      n  turn number       m  index into series_models
+      in, cr, cw, o  uncached input, cache read, cache write, output tokens
+      v  output tokens per second, when measured
+      u  1 when the call's model is unpriced
+      k  indexes into series_tools of the call's top tools, costliest first
+
+    `series_cut_turns` lists the turns that lost some of their calls to that
+    limit, so that nothing counts a turn's calls from its points alone.
+    """
     turns: Dict[Any, Dict[str, Any]] = {}
     for call in calls_out:
         key = call["turn"]
@@ -451,10 +474,6 @@ def _build_detailed_turns_and_series(
             t["share"][name] = t["share"].get(name, 0.0) + amount
     turn_list = []
     for t in turns.values():
-        ranked = sorted(
-            (n for n in t["share"] if n not in _SPECIAL_KINDS),
-            key=lambda n: -t["share"][n],
-        )
         turn_list.append(
             {
                 "turn": t["turn"],
@@ -464,28 +483,63 @@ def _build_detailed_turns_and_series(
                 "subagent_calls": t["subagent_calls"],
                 "cost_usd": round(t["cost"], 6),
                 "share": round(t["cost"] / total_cost, 4) if total_cost > 0 else 0.0,
-                "top_tools": ranked[:3],
+                "top_tools": _top_tools(t["share"]),
                 "spikes": t["spikes"],
             }
         )
     turn_list.sort(key=lambda t: -t["cost_usd"])
     series_calls = calls_out[-MAX_SERIES_POINTS:]
-    series = [
-        {
+    series: List[Dict[str, Any]] = []
+    series_models: List[Dict[str, Any]] = []
+    model_index: Dict[Tuple[str, Optional[int]], int] = {}
+    tool_index: Dict[str, int] = {}
+    turn_prompts: Dict[str, str] = {}
+    for c in series_calls:
+        model_key = (c["model"], c["max_context_tokens"])
+        if model_key not in model_index:
+            model_index[model_key] = len(series_models)
+            series_models.append(
+                {"model": clean_text(c["model"], 80), "max_context_tokens": c["max_context_tokens"]}
+            )
+        fresh, cache_read, cache_write, output = c["tokens"]
+        point: Dict[str, Any] = {
             "i": c["index"],
             "t": _iso(c["when"]),
             "c": round(c["cost"], 6),
             "a": c["agent"],
             "s": c["spike"],
+            "n": c["turn"],
+            "m": model_index[model_key],
+            "in": fresh,
+            "cr": cache_read,
+            "cw": cache_write,
+            "o": output,
         }
-        for c in series_calls
-    ]
-    return (
-        turn_list[: max(0, int(top_turns))],
-        len(turn_list),
-        series,
-        len(calls_out) > len(series_calls),
-    )
+        if c["tps"] > 0:
+            point["v"] = round(c["tps"], 1)
+        if not c["priced"]:
+            point["u"] = 1
+        if c["agent_label"]:
+            point["l"] = c["agent_label"]
+        top_tools = _top_tools(c["share"])
+        if top_tools:
+            point["k"] = [tool_index.setdefault(name, len(tool_index)) for name in top_tools]
+        series.append(point)
+        prompt = turns[c["turn"]]["prompt"]
+        if include_prompt_previews and c["turn"] is not None and prompt:
+            turn_prompts[str(c["turn"])] = prompt
+    dropped = calls_out[: len(calls_out) - len(series_calls)]
+    cut_turns = {c["turn"] for c in dropped} & {c["turn"] for c in series_calls}
+    chart: Dict[str, Any] = {
+        "series": series,
+        "series_models": series_models,
+        "series_tools": list(tool_index),
+        "series_truncated": bool(dropped),
+        "series_cut_turns": sorted(t for t in cut_turns if t is not None),
+    }
+    if include_prompt_previews:
+        chart["turn_prompts"] = turn_prompts
+    return turn_list[: max(0, int(top_turns))], len(turn_list), chart
 
 
 def build_summary(
@@ -756,6 +810,9 @@ def build_breakdown(
                 "priced": priced,
                 "turn": turn_int,
                 "prompt_preview": prompt_preview,
+                "tokens": (inp, cache_read, cache_write, out_tokens),
+                "tps": _num(row.get("tps")),
+                "max_context_tokens": _int(row.get("max_context_tokens")) or None,
                 "share": share,
                 "spike": None,
             }
@@ -866,7 +923,7 @@ def build_breakdown(
             "turn_count": turn_count,
         }
 
-    turns_top, turn_count, series, series_truncated = _build_detailed_turns_and_series(
+    turns_top, turn_count, chart = _build_detailed_turns_and_series(
         calls_out,
         total_cost=total_cost,
         top_turns=top_turns,
@@ -888,8 +945,7 @@ def build_breakdown(
         "spike_candidates": len(candidates),
         "turns": turns_top,
         "turn_count": turn_count,
-        "series": series,
-        "series_truncated": series_truncated,
+        **chart,
     }
 
 

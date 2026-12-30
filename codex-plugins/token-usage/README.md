@@ -24,6 +24,9 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
   thread on the leaderboard. Ask in chat, or open the panel's **Breakdown**
   tab where Codex shows the panel. The per-tool split is an estimate: tool
   results are sized from their text.
+  In the panel, hover over a bar in the **Cost per Call** chart to see its
+  turn and tokens, or click it for that call's cost, context use, speed,
+  cache hit rate and top tools.
 - **Context window usage**: Track your current thread's context use against
   the model's usable window, with a warning at 80% or higher so you know when
   to run `/compact`.

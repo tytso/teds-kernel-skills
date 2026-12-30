@@ -2860,6 +2860,7 @@ def _analyze_session(
                     if row.get("subagent_id") is not None
                     else None
                 ),
+                tps=speed_telemetry.record_tps(row),
             )
             for row in speed_records
         ]
@@ -2999,6 +3000,13 @@ def analyze_conversation(
     )
     rows = report.pop("breakdown_rows", None)
     if full_breakdown:
+        _attach_row_context_limits(
+            rows or [],
+            report,
+            override_max_tokens=max_context_tokens,
+            env=env,
+            pricing_catalog=pricing_catalog,
+        )
         breakdown = _build_breakdown(
             rows or [],
             breakdown_top,
@@ -3027,6 +3035,34 @@ MAX_BREAKDOWN_TOP = 50
 # Claude's prompt cache lives 5 minutes by default; a response that wrote
 # 1-hour cache marks its row with cache_ttl_seconds instead.
 PROMPT_CACHE_TTL_SECONDS = 300
+
+
+def _attach_row_context_limits(
+    rows: List[Dict[str, Any]],
+    report: Mapping[str, Any],
+    *,
+    override_max_tokens: Optional[int] = None,
+    env: Optional[Mapping[str, str]] = None,
+    pricing_catalog: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Set each breakdown row's max_context_tokens from its own model.
+
+    The session's resolved limit may come from the running harness, which
+    knows better than the catalog, but it describes only the latest model.
+    """
+    limits: Dict[Any, Optional[int]] = {}
+    if report.get("latest_model"):
+        limits[report["latest_model"]] = report.get("max_context_tokens")
+    for row in rows:
+        model = row.get("model")
+        if model not in limits:
+            limits[model] = resolve_model_max_context(
+                model,
+                override_max_tokens=override_max_tokens,
+                env=env,
+                pricing_catalog=pricing_catalog,
+            )[0]
+        row["max_context_tokens"] = limits[model]
 
 
 def _build_breakdown(

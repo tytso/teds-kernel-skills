@@ -578,5 +578,69 @@ class TestSummaryParityAndPerformance(unittest.TestCase):
         self._assert_parity(rich, cache_ttl_seconds=300, top_spikes=2)
 
 
+class TestSeries(unittest.TestCase):
+    def rows(self) -> List[Dict[str, Any]]:
+        unpriced = row(30, turn=2, model="other", prompt_preview="Second")
+        for key in [k for k in unpriced if k.endswith("cost_usd")]:
+            unpriced[key] = None
+        return [
+            row(0, inp=5, read=6, write=7, out=8, tps=12.34, max_context_tokens=1000, prompt_preview="First"),
+            row(10, turn=None, agent="ag1", agent_label="Explore", max_context_tokens=1000),
+            unpriced,
+        ]
+
+    def test_points_describe_each_call(self) -> None:
+        bd = ca.build_breakdown(self.rows())
+        first, sub, unpriced = bd["series"]
+        self.assertEqual([first[k] for k in ("n", "in", "cr", "cw", "o", "v")], [1, 5, 6, 7, 8, 12.3])
+        self.assertNotIn("u", first)
+        self.assertNotIn("l", first)
+        # A subagent's call belongs to the main turn that was running.
+        self.assertEqual((sub["n"], sub["a"], sub["l"]), (1, "ag1", "Explore"))
+        self.assertNotIn("v", sub)
+        self.assertEqual((unpriced["n"], unpriced["u"], unpriced["c"]), (2, 1, 0.0))
+        self.assertEqual(
+            bd["series_models"],
+            [{"model": "m", "max_context_tokens": 1000}, {"model": "other", "max_context_tokens": None}],
+        )
+        self.assertEqual([p["m"] for p in bd["series"]], [0, 0, 1])
+
+    def test_turn_prompts_need_previews(self) -> None:
+        self.assertNotIn("turn_prompts", ca.build_breakdown(self.rows()))
+        self.assertNotIn("First", repr(ca.build_breakdown(self.rows())))
+        # Every turn in the chart is named, not just the costliest ones.
+        bd = ca.build_breakdown(self.rows(), include_prompt_previews=True, top_turns=1)
+        self.assertEqual(bd["turn_prompts"], {"1": "First", "2": "Second"})
+
+    def test_points_name_the_calls_own_top_tools(self) -> None:
+        reply = {"kind": "tool_result"}
+        rows = [
+            row(0, write=4000, out=0, emitted=[{"id": "a", "name": "Read"}, {"id": "b", "name": "Grep"}]),
+            row(1, read=4000, write=1000, out=0,
+                fed=[dict(reply, tool_use_id="a", chars=1000), dict(reply, tool_use_id="b", chars=3000)]),
+            row(2, read=5000, out=1000, emitted=[{"id": "c", "name": "Edit"}]),
+        ]
+        bd = ca.build_breakdown(rows)
+        first, second, third = bd["series"]
+        # Only the system prompt was paid for in the first call.
+        self.assertNotIn("k", first)
+        self.assertEqual([bd["series_tools"][k] for k in second["k"]], ["Grep", "Read"])
+        self.assertEqual([bd["series_tools"][k] for k in third["k"]], ["Edit", "Grep", "Read"])
+
+    def test_cut_turns_are_those_that_lost_calls(self) -> None:
+        self.assertEqual(ca.build_breakdown(self.rows())["series_cut_turns"], [])
+        main = [row(i * 10, turn=1 + i // 3) for i in range(9)]
+        # An undated call keeps the subagent's calls after the main ones, so
+        # the cut goes through several turns and not just the oldest shown.
+        undated = dict(row(0, turn=None), when=None)
+        subagent = [row(i * 10 + 5, turn=None, agent="ag1") for i in range(9)]
+        cases = [(main, 7, [1]), (main, 6, []), (main + [undated] + subagent, 9, [1, 2, 3])]
+        for rows, limit, expected in cases:
+            with self.subTest(limit=limit, rows=len(rows)), mock.patch.object(ca, "MAX_SERIES_POINTS", limit):
+                bd = ca.build_breakdown(rows)
+                self.assertTrue(bd["series_truncated"])
+                self.assertEqual(bd["series_cut_turns"], expected)
+
+
 if __name__ == "__main__":
     unittest.main()

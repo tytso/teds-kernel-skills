@@ -746,12 +746,35 @@
     .bd-seg.carry { background: var(--bd-carry); }
     .bd-seg.output { background: var(--bd-output); }
     .bd-val { font-variant-numeric: tabular-nums; color: var(--text-secondary); white-space: nowrap; }
-    .bd-chart { width: 100%; height: 72px; display: block; }
-    .bd-chart rect { cursor: default; }
-    .bd-chart rect.spike { cursor: pointer; }
+    .bd-chart-frame { position: relative; }
+    .bd-chart-scroll { overflow-x: auto; }
+    /* Styled so that macOS keeps the scroll bar visible while it is needed. */
+    .bd-chart-scroll::-webkit-scrollbar { height: 9px; }
+    .bd-chart-scroll::-webkit-scrollbar-track { background: var(--bg-tertiary); border-radius: 999px; }
+    .bd-chart-scroll::-webkit-scrollbar-thumb { background: var(--text-tertiary); border-radius: 999px; }
+    .bd-chart { width: 100%; height: 72px; display: block; cursor: pointer; }
+    .bd-chart:focus { outline: none; }
+    .bd-chart:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    .bd-mark-hover { fill: var(--text-tertiary); opacity: 0.2; }
+    .bd-mark-selected { fill: var(--accent); opacity: 0.3; }
+    .bd-tip {
+      position: absolute; bottom: calc(100% + 4px); left: 0; z-index: 5; pointer-events: none;
+      box-sizing: border-box; width: max-content; max-width: 100%; padding: 5px 8px; border-radius: 6px;
+      background: var(--bg-primary); border: 1px solid var(--border-primary); color: var(--text-secondary);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18); font-size: 11px; overflow-wrap: anywhere;
+    }
+    .bd-tip[hidden] { display: none; }
+    .bd-tip-title, .bd-call-title { color: var(--text-primary); font-weight: 600; }
+    .bd-call-box { margin: 10px 0 8px; padding: 10px; border: 1px solid var(--border-primary); border-radius: 8px; background: var(--bg-primary); }
+    .bd-call-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
+    .bd-call-heading { min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+    .bd-call-spike { margin-top: 3px; font-size: 12px; color: var(--text-secondary); }
+    .bd-call-close { flex-shrink: 0; font-size: 16px; line-height: 1; padding: 4px 9px; }
     td.bd-cause, td.bd-prompt, th.bd-cause, th.bd-prompt { text-align: left; white-space: normal; }
     td.bd-cause, td.bd-prompt { min-width: 140px; }
     tr.bd-selected td { background: var(--bg-tertiary); }
+    tr.bd-selected td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+    .bd-call-tools { margin-top: 8px; font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
 
     .scope-toggle {
       display: inline-flex;
@@ -993,6 +1016,8 @@
         pendingNavigationRefresh: null,
         excerptMode: false,
         excerptConsentOpen: false,
+        bdSelectedCall: null,
+        bdScroll: null,
         livePausedReason: "",
         lastGoodUpdatedAt: "",
         lbScope: "harness",
@@ -3197,54 +3222,359 @@
         return card;
       }
 
-      function renderBreakdownCallsCard(bd, spikeRows) {
+      // Narrowest bar slot, in CSS pixels, that is still easy to hover and click.
+      var BD_MIN_SLOT_PX = 12;
+      // The chart on screen, or null: see renderBreakdownCallsCard.
+      var bdChart = null;
+
+      // Identifies each call across refreshes. The call's index won't do: calls
+      // that a subagent logged late are inserted before it. Output tokens, cost
+      // and speed are left out because they can still grow after a call is first
+      // seen. Calls that are otherwise alike are numbered in order.
+      function bdCallKeys(series) {
+        var seen = new Map();
+        return series.map(function (p) {
+          var key = JSON.stringify([p.t, p.a, p.in, p.cr, p.cw]);
+          var nth = seen.get(key) || 0;
+          seen.set(key, nth + 1);
+          return key + "#" + nth;
+        });
+      }
+
+      function bdCallLabel(bd, p) {
+        if (p.n === undefined) return "Call " + fmtInt(Number(p.i || 0) + 1);
+        if (typeof p.n !== "number") return "(unassigned)";
+        var prompt = bd.turn_prompts && bd.turn_prompts[p.n];
+        return "Turn " + p.n + (prompt ? ": " + prompt : "");
+      }
+
+      function bdCallTokens(p) {
+        if (!isFiniteNum(p.in)) return null;
+        return Number(p.in) + Number(p.cr || 0) + Number(p.cw || 0) + Number(p.o || 0);
+      }
+
+      function bdCallAgent(p) {
+        return p.a ? "subagent" + (p.l ? " " + p.l : "") : "";
+      }
+
+      function bdCallSummary(p) {
+        var tokens = bdCallTokens(p);
+        var parts = [];
+        if (tokens !== null) parts.push(fmtInt(tokens) + " tokens");
+        parts.push(p.u ? "unpriced" : fmtUsd(p.c));
+        if (p.a) parts.push(bdCallAgent(p));
+        return parts.join(" \u00b7 ");
+      }
+
+      function makeKpi(label, value, sub) {
+        var card = makeEl("div", "kpi");
+        card.appendChild(makeEl("div", "kpi-label", label));
+        card.appendChild(makeEl("div", "kpi-value", value));
+        card.appendChild(makeEl("div", "kpi-sub", sub));
+        return card;
+      }
+
+      function renderCallStatsBox(bd, index, onClose) {
+        var series = bd.series;
+        var p = series[index];
+        var box = makeEl("div", "bd-call-box");
+        box.setAttribute("role", "group");
+        box.setAttribute("aria-label", "Statistics for the selected call");
+        var hdr = makeEl("div", "bd-call-header");
+        var heading = makeEl("div", "bd-call-heading");
+        heading.appendChild(makeEl("div", "bd-call-title", bdCallLabel(bd, p)));
+
+        var info = (bd.series_models || [])[p.m] || {};
+        var notes = [];
+        // A turn that is missing some of its calls can't be counted.
+        if (typeof p.n === "number" && (bd.series_cut_turns || []).indexOf(p.n) < 0) {
+          var position = 0, count = 0;
+          series.forEach(function (q, i) {
+            if (q.n !== p.n) return;
+            count += 1;
+            if (i <= index) position += 1;
+          });
+          notes.push("call " + position + " of " + count);
+        }
+        notes.push(bdTime(p.t));
+        if (info.model) notes.push(info.model);
+        if (p.a) notes.push(bdCallAgent(p));
+        heading.appendChild(makeEl("div", "card-note", notes.join(" \u00b7 ")));
+        var spike = typeof p.s === "number" ? (bd.spikes || [])[p.s] : null;
+        if (spike) {
+          heading.appendChild(makeEl("div", "bd-call-spike", "\u26a1 " + spike.cause + " (usual cost " + fmtUsd(spike.baseline_usd) + ")"));
+        }
+        hdr.appendChild(heading);
+        var closeBtn = makeEl("button", "btn bd-call-close", "\u00d7");
+        closeBtn.type = "button";
+        closeBtn.setAttribute("aria-label", "Close");
+        closeBtn.setAttribute("title", "Close");
+        // A click made with the keyboard has a detail of 0.
+        closeBtn.addEventListener("click", function (ev) { onClose(ev.detail === 0); });
+        hdr.appendChild(closeBtn);
+        box.appendChild(hdr);
+        box.addEventListener("keydown", function (ev) {
+          if (ev.key !== "Escape") return;
+          ev.preventDefault();
+          onClose(true);
+        });
+
+        var tokens = bdCallTokens(p);
+        var known = tokens !== null;
+        var grid = makeEl("div", "kpi-grid");
+        grid.appendChild(makeKpi("Total Tokens", known ? fmtInt(tokens) : "-", known
+          ? "in " + fmtCompact(p.in) + " \u00b7 cache read " + fmtCompact(p.cr) +
+            (p.cw ? " \u00b7 cache write " + fmtCompact(p.cw) : "") + " \u00b7 out " + fmtCompact(p.o)
+          : "not recorded"));
+        grid.appendChild(makeKpi("Est. Cost", p.u ? "N/A" : fmtUsd(p.c), p.u ? "unpriced model" : "API-equivalent USD"));
+
+        var total = Number(bd.total_cost_usd || 0);
+        var hasShare = !p.u && total > 0;
+        grid.appendChild(makeKpi("Share", hasShare ? bdPct(Number(p.c || 0) / total) : "N/A",
+          hasShare ? "of " + fmtUsd(total) + " total" : (p.u ? "unpriced model" : "no priced calls")));
+
+        // As in the session report, a call's context is all of its input and output.
+        var maxCtx = Number(info.max_context_tokens || 0);
+        var pct = known && maxCtx > 0 ? (tokens / maxCtx) * 100 : null;
+        var ctxCard = makeKpi("Context Window", known ? fmtInt(tokens) : "-", pct === null
+          ? (known ? "limit unknown" : "not recorded")
+          : fmtPct(pct) + " of " + fmtInt(maxCtx));
+        if (pct !== null) {
+          var track = makeEl("div", "kpi-bar-track");
+          var fill = makeEl("div", "kpi-bar-fill " + ctxTone(pct));
+          fill.style.width = Math.max(0, Math.min(100, pct)).toFixed(1) + "%";
+          track.appendChild(fill);
+          ctxCard.appendChild(track);
+        }
+        grid.appendChild(ctxCard);
+
+        grid.appendChild(makeKpi("Gen Speed", isFiniteNum(p.v) ? Number(p.v).toFixed(1) + " tok/s" : "-",
+          isFiniteNum(p.v) ? fmtInt(p.o) + " output tokens" : "not measured"));
+        var prompt = known ? Number(p.in) + Number(p.cr || 0) : 0;
+        grid.appendChild(makeKpi("Cache Hit Rate", known ? fmtPct(prompt > 0 ? (Number(p.cr || 0) / prompt) * 100 : 0) : "-",
+          known ? fmtCompact(p.cr) + " cached tokens" : "not recorded"));
+        box.appendChild(grid);
+        var tools = (p.k || []).map(function (t) { return (bd.series_tools || [])[t]; }).filter(Boolean);
+        box.appendChild(makeEl("div", "bd-call-tools", "Top tools: " + (tools.join(", ") || "-")));
+        return { el: box, closeBtn: closeBtn };
+      }
+
+      function renderBreakdownCallsCard(bd, spikeRows, turnRows, cid) {
         var series = Array.isArray(bd.series) ? bd.series : [];
         if (series.length < 2) return null;
+        var n = series.length;
         var card = makeEl("div", "card");
         var hdr = makeEl("div", "card-header");
         hdr.appendChild(makeEl("h2", "card-title", "Cost per Call"));
-        hdr.appendChild(makeEl("span", "card-note", fmtInt(series.length) + " calls" + (bd.series_truncated ? " (latest)" : "")));
+        hdr.appendChild(makeEl("span", "card-note", fmtInt(n) + " calls" + (bd.series_truncated ? " (latest)" : "")));
         card.appendChild(hdr);
+
         var ns = "http://www.w3.org/2000/svg";
-        var W = 600, H = 72;
+        var STEP = 10, W = n * STEP, H = 72;
+        function addRect(cls, x, y, width, height) {
+          var rect = document.createElementNS(ns, "rect");
+          rect.setAttribute("class", cls);
+          rect.setAttribute("x", String(x));
+          rect.setAttribute("y", String(y));
+          rect.setAttribute("width", String(width));
+          rect.setAttribute("height", String(height));
+          svg.appendChild(rect);
+          return rect;
+        }
         var svg = document.createElementNS(ns, "svg");
         svg.setAttribute("class", "bd-chart");
         svg.setAttribute("viewBox", "0 0 " + W + " " + H);
         svg.setAttribute("preserveAspectRatio", "none");
-        svg.setAttribute("role", "img");
-        svg.setAttribute("aria-label", "Cost of each model call, spikes highlighted");
+        // The bars share the card's width until that makes them too narrow;
+        // after that the chart is wider than its container, which scrolls.
+        svg.style.minWidth = n * BD_MIN_SLOT_PX + "px";
+        // One tab stop for the whole chart: the arrow keys move along the calls.
+        svg.setAttribute("tabindex", "0");
+        svg.setAttribute("role", "slider");
+        svg.setAttribute("aria-label", "Cost of each model call. Arrow keys choose a call, Enter shows its statistics.");
+        svg.setAttribute("aria-valuemin", "1");
+        svg.setAttribute("aria-valuemax", String(n));
+        var hoverMark = addRect("bd-mark-hover", 0, 0, 0, H);
+        var selectMark = addRect("bd-mark-selected", 0, 0, 0, H);
         var max = 0;
         series.forEach(function (p) { max = Math.max(max, Number(p.c || 0)); });
-        var step = W / series.length;
-        var barW = Math.max(1, step - (step > 3 ? 1 : 0));
         series.forEach(function (p, i) {
           var v = Math.max(0, Number(p.c || 0));
           var h = max > 0 ? Math.max(1, (v / max) * (H - 2)) : 1;
           var spike = typeof p.s === "number";
-          var rect = document.createElementNS(ns, "rect");
-          rect.setAttribute("x", String(i * step));
-          rect.setAttribute("y", String(H - h));
-          rect.setAttribute("width", String(barW));
-          rect.setAttribute("height", String(h));
+          var rect = addRect(spike ? "bd-bar spike" : "bd-bar", i * STEP + STEP * 0.1, H - h, STEP * 0.8, h);
           rect.setAttribute("fill", spike ? "var(--bar-low)" : (p.a ? "var(--bd-carry)" : "var(--accent)"));
           rect.setAttribute("opacity", spike ? "1" : "0.7");
-          if (spike) rect.setAttribute("class", "spike");
-          var title = document.createElementNS(ns, "title");
-          var spikeInfo = spike && bd.spikes && bd.spikes[p.s] ? " \u00b7 " + bd.spikes[p.s].cause : "";
-          title.textContent = bdTime(p.t) + " \u00b7 " + fmtUsd(v) + (p.a ? " \u00b7 subagent" : "") + spikeInfo;
-          rect.appendChild(title);
-          if (spike && spikeRows && spikeRows[p.s]) {
-            rect.addEventListener("click", function () {
-              spikeRows.forEach(function (r) { r.classList.remove("bd-selected"); });
-              spikeRows[p.s].classList.add("bd-selected");
-              if (spikeRows[p.s].scrollIntoView) spikeRows[p.s].scrollIntoView({ block: "nearest" });
-            });
-          }
-          svg.appendChild(rect);
         });
-        card.appendChild(svg);
-        card.appendChild(makeEl("div", "card-note", "Red bars are cost spikes; click one to find it below. Subagent calls are shown in teal."));
+
+        var frame = makeEl("div", "bd-chart-frame");
+        var scroller = makeEl("div", "bd-chart-scroll");
+        scroller.appendChild(svg);
+        frame.appendChild(scroller);
+        var tip = makeEl("div", "bd-tip");
+        tip.hidden = true;
+        var tipTitle = makeEl("div", "bd-tip-title");
+        var tipBody = makeEl("div");
+        tip.appendChild(tipTitle);
+        tip.appendChild(tipBody);
+        frame.appendChild(tip);
+        card.appendChild(frame);
+        var slot = makeEl("div");
+        card.appendChild(slot);
+        card.appendChild(makeEl("div", "card-note", "Click a bar for that call's statistics. Red bars are cost spikes. Subagent calls are shown in teal."));
+
+        var chart = { cid: cid, svg: svg, closeBtn: null, cursor: -1, keys: bdCallKeys(series) };
+        var selected = -1;
+        // The bar the tooltip is showing, or -1 when it has to be drawn again.
+        var hovered = -1;
+
+        function mark(rect, index) {
+          rect.setAttribute("x", String(Math.max(0, index) * STEP));
+          rect.setAttribute("width", index >= 0 ? String(STEP) : "0");
+        }
+        function hideTip() {
+          hovered = -1;
+          tip.hidden = true;
+          mark(hoverMark, -1);
+        }
+        function setCursor(index) {
+          chart.cursor = index;
+          svg.setAttribute("aria-valuenow", String(index + 1));
+          svg.setAttribute("aria-valuetext", bdCallLabel(bd, series[index]) + ", " + bdCallSummary(series[index]));
+        }
+        function showTip(index) {
+          if (index === hovered) return;
+          hovered = index;
+          setCursor(index);
+          tipTitle.textContent = bdCallLabel(bd, series[index]);
+          tipBody.textContent = bdCallSummary(series[index]);
+          mark(hoverMark, index);
+          tip.hidden = false;
+          var box = svg.getBoundingClientRect();
+          var outer = frame.getBoundingClientRect();
+          var center = (box.left || 0) - (outer.left || 0) + ((index + 0.5) / n) * box.width;
+          var room = Math.max(0, outer.width - (tip.offsetWidth || 0));
+          tip.style.left = Math.max(0, Math.min(room, center - (tip.offsetWidth || 0) / 2)) + "px";
+        }
+        function select(index) {
+          selected = index;
+          state.bdSelectedCall = index >= 0 ? { cid: cid, key: chart.keys[index] } : null;
+          mark(selectMark, index);
+          clearChildren(slot);
+          chart.closeBtn = null;
+          if (index >= 0) {
+            var box = renderCallStatsBox(bd, index, function (refocus) {
+              select(-1);
+              if (refocus && svg.focus) svg.focus({ preventScroll: true });
+            });
+            chart.closeBtn = box.closeBtn;
+            slot.appendChild(box.el);
+          }
+          var spike = index >= 0 ? series[index].s : null;
+          // Point out the call's spike and turn in the tables below the chart.
+          function highlight(row, on) {
+            if (on) row.classList.add("bd-selected");
+            else row.classList.remove("bd-selected");
+          }
+          spikeRows.forEach(function (row, i) { highlight(row, i === spike); });
+          turnRows.forEach(function (t) { highlight(t.row, index >= 0 && t.turn === series[index].n); });
+          notifySizeChanged();
+        }
+        function toggle(index) {
+          select(index === selected ? -1 : index);
+        }
+        // Go by the pointer's column, not the bar under it, so that a call too
+        // cheap to have a visible bar is as easy to hit as any other.
+        function indexAt(ev) {
+          var box = svg.getBoundingClientRect();
+          var i = Math.floor(((ev.clientX - box.left) / box.width) * n);
+          return i >= 0 && i < n ? i : -1;
+        }
+        function reveal(index) {
+          var slotW = svg.getBoundingClientRect().width / n;
+          var left = index * slotW;
+          if (left < scroller.scrollLeft) scroller.scrollLeft = left;
+          else if (left + slotW > scroller.scrollLeft + scroller.clientWidth) {
+            scroller.scrollLeft = left + slotW - scroller.clientWidth;
+          }
+        }
+
+        svg.addEventListener("mousemove", function (ev) {
+          var i = indexAt(ev);
+          if (i >= 0) showTip(i);
+          else hideTip();
+        });
+        svg.addEventListener("mouseleave", hideTip);
+        svg.addEventListener("click", function (ev) {
+          var i = indexAt(ev);
+          if (i < 0) return;
+          setCursor(i);
+          toggle(i);
+        });
+        svg.addEventListener("focus", function () {
+          if (svg.matches && svg.matches(":focus-visible")) {
+            reveal(chart.cursor);
+            showTip(chart.cursor);
+          }
+        });
+        svg.addEventListener("blur", hideTip);
+        svg.addEventListener("keydown", function (ev) {
+          var next = chart.cursor;
+          if (ev.key === "ArrowLeft" || ev.key === "ArrowDown") next -= 1;
+          else if (ev.key === "ArrowRight" || ev.key === "ArrowUp") next += 1;
+          else if (ev.key === "Home") next = 0;
+          else if (ev.key === "End") next = n - 1;
+          else if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            toggle(chart.cursor);
+            return;
+          } else if (ev.key === "Escape" && selected >= 0) {
+            ev.preventDefault();
+            select(-1);
+            return;
+          } else return;
+          ev.preventDefault();
+          next = Math.max(0, Math.min(n - 1, next));
+          reveal(next);
+          showTip(next);
+        });
+        scroller.addEventListener("scroll", function () {
+          hovered = -1;
+          state.bdScroll = {
+            cid: cid,
+            left: scroller.scrollLeft,
+            atEnd: scroller.scrollLeft + scroller.clientWidth >= scroller.scrollWidth - 2
+          };
+        });
+
+        // Scrolling and focus only work once the card is in the document.
+        chart.attach = function (focus) {
+          var saved = state.bdScroll && state.bdScroll.cid === cid ? state.bdScroll : null;
+          // Follow new calls at the right-hand end, unless one is being inspected.
+          scroller.scrollLeft = saved && (!saved.atEnd || selected >= 0) ? saved.left : scroller.scrollWidth;
+          if (!focus || focus.cid !== cid) return;
+          var at = chart.keys.indexOf(focus.key);
+          if (at >= 0) setCursor(at);
+          var target = focus.onClose && chart.closeBtn ? chart.closeBtn : svg;
+          if (target.focus) target.focus({ preventScroll: true });
+        };
+
+        var kept = state.bdSelectedCall;
+        var keptIndex = kept && kept.cid === cid ? chart.keys.indexOf(kept.key) : -1;
+        setCursor(keptIndex >= 0 ? keptIndex : n - 1);
+        select(keptIndex);
+        bdChart = chart;
         return card;
+      }
+
+      // A refresh rebuilds the whole view: note where the keyboard focus was in
+      // the chart, so that chart.attach can put it back.
+      function takeCallsChartFocus() {
+        var chart = bdChart;
+        bdChart = null;
+        var active = document.activeElement;
+        if (!chart || !active || (active !== chart.svg && active !== chart.closeBtn)) return null;
+        return { cid: chart.cid, key: chart.keys[chart.cursor], onClose: active === chart.closeBtn };
       }
 
       function bdDuration(seconds) {
@@ -3329,7 +3659,7 @@
         });
       }
 
-      function renderBreakdownTurnsCard(bd) {
+      function renderBreakdownTurnsCard(bd, turnRows) {
         var turns = Array.isArray(bd.turns) ? bd.turns : [];
         if (!turns.length) return null;
         var hasPrompts = Boolean(bd.prompt_excerpts_included) || turns.some(function (t) { return Boolean(t.prompt); });
@@ -3401,6 +3731,7 @@
           tr.appendChild(makeEl("td", "", bdPct(t.share)));
           tr.appendChild(makeEl("td", "bd-prompt", (t.top_tools || []).join(", ") || "-"));
           tbody.appendChild(tr);
+          turnRows.push({ turn: t.turn, row: tr });
         });
         table.appendChild(tbody);
         wrap.appendChild(table);
@@ -3423,13 +3754,13 @@
         var nSpikes = Number(bd.spike_candidates || bd.spike_count || 0);
         chips.appendChild(makeEl("span", "chip", nSpikes + (nSpikes === 1 ? " spike" : " spikes")));
         elContent.appendChild(chips);
-        var spikeRows = [];
+        var spikeRows = [], turnRows = [];
         elContent.appendChild(renderBreakdownBucketsCard(bd));
         var spikesCard = renderBreakdownSpikesCard(bd, spikeRows);
-        var callsCard = renderBreakdownCallsCard(bd, spikeRows);
+        var turnsCard = renderBreakdownTurnsCard(bd, turnRows);
+        var callsCard = renderBreakdownCallsCard(bd, spikeRows, turnRows, report.conversation_id || "");
         if (callsCard) elContent.appendChild(callsCard);
         elContent.appendChild(spikesCard);
-        var turnsCard = renderBreakdownTurnsCard(bd);
         if (turnsCard) elContent.appendChild(turnsCard);
         var note = "Estimated: each call's new input is split across the tool results and prompts it added (about 4 characters per token), output goes to the tools it called, and cache reads are spread over what is in the context.";
         if (!report.breakdown) {
@@ -3789,6 +4120,7 @@
       }
 
       function renderActiveView() {
+        var chartFocus = takeCallsChartFocus();
         updateControls();
         if (state.activeView === "leaderboard") {
           renderLeaderboardView(state.lastLeaderboardReport);
@@ -3798,6 +4130,7 @@
           renderSessionView(state.lastSessionReport);
         }
         elUpdatedAt.textContent = "Updated " + new Date().toLocaleTimeString();
+        if (bdChart) bdChart.attach(chartFocus);
         notifySizeChanged();
       }
 

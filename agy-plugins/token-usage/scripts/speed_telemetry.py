@@ -271,6 +271,8 @@ def compute_conversation_speed(
         if not math.isfinite(tps) or tps <= 0:
             continue
 
+        # Kept on the record so the cost breakdown can show each call's speed.
+        rec["tps"] = tps
         sources_used.add(source)
         measured_steps.append(
             {

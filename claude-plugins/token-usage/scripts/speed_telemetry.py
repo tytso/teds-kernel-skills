@@ -64,6 +64,19 @@ def record_duration_seconds(rec: Mapping[str, Any]) -> Optional[float]:
     return dt
 
 
+def _tps(rec: Mapping[str, Any], duration: Optional[float]) -> Optional[float]:
+    out_tokens = int(rec.get("output_tokens") or 0)
+    if duration is None or out_tokens <= 0:
+        return None
+    tps = out_tokens / duration
+    return tps if math.isfinite(tps) and tps > 0 else None
+
+
+def record_tps(rec: Mapping[str, Any]) -> Optional[float]:
+    """Return one response's output tokens per second, or None if not measurable."""
+    return _tps(rec, record_duration_seconds(rec))
+
+
 def empty_speed_summary(total_calls: int = 0) -> Dict[str, Any]:
     return {
         "available": False,
@@ -91,12 +104,10 @@ def compute_speed(records: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
     measured: List[Dict[str, Any]] = []
     for rec in recs:
         duration = record_duration_seconds(rec)
-        if duration is None:
+        tps = _tps(rec, duration)
+        if duration is None or tps is None:
             continue
         out_tokens = int(rec.get("output_tokens") or 0)
-        tps = out_tokens / duration
-        if not math.isfinite(tps) or tps <= 0:
-            continue
         measured.append(
             {
                 "model": str(rec.get("model") or "unknown"),
