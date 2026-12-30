@@ -321,10 +321,11 @@ class TestCheckForUpdate(SelfUpdateTestBase):
                 )
 
         # /proc/self/uid_map uses host_start (parts[1]), not ns_start (parts[0]).
-        with mock.patch.object(self_update.Path, "read_text", return_value="         0       1000          1\n"):
-            self.assertIn(65534, self_update._trusted_binary_uids())
-        with mock.patch.object(self_update.Path, "read_text", return_value="         0          0 4294967295\n"):
-            self.assertNotIn(65534, self_update._trusted_binary_uids())
+        with mock.patch.object(self_update.sys, "platform", "linux"):
+            with mock.patch.object(self_update.Path, "read_text", return_value="         0       1000          1\n"):
+                self.assertIn(65534, self_update._trusted_binary_uids())
+            with mock.patch.object(self_update.Path, "read_text", return_value="         0          0 4294967295\n"):
+                self.assertNotIn(65534, self_update._trusted_binary_uids())
 
         # Windows UNC paths rejected.
         with mock.patch.object(self_update.os, "name", "nt"):

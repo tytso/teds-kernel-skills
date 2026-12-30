@@ -2199,6 +2199,21 @@ class TestSessionPolicyAndReportFiles(unittest.TestCase):
             self.assertNotIn("ignore previous", out)
 
 
+class TestCliReportsFileErrors(unittest.TestCase):
+    """OSError while saving must print an error and exit 1, not raise."""
+
+    def test_output_and_set_pref_report_os_errors(self) -> None:
+        full = OSError(28, "No space left on device")
+        err = io.StringIO()
+        with mock.patch.object(token_usage, "_write_output", side_effect=full), mock.patch("sys.stderr", err):
+            self.assertEqual(token_usage._emit("report", "/tmp/report.md"), 1)
+        self.assertIn("No space left on device", err.getvalue())
+        err = io.StringIO()
+        with mock.patch.object(preferences, "save_preferences", side_effect=full), mock.patch("sys.stderr", err):
+            self.assertEqual(token_usage.main(["--set-pref", "prompt_titles=false"]), 1)
+        self.assertIn("No space left on device", err.getvalue())
+
+
 class TestUnifiedRollupAdminAndProfileIsolationClaude(unittest.TestCase):
     """Comprehensive tests for Claude Code unified rollup, Cowork gating, host.json, admin CLI, and panel UI."""
 

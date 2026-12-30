@@ -191,11 +191,7 @@ def _try_index_refresh_lock(
 
     fd: Optional[int] = None
     try:
-        fd = os.open(
-            str(lock_path),
-            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
+        fd = unified_rollup.open_lock_file(lock_path)
     except OSError:
         yield False
         return

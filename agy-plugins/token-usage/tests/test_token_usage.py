@@ -2771,9 +2771,14 @@ class TestUnifiedRollupAdminAndProfileIsolationAgy(unittest.TestCase):
                 self.assertEqual(token_usage_admin.main(["set-label", "Work"], env=env), 0)
             buf_env = io.StringIO()
             with mock.patch("sys.stdout", buf_env):
-                self.assertEqual(token_usage_admin.main(["print-rollup-env"], env=env), 0)
+                self.assertEqual(token_usage_admin.main(["print-rollup-env", "--shell", "systemd"], env=env), 0)
             self.assertIn("90-token-usage.conf", buf_env.getvalue())
             self.assertIn(f'TOKEN_USAGE_ROLLUP_DIR="{rollups}"', buf_env.getvalue())
+            buf_env = io.StringIO()
+            with mock.patch("sys.stdout", buf_env):
+                self.assertEqual(token_usage_admin.main(["print-rollup-env", "--shell", "launchd"], env=env), 0)
+            self.assertIn("launchctl setenv TOKEN_USAGE_ROLLUP_DIR", buf_env.getvalue())
+            self.assertIn(str(rollups), buf_env.getvalue())
             with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr"):
                 self.assertEqual(token_usage_admin.main(["set-host", "--disable-quota", "true"], env=env), 0)
                 self.assertEqual(token_usage_admin.main(["set-host", "--clear", "disable_quota"], env=env), 0)

@@ -827,6 +827,33 @@ def _open_in_dir(
     return os.open(full, flags | bin_flag, mode)
 
 
+def _open_or_create_lock(open_fn: Callable[[int], int]) -> int:
+    """Open a lock file read-write, creating it if needed. open_fn(flags) opens it.
+
+    Never open a lock with a bare O_CREAT: on macOS (APFS), several processes
+    creating the same new file at once can get a spurious ENOENT. O_CREAT |
+    O_EXCL is not affected; whoever loses that race opens the winner's file.
+    Retry a few times because `prepare-uninstall --remove-state` can unlink a
+    state-directory lock between the two steps.
+    """
+    for _ in range(5):
+        try:
+            return open_fn(os.O_RDWR)
+        except FileNotFoundError:
+            pass
+        try:
+            return open_fn(os.O_RDWR | os.O_CREAT | os.O_EXCL)
+        except (FileExistsError, FileNotFoundError):
+            pass
+    return open_fn(os.O_RDWR)
+
+
+def open_lock_file(path: Path) -> int:
+    """Open or create the private lock file at path without following symlinks."""
+    extra = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    return _open_or_create_lock(lambda flags: os.open(str(path), flags | extra, 0o600))
+
+
 def _write_all(fd: int, data: bytes) -> None:
     """Write all bytes in data to fd, retrying on short writes."""
     view = memoryview(data)
@@ -1025,7 +1052,7 @@ def _publish_lock(
     timeout: float = LOCK_TIMEOUT_SECONDS,
 ) -> Iterator[None]:
     lock_name = f".{harness}.{source_id}.publish.lock"
-    fd = _open_in_dir(dir_fd, rollup_dir, lock_name, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _open_or_create_lock(lambda flags: _open_in_dir(dir_fd, rollup_dir, lock_name, flags, 0o600))
     locked = False
     try:
         st = os.fstat(fd)

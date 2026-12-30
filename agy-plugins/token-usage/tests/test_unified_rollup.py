@@ -137,18 +137,24 @@ class TestRollupDirAndIdentity(unittest.TestCase):
 
             # Concurrent first-time source_id creation converges on one .host_id.
             results: List[str] = []
+            errors: List[BaseException] = []
             barrier = threading.Barrier(8)
 
             def worker() -> None:
-                barrier.wait()
-                sid = ur.compute_source_id(rollup_dir, ur.canonicalize_root(real_home / ".claude", env=env), env=env, create=True)
-                results.append(sid)
+                try:
+                    barrier.wait()
+                    sid = ur.compute_source_id(rollup_dir, ur.canonicalize_root(real_home / ".claude", env=env), env=env, create=True)
+                    results.append(sid)
+                except Exception as exc:  # reported by the main thread below
+                    errors.append(exc)
 
             threads = [threading.Thread(target=worker) for _ in range(8)]
             for t in threads:
                 t.start()
             for t in threads:
                 t.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 8)
             self.assertEqual(len(set(results)), 1)
             self.assertRegex(results[0], r"^[0-9a-f]{16}$")
 
@@ -162,6 +168,47 @@ class TestRollupDirAndIdentity(unittest.TestCase):
             env2 = {"HOME": str(real_home), "TOKEN_USAGE_ROLLUP_DIR": str(rollup_dir2)}
             sid_host2 = ur.compute_source_id(rollup_dir2, ur.canonicalize_root(real_home / ".claude", env=env2), env=env2, create=True)
             self.assertNotEqual(results[0], sid_host2)
+
+
+class TestLockFileOpen(unittest.TestCase):
+    def test_concurrent_creation_never_fails(self) -> None:
+        # A bare O_CREAT fails about a third of these opens on APFS.
+        with tempfile.TemporaryDirectory() as tmp:
+            errors: List[BaseException] = []
+            opened: List[int] = []
+            for i in range(50):
+                path = Path(tmp) / f"{i}.lock"
+                barrier = threading.Barrier(8)
+
+                def worker() -> None:
+                    try:
+                        barrier.wait()
+                        fd = ur.open_lock_file(path)
+                        opened.append(os.fstat(fd).st_ino)
+                        os.close(fd)
+                    except Exception as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker) for _ in range(8)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(len(opened), 400)
+            self.assertEqual(len(set(opened)), 50)
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "POSIX only")
+    def test_rejects_symlink_and_reports_missing_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            link = Path(tmp) / "link.lock"
+            link.symlink_to(target)
+            with self.assertRaises(OSError):
+                ur.open_lock_file(link)
+            self.assertFalse(target.exists())
+            with self.assertRaises(FileNotFoundError):
+                ur.open_lock_file(Path(tmp) / "missing" / "x.lock")
 
 
 class TestWriteReadRoundTripAndHardening(unittest.TestCase):
@@ -956,12 +1003,13 @@ class TestRemediationRegressions(unittest.TestCase):
             self.assertFalse(ur.is_safe_posix_mode(st_upg))
 
         # /proc/self/uid_map checks host_start (parts[1]), NOT ns_start (parts[0]).
-        with mock.patch.object(ur.Path, "read_text", return_value="         0       1000          1\n"):
-            trusted = ur._trusted_system_uids()
-        self.assertIn(65534, trusted)
-        with mock.patch.object(ur.Path, "read_text", return_value="         0          0 4294967295\n"):
-            trusted_host = ur._trusted_system_uids()
-        self.assertNotIn(65534, trusted_host)
+        with mock.patch.object(ur.sys, "platform", "linux"):
+            with mock.patch.object(ur.Path, "read_text", return_value="         0       1000          1\n"):
+                trusted = ur._trusted_system_uids()
+            self.assertIn(65534, trusted)
+            with mock.patch.object(ur.Path, "read_text", return_value="         0          0 4294967295\n"):
+                trusted_host = ur._trusted_system_uids()
+            self.assertNotIn(65534, trusted_host)
 
     def test_windows_o_binary_and_unc_and_drive_relative_rejections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

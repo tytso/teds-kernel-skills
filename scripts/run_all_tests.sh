@@ -36,10 +36,6 @@ variants="agy-plugins/token-usage claude-plugins/token-usage codex-plugins/token
 shared_files="scripts/self_update.py scripts/cost_attribution.py scripts/unified_rollup.py tests/test_self_update.py tests/test_cost_attribution.py tests/test_unified_rollup.py"
 
 logdir=$(mktemp -d "${TMPDIR:-/tmp}/run-all-tests.XXXXXX")
-rollup_tmp="$logdir/rollups"
-test_home="$logdir/home"
-mkdir -p "$rollup_tmp" "$test_home"
-chmod 700 "$rollup_tmp" "$test_home"
 trap 'rm -rf "$logdir"' EXIT
 
 real_home="$HOME"
@@ -84,8 +80,6 @@ for e in entries:
 }
 
 canary_before=$(snapshot_rollup_dir)
-export TOKEN_USAGE_ROLLUP_DIR="$rollup_tmp"
-
 failed=()
 skipped_steps=()
 step_no=0
@@ -123,20 +117,50 @@ else
     exit 1
 fi
 
-# Isolate HOME and profile env vars for Python unit tests so no test can
-# read or pollute the user's real $HOME (even if a test omits mocking HOME).
+# Variables that an agent session or the user's shell may set and that change
+# what the plugins read, write or report. List each one: a TOKEN_USAGE_*
+# wildcard would also drop TOKEN_USAGE_REQUIRE_NODE, and missing-Node failures
+# would silently turn into skips.
+isolated_vars="
+    XDG_CONFIG_HOME XDG_DATA_HOME
+    PLUGIN_DATA PLUGIN_ROOT
+    AGY_BIN ANTIGRAVITY_AGENTAPI_EXE ANTIGRAVITY_APP_DATA_DIR
+    ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_CSRF_TOKEN ANTIGRAVITY_LS_ADDRESS
+    ANTIGRAVITY_TRANSCRIPT_PATH
+    CLAUDE_BIN CLAUDE_CODE_EXECPATH CLAUDE_CODE_SESSION_ID CLAUDE_CONFIG_DIR
+    CLAUDE_PLUGIN_DATA CLAUDE_PLUGIN_ROOT CLAUDE_PROJECT_DIR
+    CLAUDE_SESSION_ID CODEX_BIN CODEX_HOME CODEX_THREAD_ID
+    TOKEN_USAGE_AGY_SETTINGS_FILE TOKEN_USAGE_ALLOWED_APP_DATA_DIRS
+    TOKEN_USAGE_APP_HTML TOKEN_USAGE_BILLING_CHANNEL TOKEN_USAGE_CLAUDE_BIN
+    TOKEN_USAGE_CLAUDE_SETTINGS_FILE TOKEN_USAGE_CODEX_BIN
+    TOKEN_USAGE_CODEX_CONFIG_FILE TOKEN_USAGE_DISABLE_PREFS_WRITE
+    TOKEN_USAGE_CURRENT_SESSION_ONLY TOKEN_USAGE_DISABLE_LEADERBOARD
+    TOKEN_USAGE_DISABLE_QUOTA TOKEN_USAGE_DISABLE_SELF_UPDATE
+    TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP
+    TOKEN_USAGE_HIDE_SIDEBAR TOKEN_USAGE_INDEX_DB
+    TOKEN_USAGE_MAX_TRANSCRIPT_BYTES TOKEN_USAGE_MODEL_CATALOG
+    TOKEN_USAGE_MODEL_CONTEXT_LIMITS TOKEN_USAGE_MODEL_PRICING
+    TOKEN_USAGE_PLUGIN_DATA TOKEN_USAGE_PLUGIN_ROOT
+    TOKEN_USAGE_PRECISION_HOOKS TOKEN_USAGE_PREFS_FILE
+    TOKEN_USAGE_PRICING_FILE TOKEN_USAGE_SHOW_SIDEBAR
+    TOKEN_USAGE_STATUSLINE_SERVER TOKEN_USAGE_TELEMETRY_DIR
+    TOKEN_USAGE_UPDATE_REF TOKEN_USAGE_UPDATE_REPO TOKEN_USAGE_UPDATE_STATE_DIR
+"
+
+# Run a Python step without those variables, and with its own empty HOME and
+# rollup directory, so that no test can read or change the user's real data
+# (even if it forgets to mock HOME) or see what an earlier step left behind.
 run_isolated_py() {
-    env \
-        -u XDG_DATA_HOME \
-        -u PLUGIN_DATA \
-        -u CLAUDE_PLUGIN_DATA \
-        -u CLAUDE_CONFIG_DIR \
-        -u CODEX_HOME \
-        -u ANTIGRAVITY_APP_DATA_DIR \
-        -u TOKEN_USAGE_INDEX_DB \
-        -u TOKEN_USAGE_PREFS_FILE \
-        HOME="$test_home" \
-        TOKEN_USAGE_ROLLUP_DIR="$rollup_tmp" \
+    local sandbox="$logdir/sandbox.$step_no"
+    mkdir -p "$sandbox/home" "$sandbox/rollups"
+    chmod 700 "$sandbox/home" "$sandbox/rollups"
+    local unset_args=() var
+    for var in $isolated_vars; do
+        unset_args+=(-u "$var")
+    done
+    env "${unset_args[@]}" \
+        HOME="$sandbox/home" \
+        TOKEN_USAGE_ROLLUP_DIR="$sandbox/rollups" \
         "$@"
 }
 

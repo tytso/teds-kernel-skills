@@ -5182,7 +5182,7 @@ def _emit(rendered: str, output: Optional[str]) -> int:
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    except (OSError, history_index.sqlite3.Error) as exc:
+    except OSError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     print(path)
@@ -5255,7 +5255,7 @@ def _run_preferences(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    except (OSError, history_index.sqlite3.Error) as exc:
+    except OSError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     sync = result.get("statusline_sync") or {}

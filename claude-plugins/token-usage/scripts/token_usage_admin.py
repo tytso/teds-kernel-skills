@@ -756,8 +756,7 @@ def _try_export_lock(env: Mapping[str, str], *, blocking: bool) -> Iterator[bool
             if unified_rollup._is_reparse_or_symlink(lst) or not stat.S_ISREG(lst.st_mode):
                 yield False
                 return
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        fd = os.open(str(lock_path), flags, 0o600)
+        fd = unified_rollup.open_lock_file(lock_path)
     except OSError:
         yield False
         return

@@ -1092,8 +1092,7 @@ def _settings_lock(
         lst = os.lstat(str(lock_path))
         if _is_reparse_or_symlink(lst) or not stat.S_ISREG(lst.st_mode):
             raise PermissionError(f"Unsafe settings lock file: {lock_path}")
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
+    fd = unified_rollup.open_lock_file(lock_path)
     locked = False
     try:
         st = os.fstat(fd)
