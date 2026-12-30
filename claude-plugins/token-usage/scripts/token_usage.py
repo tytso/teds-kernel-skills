@@ -1838,6 +1838,21 @@ def _find_session_transcript(config_dirs: List[Path], session_id: str) -> Option
     return max(matches, key=_mtime) if matches else None
 
 
+def _cloud_session_hint(env: Mapping[str, str]) -> str:
+    """Explain a missing transcript when running in a Claude cloud session.
+
+    Only used after a lookup fails, so cloud sessions that do keep a local
+    transcript are still reported normally.
+    """
+    if (env.get("CLAUDE_CODE_REMOTE") or "").strip().lower() != "true":
+        return ""
+    return (
+        ". This session runs in Anthropic's cloud, and its transcript isn't "
+        "available to token-usage. To see token totals, run /token-usage in a "
+        "Claude Code session on your own computer."
+    )
+
+
 def resolve_transcript_path(
     transcript_path: Optional[str] = None,
     conversation_id: Optional[str] = None,
@@ -1867,6 +1882,7 @@ def resolve_transcript_path(
         if found is None:
             raise FileNotFoundError(
                 f"No transcript found for conversation '{cid}' under {projects_dir}"
+                f"{_cloud_session_hint(environ)}"
             )
         return found, cid, "conversation_id"
 
@@ -1877,6 +1893,12 @@ def resolve_transcript_path(
         found = _find_session_transcript(config_dirs, cid)
         if found is not None:
             return found, cid, "env_conversation_id"
+        cloud_hint = _cloud_session_hint(environ)
+        if cloud_hint:
+            raise FileNotFoundError(
+                f"No transcript found for conversation '{cid}' under {projects_dir}"
+                f"{cloud_hint}"
+            )
 
     # 4. Fallback: most recently modified transcript, preferring this project
     project_dir = environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
@@ -1892,7 +1914,10 @@ def resolve_transcript_path(
             newest = max(candidates, key=_mtime)
             return newest, newest.stem, "most_recent"
 
-    raise FileNotFoundError(f"Could not locate any Claude Code transcript under {projects_dir}")
+    raise FileNotFoundError(
+        f"Could not locate any Claude Code transcript under {projects_dir}"
+        f"{_cloud_session_hint(environ)}"
+    )
 
 
 def _usage_record(

@@ -153,6 +153,44 @@ class TestClaudeSecurityHardening(unittest.TestCase):
             self.assertTrue(token_usage.is_allowed_config_dir(claude_dir, env=env))
             self.assertFalse(token_usage.is_allowed_config_dir(Path(tmp) / "other", env=env))
 
+    def test_missing_transcript_explains_cloud_sessions(self) -> None:
+        sid = "22222222-2222-2222-2222-222222222222"
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "claude"
+
+            def lookup(cid, **env):
+                return token_usage.resolve_transcript_path(
+                    conversation_id=cid, app_data_dir=str(cfg), env={"HOME": tmp, **env}
+                )
+
+            for cid, base in ((sid, "No transcript found"), (None, "Could not locate any")):
+                with self.subTest(cid=cid):
+                    with self.assertRaisesRegex(FileNotFoundError, f"{base}.*Anthropic's cloud"):
+                        lookup(cid, CLAUDE_CODE_REMOTE="true")
+                    for env in ({}, {"CLAUDE_CODE_REMOTE": "false"}):
+                        with self.assertRaisesRegex(FileNotFoundError, base) as ctx:
+                            lookup(cid, **env)
+                        self.assertNotIn("cloud", str(ctx.exception))
+
+            # A cloud session that does have a transcript still works.
+            _write_claude_transcript(cfg, "-proj", sid, [])
+            _, found, _ = lookup(sid, CLAUDE_CODE_REMOTE="true")
+            self.assertEqual(found, sid)
+            _, found_env, resolved_by = lookup(
+                None, CLAUDE_CODE_REMOTE="true", CLAUDE_CODE_SESSION_ID=sid
+            )
+            self.assertEqual((found_env, resolved_by), (sid, "env_conversation_id"))
+
+            # A remote session with a missing CLAUDE_CODE_SESSION_ID must not fall back
+            # to an unrelated transcript under another project.
+            missing_sid = "33333333-3333-3333-3333-333333333333"
+            with self.assertRaisesRegex(FileNotFoundError, "No transcript found.*Anthropic's cloud"):
+                lookup(None, CLAUDE_CODE_REMOTE="true", CLAUDE_CODE_SESSION_ID=missing_sid)
+
+            # Without a session ID, the most_recent fallback remains intact.
+            _, fallback_cid, fallback_by = lookup(None, CLAUDE_CODE_REMOTE="true")
+            self.assertEqual((fallback_cid, fallback_by), (sid, "most_recent"))
+
     def test_symlink_escape_and_size_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "claude"
