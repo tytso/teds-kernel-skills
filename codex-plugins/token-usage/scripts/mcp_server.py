@@ -582,13 +582,28 @@ LEADERBOARD_TOOL_DEFINITION: Dict[str, Any] = {
     },
 }
 
+# Some hosts drop structuredContent and _meta from the results of tool calls the
+# panel makes, leaving only the text. The panel therefore asks these tools for
+# format="json" and reads the structured result from the text.
+PANEL_FORMAT_PROPERTY: Dict[str, Any] = {
+    "type": "string",
+    "enum": ["text", "json"],
+    "description": "'json' returns the structured result as JSON text (default: text).",
+    "default": "text",
+}
+
+
 GET_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
     "name": GET_PREFS_TOOL_NAME,
     "description": (
         "Show the token-usage plugin's preferences, including whether its status "
         "line provider is selected in Codex's config.toml."
     ),
-    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    "inputSchema": {
+        "type": "object",
+        "properties": {"format": PANEL_FORMAT_PROPERTY},
+        "additionalProperties": False,
+    },
     "annotations": {
         "readOnlyHint": True,
         "destructiveHint": False,
@@ -643,6 +658,7 @@ UPDATE_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
                     "when no explicit thread name exists."
                 ),
             },
+            "format": PANEL_FORMAT_PROPERTY,
         },
         "additionalProperties": False,
     },
@@ -710,6 +726,7 @@ UPDATE_SECURITY_TOOL_DEFINITION: Dict[str, Any] = {
                 "required": ["harness", "source_id"],
                 "additionalProperties": False,
             },
+            "format": PANEL_FORMAT_PROPERTY,
         },
         "additionalProperties": False,
     },
@@ -773,6 +790,7 @@ CHECK_UPDATE_TOOL_DEFINITION: Dict[str, Any] = {
                 "description": "Bypass the one-day cache and query GitHub again (default: false).",
                 "default": False,
             },
+            "format": PANEL_FORMAT_PROPERTY,
         },
         "additionalProperties": False,
     },
@@ -798,7 +816,7 @@ SELF_UPDATE_TOOL_DEFINITION: Dict[str, Any] = {
     ),
     "inputSchema": {
         "type": "object",
-        "properties": {},
+        "properties": {"format": PANEL_FORMAT_PROPERTY},
         "additionalProperties": False,
     },
     "annotations": {
@@ -889,7 +907,28 @@ def _report_result(
     return result
 
 
+def _split_format(arguments: Mapping[str, Any]) -> Tuple[Dict[str, Any], Any]:
+    rest = dict(arguments)
+    return rest, rest.pop("format", "text")
+
+
+def _format_error(fmt: Any) -> Optional[Dict[str, Any]]:
+    if fmt in ("text", "json"):
+        return None
+    return _tool_error("format must be 'text' or 'json'.")
+
+
+def _with_format(result: Dict[str, Any], fmt: Any, payload: Mapping[str, Any]) -> Dict[str, Any]:
+    if fmt == "json":
+        result["content"] = [{"type": "text", "text": json.dumps(payload, default=str)}]
+    return result
+
+
 def _handle_check_update_tool(params: Mapping[str, Any], arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    arguments, fmt = _split_format(arguments)
+    bad_format = _format_error(fmt)
+    if bad_format:
+        return bad_format
     unknown = sorted(set(arguments.keys()) - {"force"})
     if unknown:
         return _tool_error(f"Unknown argument(s): {', '.join(unknown)}")
@@ -924,14 +963,19 @@ def _handle_check_update_tool(params: Mapping[str, Any], arguments: Mapping[str,
     last = report.get("last_update")
     if isinstance(last, dict) and last.get("message"):
         summary += f"\nLast update ({last.get('state')}): {last.get('message')}"
-    return {
+    result = {
         "content": [{"type": "text", "text": summary}],
         "structuredContent": report,
         "isError": False,
     }
+    return _with_format(result, fmt, dict(report, message=summary))
 
 
 def _handle_self_update_tool(params: Mapping[str, Any], arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    arguments, fmt = _split_format(arguments)
+    bad_format = _format_error(fmt)
+    if bad_format:
+        return bad_format
     if arguments:
         return _tool_error(f"Unknown argument(s): {', '.join(sorted(arguments.keys()))}")
     hc_env = preferences.host_config_env()
@@ -942,12 +986,13 @@ def _handle_self_update_tool(params: Mapping[str, Any], arguments: Mapping[str, 
     except OSError as exc:
         return _tool_error(f"Could not start the update: {exc}")
     if not result.get("started"):
-        return {
+        failed = {
             "content": [{"type": "text", "text": f"Update not started: {result.get('error')}"}],
             "structuredContent": result,
             "isError": True,
         }
-    return {
+        return _with_format(failed, fmt, result)
+    started = {
         "content": [
             {
                 "type": "text",
@@ -960,6 +1005,7 @@ def _handle_self_update_tool(params: Mapping[str, Any], arguments: Mapping[str, 
         "structuredContent": result,
         "isError": False,
     }
+    return _with_format(started, fmt, result)
 
 
 def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1243,7 +1289,7 @@ def _handle_leaderboard_tool(params: Mapping[str, Any], arguments: Mapping[str, 
 
 
 def _prefs_result(
-    params: Mapping[str, Any], prefs: Mapping[str, Any], note: Optional[str] = None
+    params: Mapping[str, Any], prefs: Mapping[str, Any], fmt: Any, note: Optional[str] = None
 ) -> Dict[str, Any]:
     lines = [
         f"statusline: {prefs.get('statusline')}",
@@ -1281,18 +1327,26 @@ def _prefs_result(
     }
     if _wants_structured(params):
         result["structuredContent"] = dict(prefs)
-    return result
+    return _with_format(result, fmt, dict(prefs, message=note or ""))
 
 
 def _handle_get_prefs_tool(params: Mapping[str, Any], arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    arguments, fmt = _split_format(arguments)
+    bad_format = _format_error(fmt)
+    if bad_format:
+        return bad_format
     if arguments:
         return _tool_error(f"Unknown argument(s): {', '.join(sorted(arguments))}")
-    return _prefs_result(params, preferences.load_preferences())
+    return _prefs_result(params, preferences.load_preferences(), fmt)
 
 
 def _handle_update_prefs_tool(params: Mapping[str, Any], arguments: Mapping[str, Any]) -> Dict[str, Any]:
     if preferences.env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE"):
         return _tool_error("Preference writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
+    arguments, fmt = _split_format(arguments)
+    bad_format = _format_error(fmt)
+    if bad_format:
+        return bad_format
     unknown = sorted(set(arguments) - preferences.ALLOWED_PREF_KEYS)
     if unknown:
         return _tool_error(f"Unknown argument(s): {', '.join(unknown)}")
@@ -1322,12 +1376,16 @@ def _handle_update_prefs_tool(params: Mapping[str, Any], arguments: Mapping[str,
             note = f"Token-usage status line deselected in {sync.get('settings_path')}."
         else:
             note = "The token-usage status line was not selected; nothing changed."
-    return _prefs_result(params, result, note)
+    return _prefs_result(params, result, fmt, note)
 
 
 def _handle_update_security_tool(params: Mapping[str, Any], arguments: Mapping[str, Any]) -> Dict[str, Any]:
     if preferences.env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE"):
         return _tool_error("Preference writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
+    arguments, fmt = _split_format(arguments)
+    bad_format = _format_error(fmt)
+    if bad_format:
+        return bad_format
     allowed_sec = set(preferences.SECURITY_SETTING_KEYS) | {"delete_stale_source"}
     unknown = sorted(set(arguments) - allowed_sec)
     if unknown:
@@ -1350,6 +1408,7 @@ def _handle_update_security_tool(params: Mapping[str, Any], arguments: Mapping[s
         if "prompt_excerpt_policy" in sec_updates:
             preferences.validate_prompt_excerpt_policy(sec_updates["prompt_excerpt_policy"])
             token_usage.check_excerpt_policy_root(sec_updates["prompt_excerpt_policy"])
+        token_usage.check_restricted_settings(sec_updates)
         if "delete_stale_source" in arguments:
             target = arguments["delete_stale_source"]
             if not isinstance(target, Mapping) or set(target.keys()) != {"harness", "source_id"}:
@@ -1422,14 +1481,7 @@ def _handle_update_security_tool(params: Mapping[str, Any], arguments: Mapping[s
                 _export_followup_needed = False
             _peer_cache.clear()
             _own_meta_cache.clear()
-            sync_err = unified_sync.get("error") if isinstance(unified_sync, Mapping) else None
-            sync_act = unified_sync.get("action") if isinstance(unified_sync, Mapping) else None
-            if sync_err:
-                notes.append(f"Unified rollup disabled, but rollup file cleanup failed: {sync_err}.")
-            elif sync_act == "skipped_env_isolation":
-                notes.append("Unified rollup disabled (rollup file cleanup skipped due to isolation env override).")
-            else:
-                notes.append("Unified rollup disabled and this profile's rollup files removed.")
+            notes.append(unified_rollup.opt_out_message(unified_sync))
     if "profile_label" in sec_updates:
         lbl = result.get("profile_label") or ""
         if result.get("unified_rollup") and not export_triggered:
@@ -1438,7 +1490,7 @@ def _handle_update_security_tool(params: Mapping[str, Any], arguments: Mapping[s
             if isinstance(result.get("unified_rollup_sync"), dict):
                 result["unified_rollup_sync"]["export_spawned"] = spawned
         notes.append(f"Profile label set to {lbl!r}." if lbl else "Profile label cleared.")
-    return _prefs_result(params, result, " ".join(notes) or None)
+    return _prefs_result(params, result, fmt, " ".join(notes) or None)
 
 
 # thread ID -> (rollout path, rollout mtime/size, monotonic time, report)

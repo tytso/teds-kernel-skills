@@ -130,6 +130,7 @@ def main(argv: Optional[List[str]] = None, env: Optional[Mapping[str, str]] = No
         try:
             if "prompt_excerpt_policy" in updates:
                 token_usage.check_excerpt_policy_root(updates["prompt_excerpt_policy"], env=environ)
+                token_usage.check_restricted_settings(updates, env=environ)
             prefs = preferences.save_security_settings(updates, env=environ)
         except (ValueError, PermissionError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)

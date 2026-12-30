@@ -104,6 +104,11 @@ if [ -z "$rollup_dir" ]; then
     fi
 fi
 
+# The plugins accept a leading ~/ too, but systemd and launchd would pass it on unexpanded.
+case "$rollup_dir" in
+    "~/"*) rollup_dir="$HOME/${rollup_dir#"~/"}" ;;
+esac
+
 # Strictly validate rollup_dir against injection, control chars, traversal, forbidden roots, and symlinks.
 validate_path() {
     local p="$1"
@@ -201,7 +206,12 @@ while cur and cur != "/":
 validate_path "$rollup_dir" "TOKEN_USAGE_ROLLUP_DIR" 1
 
 if [ "$target" = "systemd" ]; then
-    env_dir="${env_dir_override:-${XDG_CONFIG_HOME:-$HOME/.config}/environment.d}"
+    # The XDG specification says to ignore a relative XDG_CONFIG_HOME.
+    config_home="$HOME/.config"
+    case "${XDG_CONFIG_HOME:-}" in
+        /*) config_home="$XDG_CONFIG_HOME" ;;
+    esac
+    env_dir="${env_dir_override:-$config_home/environment.d}"
     validate_path "$env_dir" "environment.d directory" 0
     conf_file="$env_dir/90-token-usage.conf"
     if [ "$apply" -eq 0 ]; then

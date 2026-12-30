@@ -479,6 +479,17 @@ class TestSyncRollupEnvScript(unittest.TestCase):
         self.assertEqual(conf.stat().st_mode & 0o777, 0o600)
         self.assertEqual(conf.read_text(encoding="utf-8"), f'TOKEN_USAGE_ROLLUP_DIR="{target_dir}"\n')
 
+    def test_expands_tilde_and_ignores_relative_xdg_config_home(self) -> None:
+        for args, extra in ((("--dir", "~/my rollups"), {}), ((), {"TOKEN_USAGE_ROLLUP_DIR": "~/my rollups"})):
+            r = self._run(*args, "--target", "systemd", env_extra=dict(extra, XDG_CONFIG_HOME="relative"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f'TOKEN_USAGE_ROLLUP_DIR="{self.tmp / "my rollups"}"', r.stdout)
+            self.assertIn(f"# File: {self.tmp}/.config/environment.d/90-token-usage.conf", r.stdout)
+        r = self._run("--dir", "~/x", "--target", "systemd", env_extra={"XDG_CONFIG_HOME": str(self.tmp / "cfg")})
+        self.assertIn(f"# File: {self.tmp}/cfg/environment.d/", r.stdout)
+        for bad in ("~", "~/", "~other/x"):
+            self.assertNotEqual(self._run("--dir", bad, "--target", "shell").returncode, 0, bad)
+
     def test_rejects_injection_traversal_relative_and_symlinks(self) -> None:
         env_dir = self.tmp / "env.d"
         env_dir.mkdir()
@@ -520,6 +531,33 @@ class TestSyncRollupEnvScript(unittest.TestCase):
         r_sym = self._run("--dir", str(real_dir), "--target", "systemd", "--env-dir", str(env_dir), "--apply")
         self.assertNotEqual(r_sym.returncode, 0)
         self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP\n")
+
+
+class TestClaudeUninstallScript(unittest.TestCase):
+    def test_uninstall_runs_the_newest_cached_admin_cli_without_jq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for version in ("1.9.0", "1.10.0", "1.10.0-rc1"):
+                scripts = root / "cfg/plugins/cache/teds-token-usage/token-usage" / version / "scripts"
+                scripts.mkdir(parents=True)
+                (scripts / "token_usage_admin.py").write_text(f"import sys; print('ADMIN', '{version}', *sys.argv[1:])\n")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for tool, body in (("claude", 'echo "claude $*"'), ("jq", "echo jq was called; exit 1")):
+                (bin_dir / tool).write_text(f"#!/bin/sh\n{body}\n")
+                (bin_dir / tool).chmod(0o755)
+            env = {
+                "HOME": tmp, "CLAUDE_CONFIG_DIR": str(root / "cfg"),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+            r = subprocess.run(
+                ["bash", str(REPO_ROOT / "scripts" / "install-claude-token-usage.sh"), "uninstall"],
+                env=env, capture_output=True, text=True, timeout=20, check=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("ADMIN 1.10.0 prepare-uninstall --yes\n", r.stdout)
+            self.assertIn("claude plugin uninstall token-usage@teds-token-usage", r.stdout)
+            self.assertNotIn("jq", r.stdout)
 
 
 if __name__ == "__main__":

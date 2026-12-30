@@ -422,6 +422,12 @@ The quota percentages *do* include all of these, because quota is per account.
 - **Restricting the plugin**: Set these environment variables to `1` before
   starting Claude Code:
   - `TOKEN_USAGE_CURRENT_SESSION_ONLY` reports only on the current session.
+    It also refuses changes that would share more later: turning Unified on,
+    changing the profile label, and enabling prompt excerpts for anything but
+    the current session. Turning Unified or excerpts off always works, and
+    turning Unified off still deletes this profile's rollup files.
+  - `TOKEN_USAGE_DISABLE_LEADERBOARD` turns off the leaderboard, turning
+    Unified on, and changing the profile label.
   - `TOKEN_USAGE_DISABLE_PREFS_WRITE` stops the plugin, and anything that
     asks it to, from changing its preferences or security settings.
   - `TOKEN_USAGE_DISABLE_SELF_UPDATE` turns off updates from within the plugin.

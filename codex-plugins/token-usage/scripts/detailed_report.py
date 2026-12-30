@@ -110,6 +110,7 @@ def main(argv: Optional[List[str]] = None, env: Optional[Mapping[str, str]] = No
         }
         try:
             token_usage.check_excerpt_policy_root(policy_update, env=environ)
+            token_usage.check_restricted_settings({"prompt_excerpt_policy": policy_update}, env=environ)
             prefs = preferences.save_security_settings(
                 {"prompt_excerpt_policy": policy_update},
                 env=environ,

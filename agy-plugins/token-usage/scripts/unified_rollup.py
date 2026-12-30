@@ -3126,6 +3126,25 @@ def delete_own_rollups(
     return result
 
 
+def opt_out_message(sync: Any) -> str:
+    """Say what opting out did to this profile's rollup files, from its unified_rollup_sync.
+
+    Claim removal only when files were removed: users rely on this to know
+    that their exported history is gone.
+    """
+    sync = sync if isinstance(sync, Mapping) else {}
+    if sync.get("error"):
+        return f"Unified rollup disabled, but rollup file cleanup failed: {sync['error']}"
+    if sync.get("action") == "delete_skipped_env_isolation":
+        return (
+            "Unified rollup disabled. Rollup files were not removed, because this session's environment "
+            "overrides isolate it from the shared rollup directory."
+        )
+    if sync.get("deleted") is True:
+        return "Unified rollup disabled and this profile's rollup files removed."
+    return "Unified rollup disabled. This profile had no rollup files to remove."
+
+
 def forget_published(
     harness: str,
     source_id: str,

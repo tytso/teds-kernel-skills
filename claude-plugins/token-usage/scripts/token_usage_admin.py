@@ -20,6 +20,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import secrets
 import shlex
 import stat
@@ -89,16 +90,12 @@ _OWNED_STATE_FILES = frozenset(
         ".last_rollup_export_fail",
         unified_rollup.PUBLISHED_RECORD_NAME,
         unified_rollup.PUBLISHED_LOCK_NAME,
-        "history_index.sqlite3",
-        "history_index.sqlite3-wal",
-        "history_index.sqlite3-shm",
-        "history_index_v3.sqlite3",
-        "history_index_v3.sqlite3-wal",
-        "history_index_v3.sqlite3-shm",
-        "token-usage-index.sqlite3",
-        "token-usage-index.sqlite3-wal",
-        "token-usage-index.sqlite3-shm",
     }
+)
+# The history indexes, SQLite's files beside them, and the copies that
+# _quarantine_corrupt_index_db() sets aside, which hold conversation titles too.
+_OWNED_INDEX_RE = re.compile(
+    r"(history_index|history_index_v3|token-usage-index)\.sqlite3(-journal|(-wal|-shm)?(\.corrupt\.[0-9]+)?)"
 )
 _OWNED_STATE_SUBDIRS = frozenset({"update", "telemetry", "reports"})
 
@@ -391,12 +388,16 @@ def _cleanup_codex_toml(config_path: Path, prev_statusline: Any = None) -> bool:
                 if m and re.search(r'tool\s*=\s*["\']' + re.escape(CODEX_STATUSLINE_TOOL) + r'["\']', m.group("value")):
                     target_idx = idx
                     target_indent = m.group("indent")
+                    depth, ml_quote = _scan_toml_line(line, depth, ml_quote)
                     break
         depth, ml_quote = _scan_toml_line(line, depth, ml_quote)
     if target_idx is None:
         return False
-    if isinstance(prev_statusline, str) and prev_statusline.strip():
-        lines[target_idx] = f"{target_indent}status_line_provider = {prev_statusline.strip()}"
+    if depth != 0 or ml_quote is not None:
+        return False  # The value continues on later lines, which a one-line edit would orphan.
+    prev = prev_statusline.strip().replace("\t", " ") if isinstance(prev_statusline, str) else ""
+    if prev and prev.isprintable():
+        lines[target_idx] = f"{target_indent}status_line_provider = {prev}"
     else:
         del lines[target_idx]
     return _atomic_write_text(config_path, "\n".join(lines) + "\n")
@@ -926,7 +927,8 @@ def _remove_owned_state_dir(
                 continue
             if entry.name in keep:
                 continue
-            if entry.name in _OWNED_STATE_FILES and stat.S_ISREG(est.st_mode):
+            owned = entry.name in _OWNED_STATE_FILES or _OWNED_INDEX_RE.fullmatch(entry.name)
+            if owned and stat.S_ISREG(est.st_mode):
                 entry.unlink()
                 removed_any = True
             elif entry.name in _OWNED_STATE_SUBDIRS and stat.S_ISDIR(est.st_mode):
@@ -952,6 +954,7 @@ def _cmd_enable_unified(args: argparse.Namespace, env: Dict[str, str]) -> int:
     if getattr(args, "label", None) is not None:
         updates["profile_label"] = args.label
     try:
+        token_usage.check_restricted_settings(updates, env=env)
         prefs = preferences.save_security_settings(updates, env=env)
     except (ValueError, PermissionError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1001,6 +1004,7 @@ def _cmd_disable_unified(args: argparse.Namespace, env: Dict[str, str]) -> int:
 def _cmd_set_label(label: str, fmt: str, env: Dict[str, str]) -> int:
     print(f"Target state directory: {preferences.get_state_dir(env=env)}", file=sys.stderr)
     try:
+        token_usage.check_restricted_settings({"profile_label": label}, env=env)
         prefs = preferences.save_security_settings({"profile_label": label}, env=env)
     except (ValueError, PermissionError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

@@ -820,7 +820,7 @@
     .unified-bar-seg.h-claude { background: var(--bar-ok); }
     .unified-bar-seg.h-codex { background: #a855f7; }
     .unified-sources { display: flex; flex-direction: column; gap: 6px; }
-    .unified-src-row { display: grid; grid-template-columns: minmax(110px, 1.3fr) auto auto auto auto; align-items: center; gap: 10px; font-size: 12px; padding: 4px 0; border-bottom: 1px solid var(--border); }
+    .unified-src-row { display: grid; grid-template-columns: minmax(110px, 1.3fr) auto auto auto auto; align-items: center; gap: 10px; font-size: 12px; padding: 4px 0; border-bottom: 1px solid var(--border-primary); }
     .unified-src-row:last-child { border-bottom: none; }
     .unified-src-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .unified-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
@@ -830,20 +830,20 @@
     .unified-dot.h-off { background: var(--text-tertiary); opacity: 0.45; }
     .unified-src-status { font-size: 11px; color: var(--text-tertiary); white-space: nowrap; }
     .unified-src-status.warn { color: var(--bar-warn); }
-    .unified-src-status.err { color: var(--bar-danger); }
+    .unified-src-status.err { color: var(--text-danger); }
     .stale-badge { display: inline-block; font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--bg-tertiary); color: var(--bar-warn); margin-left: 4px; }
     .weekly-bars { display: flex; flex-direction: column; gap: 6px; }
     .weekly-row { display: grid; grid-template-columns: 78px 1fr auto; align-items: center; gap: 10px; font-size: 11.5px; }
     .weekly-track { height: 10px; border-radius: 999px; background: var(--bg-tertiary); overflow: hidden; }
     .weekly-fill { height: 100%; border-radius: 999px; background: var(--accent); }
     .weekly-val { font-variant-numeric: tabular-nums; color: var(--text-secondary); white-space: nowrap; }
-    .cmd-box { margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: var(--bg-tertiary); border: 1px solid var(--border); font-size: 11.5px; }
+    .cmd-box { margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: var(--bg-tertiary); border: 1px solid var(--border-primary); font-size: 11.5px; }
     .cmd-box-label { color: var(--text-secondary); margin-bottom: 5px; }
     .cmd-box-row { display: flex; gap: 6px; align-items: center; }
-    .cmd-input { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-primary); color: var(--text-primary); }
+    .cmd-input { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; padding: 4px 6px; border: 1px solid var(--border-primary); border-radius: 4px; background: var(--bg-primary); color: var(--text-primary); }
     .label-edit-row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
-    .label-input { flex: 1; max-width: 220px; font-size: 12px; padding: 4px 7px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-primary); color: var(--text-primary); }
-    .wizard-disclosure { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+    .label-input { flex: 1; max-width: 220px; font-size: 12px; padding: 4px 7px; border: 1px solid var(--border-primary); border-radius: 4px; background: var(--bg-primary); color: var(--text-primary); }
+    .wizard-disclosure { margin-top: 10px; border-top: 1px solid var(--border-primary); padding-top: 8px; }
     .wizard-toggle { background: none; border: none; color: var(--text-secondary); font-size: 12px; cursor: pointer; padding: 2px 0; font-weight: 500; }
     .wizard-toggle:hover { color: var(--text-primary); }
     .auto-mode-card { margin-top: 8px; padding: 9px 10px; border-radius: 6px; border: 1px solid var(--bar-warn); background: var(--bg-tertiary); font-size: 11.5px; }
@@ -965,6 +965,8 @@
         displayedLbWindow: "all",
         displayedLbSort: "tokens",
         drilldownAppDataDir: "",
+        drilldownAllSubagents: false,
+        userIncludeSubagents: true,
         unifiedDisabledInSession: false,
         liveEnabled: false,
         liveTimer: 0,
@@ -1205,12 +1207,26 @@
         return Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
       }
 
+      // Unified totals always include subagents, and so must a session opened
+      // from them, or it would not match the row that was clicked. The user's
+      // own choice is kept for every other view.
+      function includeSubagents() {
+        if (state.activeView === "leaderboard" && state.lbScope === "unified") return true;
+        if (state.isDrilldown && state.drilldownAllSubagents) return true;
+        return state.userIncludeSubagents;
+      }
+
       function updateRefreshControl() {
         var can = canCallTools();
         elRefreshBtn.hidden = !can;
         elRefreshBtn.disabled = !can || state.loading;
         elRefreshBtn.textContent = state.loading ? "Refreshing..." : "Refresh";
-        elViewTabs.hidden = !can;
+        // A standalone snapshot can switch only between the views it holds.
+        var snapshotTabs = !can && Boolean(
+          state.lastSessionReport && (state.lastBreakdownReport || state.lastSessionReport.breakdown_summary)
+        );
+        elViewTabs.hidden = !can && !snapshotTabs;
+        elTabLeaderboard.hidden = !can;
         elSettingsBtn.hidden = !can;
         elLiveBtn.hidden = !can || state.activeView === "leaderboard";
         elLiveBtn.classList.toggle("live-on", state.liveEnabled);
@@ -1224,6 +1240,7 @@
         elFooterNote.textContent = state.activeView === "leaderboard" ? LEADERBOARD_FOOTER : SESSION_FOOTER;
         var inUnified = state.activeView === "leaderboard" && state.lbScope === "unified";
         elSubToggle.disabled = inUnified;
+        elSubToggle.checked = includeSubagents();
         elSubLabel.title = inUnified
           ? "Unified mode always includes subagents across all profiles"
           : "Include spawned subagent conversations";
@@ -1941,10 +1958,12 @@
             state.prefs = p;
             state.profileLabelDraft = String(p.profile_label || "");
             state.profileLabelSyncedFrom = p;
-            if (!p.prompt_excerpt_policy || !p.prompt_excerpt_policy.enabled) {
+            if (state.excerptMode && !(p.prompt_excerpt_policy && p.prompt_excerpt_policy.enabled)) {
+              // Consent was withdrawn: take the excerpts off the screen now.
               state.excerptMode = false;
               state.lastBreakdownReport = null;
-              state.selectionGen += 1;
+              renderActiveView();
+              if (state.activeView === "breakdown") triggerBreakdownRefresh();
             }
             if (updates && updates.unified_rollup === false && !p.unified_rollup) {
               state.unifiedDisabledInSession = true;
@@ -3503,7 +3522,7 @@
         if (!report || typeof report !== "object") return false;
         var cid = breakdownTargetCid();
         if (cid && report.conversation_id && report.conversation_id !== cid) return false;
-        if (typeof report.include_subagents === "boolean" && report.include_subagents !== Boolean(elSubToggle.checked)) return false;
+        if (typeof report.include_subagents === "boolean" && report.include_subagents !== includeSubagents()) return false;
         if (requireFullBreakdown) {
           if (!report.breakdown) return false;
           if (Boolean(report.breakdown.prompt_excerpts_included) !== Boolean(state.excerptMode)) return false;
@@ -3632,7 +3651,8 @@
             if (!state.isDrilldown) state.selectedName = "";
           }
           if (typeof report.include_subagents === "boolean") {
-            elSubToggle.checked = report.include_subagents;
+            state.userIncludeSubagents = report.include_subagents;
+            state.drilldownAllSubagents = false;
           }
         } else if (cid && !state.selectedCid) {
           state.selectedCid = cid;
@@ -3750,7 +3770,7 @@
 
       function buildRefreshArgs(forceRefreshQuota, includeQuota, overrideCid) {
         var args = {
-          include_subagents: Boolean(elSubToggle.checked),
+          include_subagents: includeSubagents(),
           include_quota: includeQuota !== undefined ? Boolean(includeQuota) : !state.isDrilldown,
           force_refresh_quota: Boolean(forceRefreshQuota),
           // JSON in the text content: the Claude desktop host drops structuredContent
@@ -3833,7 +3853,7 @@
         if (!fromLive) showBanner("");
         // JSON in the text content, as for the session report: the host may
         // drop structuredContent from calls the panel makes.
-        var args = { include_subagents: Boolean(elSubToggle.checked), format: "json" };
+        var args = { include_subagents: includeSubagents(), format: "json" };
         var cid = breakdownTargetCid();
         if (cid) args.conversation_id = cid;
         if (!state.isDrilldown && typeof state.toolArgs.transcript_path === "string" && state.toolArgs.transcript_path) {
@@ -3881,6 +3901,7 @@
         state.drilldownAppDataDir = (state.lbToolArgs && typeof state.lbToolArgs.app_data_dir === "string")
           ? state.lbToolArgs.app_data_dir
           : "";
+        state.drilldownAllSubagents = state.lbScope === "unified";
         state.selectedCid = cid || "";
         state.selectedName = name || "";
         state.excerptMode = false;
@@ -3920,7 +3941,7 @@
           scope: state.lbScope,
           sort_by: state.lbSort,
           limit: state.lbLimit,
-          include_subagents: state.lbScope === "unified" ? true : Boolean(elSubToggle.checked),
+          include_subagents: includeSubagents(),
           include_quota: false,
           // JSON in the text content: the Claude desktop host drops structuredContent
           // and _meta from calls the panel makes, so the report has to travel as text.
@@ -4039,6 +4060,11 @@
         }
       }
 
+      elTabBreakdown.addEventListener("click", function () { switchView("breakdown"); });
+      elTabSession.addEventListener("click", function () {
+        switchView("session");
+      });
+
       // Standalone snapshot (token_usage.py --format html): no host to talk to.
       if (window.__TOKEN_USAGE_REPORT__) {
         if (!document.documentElement.getAttribute("data-theme") &&
@@ -4047,6 +4073,8 @@
         }
         elSubLabel.hidden = true;
         var snapshot = window.__TOKEN_USAGE_REPORT__;
+        // A --breakdown snapshot carries the session totals too.
+        if (snapshot.breakdown && snapshot.combined_totals) state.lastSessionReport = snapshot;
         renderReport(snapshot, { fromHost: true });
         var stamp = snapshot.mode === "leaderboard"
           ? (snapshot.window && snapshot.window.until ? "As of " + snapshot.window.until : "")
@@ -4062,10 +4090,6 @@
         if (state.activeView === "leaderboard") triggerLeaderboardRefresh();
         else if (state.activeView === "breakdown") triggerBreakdownRefresh();
         else triggerRefresh(true, !state.isDrilldown);
-      });
-      elTabBreakdown.addEventListener("click", function () { switchView("breakdown"); });
-      elTabSession.addEventListener("click", function () {
-        switchView("session");
       });
       elTabLeaderboard.addEventListener("click", function () { switchView("leaderboard"); });
       elLiveBtn.addEventListener("click", toggleLiveWatch);
@@ -4097,6 +4121,8 @@
       });
 
       elSubToggle.addEventListener("change", function () {
+        state.userIncludeSubagents = Boolean(elSubToggle.checked);
+        state.drilldownAllSubagents = false;
         state.selectionGen += 1;
         state.lastSessionReport = null;
         state.lastBreakdownReport = null;

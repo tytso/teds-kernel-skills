@@ -611,6 +611,20 @@
       white-space: pre-wrap;
     }
 
+    .notice-banner {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-primary);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      white-space: pre-wrap;
+    }
+
     .table-wrap { overflow-x: auto; }
 
     table {
@@ -958,6 +972,8 @@
         displayedLbWindow: "all",
         displayedLbSort: "tokens",
         drilldownAppDataDir: "",
+        drilldownAllSubagents: false,
+        userIncludeSubagents: true,
         unifiedDisabledInSession: false,
         profileLabelDraft: "",
         profileLabelSyncedFrom: null,
@@ -1170,6 +1186,15 @@
         elNotice.appendChild(dismiss);
       }
 
+      // Unified totals always include subagents, and so must a session opened
+      // from them, or it would not match the row that was clicked. The user's
+      // own choice is kept for every other view.
+      function includeSubagents() {
+        if (state.activeView === "leaderboard" && state.lbScope === "unified") return true;
+        if (state.isDrilldown && state.drilldownAllSubagents) return true;
+        return state.userIncludeSubagents;
+      }
+
       function updateControls() {
         var canCallTools = Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
         elRefreshBtn.hidden = !canCallTools;
@@ -1183,6 +1208,7 @@
         elTabLeaderboard.classList.toggle("active", state.activeView === "leaderboard");
         var subLocked = state.activeView === "leaderboard" && state.lbScope === "unified";
         elSubToggle.disabled = subLocked;
+        elSubToggle.checked = includeSubagents();
         if (elSubToggle.parentElement) {
           elSubToggle.parentElement.setAttribute(
             "title",
@@ -1814,9 +1840,12 @@
             state.prefs = res.structuredContent;
             state.profileLabelDraft = String(state.prefs.profile_label || "");
             state.profileLabelSyncedFrom = state.prefs;
-            if (!state.prefs.prompt_excerpt_policy || !state.prefs.prompt_excerpt_policy.enabled) {
+            if (state.excerptMode && !(state.prefs.prompt_excerpt_policy && state.prefs.prompt_excerpt_policy.enabled)) {
+              // Consent was withdrawn: take the excerpts off the screen now.
               state.excerptMode = false;
               state.lastBreakdownReport = null;
+              renderActiveView();
+              if (state.activeView === "breakdown") triggerBreakdownRefresh();
             }
           }
           if (updates && updates.unified_rollup === false) {
@@ -1825,7 +1854,8 @@
             state.lbScope = "harness";
             state.displayedLbScope = "harness";
             state.lastLeaderboardReport = null;
-            state.prefsMessage = "Unified rollup disabled and exported rollup files deleted.";
+            var optOut = state.prefs && state.prefs.unified_rollup_sync;
+            state.prefsMessage = (optOut && optOut.message) || "Unified rollup disabled.";
             renderSettingsPanel();
             renderActiveView();
             if (state.activeView === "leaderboard") triggerLeaderboardRefresh();
@@ -3171,7 +3201,7 @@
         if (!report || typeof report !== "object") return false;
         var cid = breakdownTargetCid();
         if (cid && report.conversation_id && report.conversation_id !== cid) return false;
-        if (typeof report.include_subagents === "boolean" && report.include_subagents !== Boolean(elSubToggle.checked)) return false;
+        if (typeof report.include_subagents === "boolean" && report.include_subagents !== includeSubagents()) return false;
         if (requireFullBreakdown) {
           if (!report.breakdown) return false;
           if (Boolean(report.breakdown.prompt_excerpts_included) !== Boolean(state.excerptMode)) return false;
@@ -3538,7 +3568,8 @@
             if (!state.isDrilldown) state.selectedName = "";
           }
           if (typeof report.include_subagents === "boolean") {
-            elSubToggle.checked = report.include_subagents;
+            state.userIncludeSubagents = report.include_subagents;
+            state.drilldownAllSubagents = false;
           }
         } else if (cid && !state.selectedCid) {
           state.selectedCid = cid;
@@ -3648,7 +3679,7 @@
 
       function buildSessionArgs(forceRefreshQuota, includeQuota, overrideCid) {
         var args = {
-          include_subagents: Boolean(elSubToggle.checked),
+          include_subagents: includeSubagents(),
           include_quota: includeQuota !== undefined ? Boolean(includeQuota) : !state.isDrilldown,
           force_refresh_quota: Boolean(forceRefreshQuota),
           format: "markdown"
@@ -3723,7 +3754,7 @@
         var selGen = state.selectionGen;
         updateControls();
         showBanner("");
-        var args = { include_subagents: Boolean(elSubToggle.checked), format: "markdown" };
+        var args = { include_subagents: includeSubagents(), format: "markdown" };
         var cid = breakdownTargetCid();
         if (cid) args.conversation_id = cid;
         if (!state.isDrilldown && state.toolArgs.transcript_path) args.transcript_path = state.toolArgs.transcript_path;
@@ -3755,6 +3786,7 @@
         state.drilldownAppDataDir = (state.lbToolArgs && typeof state.lbToolArgs.app_data_dir === "string")
           ? state.lbToolArgs.app_data_dir
           : "";
+        state.drilldownAllSubagents = state.lbScope === "unified";
         state.selectedCid = cid || "";
         state.selectedName = name || "";
         state.excerptMode = false;
@@ -3792,7 +3824,7 @@
           scope: reqScope,
           sort_by: state.lbSort,
           limit: state.lbLimit,
-          include_subagents: reqScope === "unified" ? true : Boolean(elSubToggle.checked),
+          include_subagents: includeSubagents(),
           include_quota: false,
           format: "markdown"
         };
@@ -3920,6 +3952,8 @@
         else triggerSessionRefresh(true, !state.isDrilldown);
       });
       elSubToggle.addEventListener("change", function () {
+        state.userIncludeSubagents = Boolean(elSubToggle.checked);
+        state.drilldownAllSubagents = false;
         state.selectionGen += 1;
         state.lastSessionReport = null;
         state.lastBreakdownReport = null;

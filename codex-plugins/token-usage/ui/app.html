@@ -948,6 +948,8 @@
         displayedLbWindow: "all",
         displayedLbSort: "tokens",
         drilldownAppDataDir: "",
+        drilldownAllSubagents: false,
+        userIncludeSubagents: true,
         unifiedDisabledInSession: false,
         liveEnabled: false,
         liveTimer: 0,
@@ -1181,12 +1183,26 @@
         return Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
       }
 
+      // Unified totals always include subagents, and so must a session opened
+      // from them, or it would not match the row that was clicked. The user's
+      // own choice is kept for every other view.
+      function includeSubagents() {
+        if (state.activeView === "leaderboard" && state.lbScope === "unified") return true;
+        if (state.isDrilldown && state.drilldownAllSubagents) return true;
+        return state.userIncludeSubagents;
+      }
+
       function updateRefreshControl() {
         var can = canCallTools();
         elRefreshBtn.hidden = !can;
         elRefreshBtn.disabled = !can || state.loading;
         elRefreshBtn.textContent = state.loading ? "Refreshing..." : "Refresh";
-        elViewTabs.hidden = !can;
+        // A standalone snapshot can switch only between the views it holds.
+        var snapshotTabs = !can && Boolean(
+          state.lastSessionReport && (state.lastBreakdownReport || state.lastSessionReport.breakdown_summary)
+        );
+        elViewTabs.hidden = !can && !snapshotTabs;
+        elTabLeaderboard.hidden = !can;
         elSettingsBtn.hidden = !can;
         elLiveBtn.hidden = !can || state.activeView === "leaderboard";
         elLiveBtn.classList.toggle("live-on", state.liveEnabled);
@@ -1199,6 +1215,7 @@
         elTabLeaderboard.setAttribute("aria-selected", state.activeView === "leaderboard" ? "true" : "false");
         var subLocked = state.activeView === "leaderboard" && state.lbScope === "unified";
         elSubToggle.disabled = subLocked;
+        elSubToggle.checked = includeSubagents();
         if (elSubLabel) {
           elSubLabel.setAttribute(
             "title",
@@ -1644,12 +1661,13 @@
         if (!canCallTools()) return Promise.resolve();
         state.updateBusy = true;
         renderSettingsPanel();
-        return sendRequest("tools/call", { name: TOOL_CHECK_UPDATE, arguments: { force: Boolean(force) } }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
+        return sendRequest("tools/call", { name: TOOL_CHECK_UPDATE, arguments: { force: Boolean(force), format: "json" } }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
           state.updateBusy = false;
           var unwrapped = unwrapToolResult(res);
-          if (unwrapped && !unwrapped.isError && unwrapped.structuredContent) {
+          var report = unwrapped && !unwrapped.isError ? payloadFromResult(unwrapped) : null;
+          if (report) {
             state.updatePollErrors = 0;
-            applyUpdateReport(unwrapped.structuredContent);
+            applyUpdateReport(report);
           } else if (state.updateWatching) {
             state.updatePollErrors += 1;
             if (state.updatePollErrors < 3) {
@@ -1703,11 +1721,11 @@
         state.updateBusy = true;
         state.updateMessage = "Starting update...";
         renderSettingsPanel();
-        sendRequest("tools/call", { name: TOOL_SELF_UPDATE, arguments: {} }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
+        sendRequest("tools/call", { name: TOOL_SELF_UPDATE, arguments: { format: "json" } }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
           state.updateBusy = false;
           state.updateConfirm = false;
           var unwrapped = unwrapToolResult(res);
-          var sc = (unwrapped && unwrapped.structuredContent) || {};
+          var sc = payloadFromResult(unwrapped) || {};
           if (!unwrapped || unwrapped.isError || !sc.started) {
             state.updateMessage = "Update not started: " + (sc.error || "unknown error");
             renderSettingsPanel();
@@ -1731,9 +1749,26 @@
         });
       }
 
+      // Some hosts drop structuredContent and _meta from the results of calls the
+      // panel makes, so the panel asks for format "json" and falls back to parsing
+      // the text content.
+      function payloadFromResult(res, metaKey) {
+        if (!res) return null;
+        if (res.structuredContent) return res.structuredContent;
+        if (metaKey && res._meta && res._meta[metaKey]) return res._meta[metaKey];
+        var text = resultText(res, "");
+        if (text.charAt(0) !== "{") return null;
+        try {
+          var parsed = JSON.parse(text);
+          return parsed && typeof parsed === "object" ? parsed : null;
+        } catch (e) {
+          return null;
+        }
+      }
+
       function prefsFromResult(res) {
         if (!res || res.isError) return null;
-        return res.structuredContent || (res._meta && res._meta["token-usage/preferences"]) || null;
+        return payloadFromResult(res, "token-usage/preferences");
       }
 
       function resultText(res, fallback) {
@@ -1743,9 +1778,14 @@
         return fallback;
       }
 
+      function resultMessage(res, payload, fallback) {
+        if (payload && typeof payload.message === "string") return payload.message;
+        return resultText(res, fallback);
+      }
+
       function loadPreferences() {
         if (!canCallTools()) return Promise.resolve();
-        return sendRequest("tools/call", { name: TOOL_GET_PREFS, arguments: {} }).then(function (raw) {
+        return sendRequest("tools/call", { name: TOOL_GET_PREFS, arguments: { format: "json" } }).then(function (raw) {
           var res = unwrapToolResult(raw);
           var p = prefsFromResult(res);
           if (p) {
@@ -1769,11 +1809,11 @@
         state.prefsMessage = "Saving...";
         state.prefsCommandFallback = "";
         renderSettingsPanel();
-        return sendRequest("tools/call", { name: TOOL_UPDATE_PREFS, arguments: updates }).then(function (raw) {
+        return sendRequest("tools/call", { name: TOOL_UPDATE_PREFS, arguments: Object.assign({ format: "json" }, updates) }).then(function (raw) {
           var res = unwrapToolResult(raw);
           var p = prefsFromResult(res);
           if (p) state.prefs = p;
-          var text = resultText(res, res && res.isError ? "Failed to save preference." : "");
+          var text = resultMessage(res, p, res && res.isError ? "Failed to save preference." : "");
           state.prefsMessage = text.split("\n")[0];
           if (res && res.isError) state.prefsCommandFallback = settingsCommand(updates);
           renderSettingsPanel();
@@ -1791,14 +1831,21 @@
         state.prefsMessage = "Saving...";
         state.prefsCommandFallback = "";
         renderSettingsPanel();
-        return sendRequest("tools/call", { name: TOOL_UPDATE_SECURITY, arguments: updates }, REPORT_REQUEST_TIMEOUT_MS).then(function (raw) {
+        return sendRequest("tools/call", { name: TOOL_UPDATE_SECURITY, arguments: Object.assign({ format: "json" }, updates) }, REPORT_REQUEST_TIMEOUT_MS).then(function (raw) {
           var res = unwrapToolResult(raw);
           var p = prefsFromResult(res);
           if (p) {
             state.prefs = p;
             state.profileLabelDraft = null;
+            if (state.excerptMode && !(p.prompt_excerpt_policy && p.prompt_excerpt_policy.enabled)) {
+              // Consent was withdrawn: take the excerpts off the screen now.
+              state.excerptMode = false;
+              state.lastBreakdownReport = null;
+              renderActiveView();
+              if (state.activeView === "breakdown") triggerBreakdownRefresh();
+            }
           }
-          var text = resultText(res, res && res.isError ? "Failed to save security setting." : "");
+          var text = resultMessage(res, p, res && res.isError ? "Failed to save security setting." : "");
           if (res && res.isError) {
             var fbCmd = settingsCommand(updates);
             state.prefsMessage = text.split("\n")[0];
@@ -1811,7 +1858,7 @@
               state.lbScope = "harness";
               state.displayedLbScope = "harness";
               state.lastLeaderboardReport = null;
-              state.prefsMessage = text.split("\n")[0] || "Unified rollup disabled and rollup files removed.";
+              state.prefsMessage = text.split("\n")[0] || "Unified rollup disabled.";
               renderActiveView();
               if (state.activeView === "leaderboard") triggerLeaderboardRefresh();
             } else if (updates && updates.unified_rollup === true) {
@@ -3344,7 +3391,7 @@
         if (!report || typeof report !== "object") return false;
         var cid = breakdownTargetCid();
         if (cid && report.conversation_id && report.conversation_id !== cid) return false;
-        if (typeof report.include_subagents === "boolean" && report.include_subagents !== Boolean(elSubToggle.checked)) return false;
+        if (typeof report.include_subagents === "boolean" && report.include_subagents !== includeSubagents()) return false;
         if (requireFullBreakdown) {
           if (!report.breakdown) return false;
           if (Boolean(report.breakdown.prompt_excerpts_included) !== Boolean(state.excerptMode)) return false;
@@ -3473,7 +3520,8 @@
             if (!state.isDrilldown) state.selectedName = "";
           }
           if (typeof report.include_subagents === "boolean") {
-            elSubToggle.checked = report.include_subagents;
+            state.userIncludeSubagents = report.include_subagents;
+            state.drilldownAllSubagents = false;
           }
         } else if (cid && !state.selectedCid) {
           state.selectedCid = cid;
@@ -3591,7 +3639,7 @@
 
       function buildRefreshArgs(forceRefreshQuota, includeQuota, overrideCid) {
         var args = {
-          include_subagents: Boolean(elSubToggle.checked),
+          include_subagents: includeSubagents(),
           include_quota: includeQuota !== undefined ? Boolean(includeQuota) : !state.isDrilldown,
           force_refresh_quota: Boolean(forceRefreshQuota),
           // JSON in the text content: some hosts drop structuredContent
@@ -3674,7 +3722,7 @@
         if (!fromLive) showBanner("");
         // JSON in the text content, as for the session report: the host may
         // drop structuredContent from calls the panel makes.
-        var args = { include_subagents: Boolean(elSubToggle.checked), format: "json" };
+        var args = { include_subagents: includeSubagents(), format: "json" };
         var cid = breakdownTargetCid();
         if (cid) args.conversation_id = cid;
         if (!state.isDrilldown && typeof state.toolArgs.transcript_path === "string" && state.toolArgs.transcript_path) {
@@ -3684,7 +3732,12 @@
         if (typeof bdAppDir === "string" && bdAppDir) {
           args.app_data_dir = bdAppDir;
         }
-        var toolName = state.excerptMode ? TOOL_DETAILED_BREAKDOWN : TOOL_BREAKDOWN;
+        // Live refresh asks for prompt excerpts only while the user's opt-in stands.
+        var excerptsAllowed = Boolean(
+          state.prefs && state.prefs.prompt_excerpt_policy && state.prefs.prompt_excerpt_policy.enabled
+        );
+        var useDetailed = Boolean(state.excerptMode && (!fromLive || excerptsAllowed));
+        var toolName = useDetailed ? TOOL_DETAILED_BREAKDOWN : TOOL_BREAKDOWN;
         return sendRequest("tools/call", { name: toolName, arguments: args }, REPORT_REQUEST_TIMEOUT_MS).then(function (result) {
           state.inFlightRpc = false;
           handleToolResult(result, { fromHost: false, fromLive: fromLive, selGen: selGen, reqGen: reqGen });
@@ -3714,6 +3767,7 @@
         state.drilldownAppDataDir = (state.lbToolArgs && typeof state.lbToolArgs.app_data_dir === "string")
           ? state.lbToolArgs.app_data_dir
           : "";
+        state.drilldownAllSubagents = state.lbScope === "unified";
         state.selectedCid = cid || "";
         state.selectedName = name || "";
         state.excerptMode = false;
@@ -3753,7 +3807,7 @@
           scope: state.lbScope,
           sort_by: state.lbSort,
           limit: state.lbLimit,
-          include_subagents: state.lbScope === "unified" ? true : Boolean(elSubToggle.checked),
+          include_subagents: includeSubagents(),
           include_quota: false,
           // JSON in the text content: some hosts drop structuredContent
           // and _meta from calls the panel makes, so the report has to travel as text.
@@ -3862,6 +3916,7 @@
           state.pendingToolInputArgs = null;
           state.loading = false;
           updateRefreshControl();
+          if (state.liveEnabled) stopLiveWatch("Live paused — request cancelled.");
           if (!state.lastSessionReport && !state.lastBreakdownReport && !state.lastLeaderboardReport) {
             clearChildren(elContent);
             elContent.appendChild(makeEl("div", "empty-state", "Tool call was cancelled."));
@@ -3871,6 +3926,11 @@
         }
       }
 
+      elTabBreakdown.addEventListener("click", function () { switchView("breakdown"); });
+      elTabSession.addEventListener("click", function () {
+        switchView("session");
+      });
+
       // Standalone snapshot (token_usage.py --format html): no host to talk to.
       if (window.__TOKEN_USAGE_REPORT__) {
         if (!document.documentElement.getAttribute("data-theme") &&
@@ -3879,6 +3939,8 @@
         }
         elSubLabel.hidden = true;
         var snapshot = window.__TOKEN_USAGE_REPORT__;
+        // A --breakdown snapshot carries the session totals too.
+        if (snapshot.breakdown && snapshot.combined_totals) state.lastSessionReport = snapshot;
         renderReport(snapshot, { fromHost: true });
         var stamp = snapshot.mode === "leaderboard"
           ? (snapshot.window && snapshot.window.until ? "As of " + snapshot.window.until : "")
@@ -3894,10 +3956,6 @@
         if (state.activeView === "leaderboard") triggerLeaderboardRefresh();
         else if (state.activeView === "breakdown") triggerBreakdownRefresh();
         else triggerRefresh(true, !state.isDrilldown);
-      });
-      elTabBreakdown.addEventListener("click", function () { switchView("breakdown"); });
-      elTabSession.addEventListener("click", function () {
-        switchView("session");
       });
       elTabLeaderboard.addEventListener("click", function () { switchView("leaderboard"); });
       elLiveBtn.addEventListener("click", toggleLiveWatch);
@@ -3929,6 +3987,8 @@
       });
 
       elSubToggle.addEventListener("change", function () {
+        state.userIncludeSubagents = Boolean(elSubToggle.checked);
+        state.drilldownAllSubagents = false;
         state.selectionGen += 1;
         state.lastSessionReport = null;
         state.lastBreakdownReport = null;

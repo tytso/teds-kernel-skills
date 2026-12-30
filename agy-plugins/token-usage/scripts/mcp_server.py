@@ -1294,6 +1294,7 @@ def _handle_update_security_tool(
         if "prompt_excerpt_policy" in pref_updates:
             preferences.validate_prompt_excerpt_policy(pref_updates["prompt_excerpt_policy"])
             token_usage.check_excerpt_policy_root(pref_updates["prompt_excerpt_policy"])
+        token_usage.check_restricted_settings(pref_updates)
         stale_target: Optional[Tuple[str, str]] = None
         if "delete_stale_source" in arguments:
             stale_target = _validate_stale_peer_request(arguments["delete_stale_source"])
@@ -1334,6 +1335,8 @@ def _handle_update_security_tool(
             _export_followup_needed = False
         _peer_cache.clear()
         _own_meta_cache.clear()
+        if isinstance(sync_info, Mapping):
+            updated["unified_rollup_sync"] = dict(sync_info, message=unified_rollup.opt_out_message(sync_info))
 
     return {
         "content": [{"type": "text", "text": json.dumps(updated, indent=2)}],

@@ -33,13 +33,23 @@ case "${1:-}" in
 	    exit 2
 	fi
 	echo "Uninstalling the token-usage plugin"
-	ADMIN=""
-	if command -v jq >/dev/null 2>&1; then
-	    v=$(claude plugin list --json 2>/dev/null | jq -r '.[] | select(.id | startswith("token-usage@")) | .version' | head -n 1 || true)
-	    if [ -n "$v" ] && [ -f "$CLAUDE_DIR/plugins/cache/teds-token-usage/token-usage/$v/scripts/token_usage_admin.py" ]; then
-		ADMIN="$CLAUDE_DIR/plugins/cache/teds-token-usage/token-usage/$v/scripts/token_usage_admin.py"
-	    fi
-	fi
+	ADMIN="$(python3 -c '
+import os, sys
+from pathlib import Path
+
+cache = Path(sys.argv[1]) / "plugins" / "cache" / "teds-token-usage" / "token-usage"
+def ver_key(p: Path):
+    text = p.name.strip().lstrip("vV").split("+", 1)[0]
+    pre = 0 if "-" in text else 1
+    parts = text.split("-", 1)[0].split(".")
+    nums = tuple(int(x) for x in parts) if all(x.isascii() and x.isdigit() for x in parts) else ()
+    return (1 if nums else 0, nums, pre, p.name)
+if cache.is_dir():
+    cands = [d for d in cache.iterdir() if d.is_dir() and (d / "scripts" / "token_usage_admin.py").is_file()]
+    cands.sort(key=ver_key, reverse=True)
+    if cands:
+        print(cands[0] / "scripts" / "token_usage_admin.py")
+' "$CLAUDE_DIR" 2>/dev/null || true)"
 	if [ -z "$ADMIN" ] && [ -f "$REPO_ROOT/claude-plugins/token-usage/scripts/token_usage_admin.py" ]; then
 	    ADMIN="$REPO_ROOT/claude-plugins/token-usage/scripts/token_usage_admin.py"
 	fi

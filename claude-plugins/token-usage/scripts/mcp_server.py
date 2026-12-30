@@ -1378,6 +1378,7 @@ def _handle_update_security_tool(params: Mapping[str, Any], arguments: Mapping[s
         if "prompt_excerpt_policy" in sec_updates:
             preferences.validate_prompt_excerpt_policy(sec_updates["prompt_excerpt_policy"])
             token_usage.check_excerpt_policy_root(sec_updates["prompt_excerpt_policy"])
+        token_usage.check_restricted_settings(sec_updates)
         if "delete_stale_source" in arguments:
             target = arguments["delete_stale_source"]
             if not isinstance(target, Mapping) or set(target.keys()) != {"harness", "source_id"}:
@@ -1487,14 +1488,7 @@ def _handle_update_security_tool(params: Mapping[str, Any], arguments: Mapping[s
                 _export_followup_needed = False
             _peer_cache.clear()
             _own_meta_cache.clear()
-            sync_err = unified_sync.get("error") if isinstance(unified_sync, Mapping) else None
-            sync_act = unified_sync.get("action") if isinstance(unified_sync, Mapping) else None
-            if sync_err:
-                notes.append(f"Unified rollup disabled, but rollup file cleanup failed: {sync_err}.")
-            elif sync_act == "skipped_env_isolation":
-                notes.append("Unified rollup disabled (rollup file cleanup skipped due to isolation env override).")
-            else:
-                notes.append("Unified rollup disabled and this profile's rollup files removed.")
+            notes.append(unified_rollup.opt_out_message(unified_sync))
     if "profile_label" in sec_updates:
         lbl = result.get("profile_label") or ""
         if result.get("unified_rollup") and not export_triggered:

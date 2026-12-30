@@ -919,6 +919,24 @@ def _read_config_text(config_path: Path) -> Optional[str]:
     return config_path.read_text(encoding="utf-8")
 
 
+def _is_restorable_provider(value: Any) -> bool:
+    """Return True if a saved provider is one TOML value on one line.
+
+    preferences.json may be damaged or hand-edited. Pasting more than that
+    into config.toml would add keys or tables of its own.
+    """
+    if not isinstance(value, str) or not value.strip() or not value.strip().replace("\t", " ").isprintable():
+        return False
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:  # pragma: no cover - older Pythons skip the check
+        return True
+    try:
+        return set(tomllib.loads(f"provider = {value.strip()}")) == {"provider"}
+    except tomllib.TOMLDecodeError:
+        return False
+
+
 def _find_provider(lines: List[str]) -> Dict[str, Any]:
     """Locate the [tui] table and its status_line_provider line, respecting multiline arrays/strings."""
     found: Dict[str, Any] = {"tui": None, "tui_end": None, "line": None, "value": None, "other_form": False}
@@ -944,6 +962,9 @@ def _find_provider(lines: List[str]) -> Dict[str, Any]:
                     found["line"] = idx
                     found["value"] = match.group("value")
         bracket_depth, ml_quote = _scan_toml_line_state(line, bracket_depth, ml_quote)
+        if found["line"] == idx and (bracket_depth != 0 or ml_quote is not None):
+            # The value continues on later lines, which a one-line edit would orphan.
+            found.update(line=None, value=None, other_form=True)
     if in_tui:
         found["tui_end"] = len(lines)
     return found
@@ -1141,7 +1162,7 @@ def sync_codex_statusline(
                 # Never remove a provider this plugin did not select.
                 result["synced"] = True
                 return result
-            if isinstance(previous_statusline, str) and previous_statusline.strip():
+            if _is_restorable_provider(previous_statusline):
                 indent = _PROVIDER_KEY_RE.match(lines[found["line"]]).group("indent")
                 lines[found["line"]] = f"{indent}status_line_provider = {previous_statusline.strip()}"
                 result["restored_previous"] = True

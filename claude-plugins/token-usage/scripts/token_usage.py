@@ -4883,6 +4883,28 @@ def check_excerpt_policy_root(policy: Any, env: Optional[Mapping[str, str]] = No
         )
 
 
+def check_restricted_settings(updates: Mapping[str, Any], env: Optional[Mapping[str, str]] = None) -> None:
+    """Raise ValueError if a restricted session may not save these security settings.
+
+    These settings outlive the session, so allowing them would let it widen
+    what later, unrestricted sessions share. Withdrawing consent
+    (unified_rollup false, excerpts disabled) is always allowed, even though
+    opting out deletes this profile's rollup files.
+    """
+    if updates.get("unified_rollup") is True or "profile_label" in updates:
+        check_leaderboard_allowed(env)
+    policy = updates.get("prompt_excerpt_policy")
+    if policy is None or not session_only(env):
+        return
+    checked = preferences.validate_prompt_excerpt_policy(policy)
+    if checked["enabled"] and (
+        checked["scope"] != "conversation" or checked["conversation_id"] != pinned_session_id(env)
+    ):
+        raise ValueError(
+            "TOKEN_USAGE_CURRENT_SESSION_ONLY allows prompt excerpts only for the current session."
+        )
+
+
 def session_only(env: Optional[Mapping[str, str]] = None) -> bool:
     import preferences
 

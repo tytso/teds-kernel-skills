@@ -1592,6 +1592,7 @@ function makeElement(tag, id) {
     },
     appendChild(child) { this.children.push(child); return child; },
     removeChild(child) { const i = this.children.indexOf(child); if (i >= 0) this.children.splice(i, 1); },
+    get childNodes() { return this.children; },
     get firstChild() { return this.children[0] || null; },
     setAttribute(k, v) { this.attrs[k] = String(v); },
     getAttribute(k) { return this.attrs[k] !== undefined ? this.attrs[k] : null; },
@@ -1880,6 +1881,121 @@ async function flush() {
   assert.strictEqual(snap.sent.length, 0);
   assert(findText(snap.byId.content).includes('Turn 1'));
 
+  // Unified always counts subagents. So does a session opened from it, and then the user's choice returns.
+  const last = panel => { const c = panel.toolCalls(); return c[c.length - 1]; };
+  const open = async () => {
+    const panel = bootPanel();
+    panel.replyTo(panel.sent.find(m => m.method === 'ui/initialize'), { hostCapabilities: { serverTools: {} }, hostContext: {} });
+    await flush();
+    return panel;
+  };
+  const board = unified => ({
+    mode: 'leaderboard', scope: unified ? 'unified' : 'harness', sort_by: 'tokens', total_sessions: 1, unified_rollup_enabled: true,
+    window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-20T12:00:00Z' },
+    combined_totals: { calls: 1, total_tokens: 10, cost_usd: 0.1, cache_hit_rate: 0, unpriced_calls: 0 }, combined_models: [],
+    activity: { granularity: '1d', active_days: 0, daily_series: [], bucket_series: [] },
+    leaderboard: [{
+      conversation_id: 'cid-row', conversation_name: 'Row', primary_model: 'm', subagent_count: 2, last_activity: '2026-12-20T10:00:00Z',
+      totals: { calls: 1, total_tokens: 10, cost_usd: 0.1 }, combined_totals: { calls: 1, total_tokens: 10, cost_usd: 0.1 }
+    }],
+    unified: unified ? {
+      sources: [{ index: 0, harness: variant, display_label: 'Mine', is_own: true, available: true, totals: { total_tokens: 10, sessions: 1, cost_usd: 0.1 } }],
+      coverage: { active_sources: 1 }, combined_totals: { calls: 1, total_tokens: 10, sessions: 1, cost_usd: 0.1 },
+      activity: { granularity: '1d', active_days: 0, daily_series: [], bucket_series: [] }, weekly_series: []
+    } : null
+  });
+  const findTag = (n, tag, acc = []) => {
+    if (n && n.tagName === tag) acc.push(n);
+    ((n && n.children) || []).forEach(c => findTag(c, tag, acc));
+    return acc;
+  };
+  const u = await open();
+  const uToggle = u.byId['subagents-toggle'];
+  uToggle.checked = false;
+  uToggle.dispatch('change');
+  u.replyTo(last(u), { structuredContent: makeSessionReport('cid-A', 0.1, false) });
+  await flush();
+  u.byId['tab-leaderboard'].click();
+  assert.strictEqual(last(u).params.arguments.include_subagents, false);
+  assert.strictEqual(uToggle.checked, false);
+  u.replyTo(last(u), { structuredContent: board(false) });
+  await flush();
+  findButtons(u.byId.content).find(b => b.textContent === 'Unified').click();
+  assert.strictEqual(last(u).params.arguments.include_subagents, true);
+  u.replyTo(last(u), { structuredContent: board(true) });
+  await flush();
+  assert(uToggle.checked && uToggle.disabled, 'Unified must show Subagents as on and locked');
+  findTag(u.byId.content, 'TR').find(tr => (tr.listeners.click || []).length).click();
+  assert.strictEqual(last(u).params.arguments.conversation_id, 'cid-row');
+  assert.strictEqual(last(u).params.arguments.include_subagents, true);
+  assert(uToggle.checked && !uToggle.disabled);
+  u.replyTo(last(u), { structuredContent: makeSessionReport('cid-row', 7.77, true) });
+  await flush();
+  assert(findText(u.byId.content).includes('7.77'), 'the drilled-down session must be shown');
+  u.byId['tab-leaderboard'].click();
+  findButtons(u.byId.content).find(b => /^This /.test(b.textContent)).click();
+  assert.strictEqual(last(u).params.arguments.include_subagents, false);
+  assert(!uToggle.checked && !uToggle.disabled);
+
+  // Withdrawing consent removes prompt excerpts at once; other settings leave the breakdown alone.
+  const x = await open();
+  const reply = payload => variant === 'agy'
+    ? { structuredContent: payload } : { content: [{ type: 'text', text: JSON.stringify(payload) }] };
+  const prefsWith = (enabled, extra) => Object.assign({
+    prompt_excerpt_policy: enabled ? { enabled: true, scope: 'all_local', visibility: 'model' } : { enabled: false },
+    unified_rollup: false, admin_commands: {}, settings_commands: {}
+  }, extra);
+  x.fromHost({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: makeBreakdownReport('cid-A', 0.1, true, true) } });
+  assert(findText(x.byId.content).includes('Secret prompt'));
+  x.byId['settings-btn'].click();
+  const answer = (name, payload) => {
+    const req = x.toolCalls().filter(c => c.params.name === name).pop();
+    if (variant !== 'agy') assert.strictEqual(req.params.arguments.format, 'json', name);
+    x.replyTo(req, reply(payload));
+    return flush();
+  };
+  await answer('get_token_usage_preferences', prefsWith(true));
+  const optIn = findTag(x.byId['settings-panel'], 'DIV').filter(d => d.className === 'settings-row' && /Unified/.test(findText(d)))
+    .map(d => findTag(d, 'INPUT').find(i => i.type === 'checkbox')).find(Boolean);
+  assert(optIn, 'Unified checkbox');
+  optIn.checked = false;
+  optIn.dispatch('change');
+  await answer('update_token_usage_security', prefsWith(true, {
+    message: 'Nothing was removed.', unified_rollup_sync: { action: 'deleted', deleted: false, message: 'Nothing was removed.' }
+  }));
+  assert.strictEqual(x.win.__TOKEN_USAGE_APP__.getState().prefsMessage, 'Nothing was removed.');
+  assert(findText(x.byId.content).includes('Secret prompt'));
+  findButtons(x.byId['settings-panel']).find(b => b.textContent === 'Revoke').click();
+  await answer('update_token_usage_security', prefsWith(false, { message: 'Prompt excerpts disabled.' }));
+  assert(!findText(x.byId.content).includes('Secret prompt'));
+  assert.strictEqual(last(x).params.name, 'get_token_usage_breakdown');
+
+  // Cancelling a call pauses live refresh.
+  const l = await open();
+  l.fromHost({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: makeSessionReport('cid-A', 0.1) } });
+  l.byId['live-btn'].click();
+  assert(l.win.__TOKEN_USAGE_APP__.getState().liveEnabled);
+  l.fromHost({ jsonrpc: '2.0', method: 'ui/notifications/tool-cancelled', params: {} });
+  assert(!l.win.__TOKEN_USAGE_APP__.getState().liveEnabled);
+
+  // A standalone page offers a tab for each view it holds, and only those.
+  const both = Object.assign(makeSessionReport('cid-off', 4.44), { breakdown: makeBreakdownReport('cid-off', 4.44).breakdown });
+  for (const report of [makeSessionReport('cid-off', 4.44), both]) {
+    const off = bootPanel({ snapshot: report });
+    const tool = report.breakdown_summary.buckets[0].name;
+    assert(!off.byId['view-tabs'].hidden);
+    assert(off.byId['tab-leaderboard'].hidden);
+    off.byId['tab-breakdown'].click();
+    assert(findText(off.byId.content).includes(tool));
+    assert.strictEqual(findText(off.byId.content).includes('Turn 1'), Boolean(report.breakdown));
+    off.byId['tab-session'].click();
+    assert(!findText(off.byId.content).includes(tool));
+    assert(findText(off.byId.content).includes('4.44'));
+    assert.strictEqual(off.sent.length, 0);
+  }
+  assert(bootPanel({ snapshot: makeBreakdownReport('cid-off', 1) }).byId['view-tabs'].hidden);
+  assert(bootPanel({ snapshot: board(true) }).byId['view-tabs'].hidden);
+
   console.log('NODE_PANEL_TESTS_OK');
 })().catch(err => {
   console.error(err);
@@ -2160,6 +2276,38 @@ class TestSessionPolicyAndReportFiles(unittest.TestCase):
         # A policy already on disk is not disabled by the check.
         preferences.save_security_settings({"prompt_excerpt_policy": dict(policy, transcript_root=str(outside))})
         self.assertTrue(preferences.load_preferences()["prompt_excerpt_policy"]["enabled"])
+
+    def test_restricted_session_can_only_withdraw_consent(self) -> None:
+        def policy(scope: str, cid: object = None) -> dict:
+            return {"prompt_excerpt_policy": {
+                "enabled": True, "scope": scope, "conversation_id": cid, "visibility": "model",
+            }}
+
+        def save(updates: dict) -> bool:
+            return not self.call(mcp_server.UPDATE_SECURITY_TOOL_NAME, updates).get("isError")
+
+        rollup_env = {"TOKEN_USAGE_ROLLUP_DIR": str(self.tmp / "rollups")}
+        no_board = mock.patch.dict(os.environ, {"TOKEN_USAGE_DISABLE_LEADERBOARD": "1"})
+        with mock.patch.dict(os.environ, rollup_env), mock.patch.object(mcp_server, "_spawn_export_child", return_value=False):
+            for limits in (self.session_only(), no_board):
+                self.assertTrue(save({"unified_rollup": True, "profile_label": "Work"}))
+                with limits:
+                    self.assertFalse(save({"profile_label": "Evil"}))
+                    self.assertEqual(self.cli("set-label", "Evil", script=token_usage_admin)[0], 2)
+                    self.assertTrue(save({"unified_rollup": False}))
+                    self.assertFalse(save({"unified_rollup": True}))
+                    self.assertEqual(self.cli("enable-unified", script=token_usage_admin)[0], 2)
+                    prefs = preferences.load_preferences()
+                    self.assertEqual((prefs["unified_rollup"], prefs["profile_label"]), (False, "Work"))
+            with self.session_only():
+                self.assertFalse(save(policy("all_local")))
+                self.assertFalse(save(policy("conversation", self.OTHER)))
+                self.assertEqual(self.cli("--enable-excerpts", "all_local", script=detailed_report)[0], 2)
+                self.assertFalse(preferences.load_preferences()["prompt_excerpt_policy"]["enabled"])
+                self.assertTrue(save(policy("conversation", self.MINE)))
+                self.assertTrue(save({"prompt_excerpt_policy": {"enabled": False}}))
+            with self.session_only(pin=""):
+                self.assertFalse(save(policy("conversation", self.MINE)))
 
     def test_off_switches_refuse_direct_calls(self) -> None:
         with mock.patch.dict(os.environ, {
@@ -3120,6 +3268,43 @@ class TestInvalidProfileClaude(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("still enabled", err)
         self.assertEqual(list(self.rollups.glob("claude.*.sqlite3")), [])
+
+    def test_opt_out_claims_removal_only_when_files_were_removed(self) -> None:
+        def opt_out(env) -> str:
+            with mock.patch.dict(os.environ, env, clear=True):
+                msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": mcp_server.UPDATE_SECURITY_TOOL_NAME, "arguments": {"unified_rollup": False}}}
+                return mcp_server.handle_message(msg)["result"]["content"][0]["text"]
+
+        self.assertEqual(history_index.export_rollup(token_usage, env=self.base)["status"], "exported")
+        self.assertIn("rollup files removed", opt_out(self.base))
+        self.assertIn("had no rollup files", opt_out(self.base))
+        isolated = {"HOME": str(self.home), "TOKEN_USAGE_INDEX_DB": str(self.home / "x.sqlite3")}
+        self.assertIn("were not removed", opt_out(isolated))
+        with mock.patch.object(unified_rollup, "delete_own_rollups", return_value={
+            "action": "delete_error", "deleted": False, "error": "disk on fire",
+        }):
+            text = opt_out(self.base)
+        self.assertIn("cleanup failed: disk on fire", text)
+        self.assertNotIn("removed.", text)
+
+    def test_remove_state_includes_quarantined_indexes(self) -> None:
+        index = self.default_state / "history_index.sqlite3"
+        index.write_text("not a database")
+        for sfx in ("-wal", "-shm"):
+            Path(f"{index}{sfx}").write_text("x")
+        self.assertTrue(history_index._quarantine_corrupt_index_db(index))
+        moved = list(index.parent.glob("*.corrupt.*"))
+        self.assertEqual(len(moved), 3)
+        journal = Path(f"{index}-journal")
+        journal.write_text("x")
+        keep = [self.default_state / n for n in ("mine.sqlite3.corrupt.1", f"{index.name}.corrupt.old", "notes.txt")]
+        for path in keep:
+            path.write_text("keep")
+        self._run(token_usage_admin.main, ["prepare-uninstall", "--yes", "--remove-state"], self.base)
+        for path in moved + [journal]:
+            self.assertFalse(path.exists(), path)
+        self.assertEqual(sorted(self.default_state.iterdir()), sorted(keep))
 
     def test_uninstall_finds_rollup_after_host_id_is_lost(self) -> None:
         self.assertEqual(history_index.export_rollup(token_usage, env=self.base)["status"], "exported")
