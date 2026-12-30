@@ -32,14 +32,39 @@ harness-specific behavior changes.
 - Files shared byte-for-byte must stay identical across variants. Today
   these are `scripts/self_update.py`, `scripts/cost_attribution.py`,
   `scripts/unified_rollup.py`, `tests/test_self_update.py`,
-  `tests/test_cost_attribution.py`, and `tests/test_unified_rollup.py`; the
-  `SHARED_FILES` list in `tests/test_self_update.py` checks them. Edit one
-  copy, then copy it to the other two.
-- Run every variant's test suite (`python3 -m unittest discover -s tests`
-  from each variant directory). Validate with `agy plugin validate --strict`
-  and `claude plugin validate`. `common-plugins/scripts/run_all_tests.sh`
-  runs all of these and the other repository checks in one go; run it after
-  every change.
+  `tests/test_cost_attribution.py`, and `tests/test_unified_rollup.py`. Edit
+  one copy, then copy it to the other two. When adding or renaming a shared
+  file, update **all three** lists together: `SHARED_FILES` in
+  `tests/test_self_update.py`, `shared_files` in
+  `common-plugins/scripts/run_all_tests.sh`, and this list.
+- Any new `TOKEN_USAGE_*` (or harness path) environment variable read by the
+  MCP server must also be added to `codex-plugins/token-usage/.mcp.json`
+  `env_vars` (except `TOKEN_USAGE_APP_HTML`) and covered by a unit test.
+- When adding or changing MCP tools, CLI flags, or default formats, audit
+  `SKILL.md` (frontmatter trigger phrases and CLI fallbacks), `README.md`,
+  and `README-for-developers.md` (including tool counts) across all three
+  variants.
+
+## Testing
+
+- Run `common-plugins/scripts/run_all_tests.sh` after every change. Prefer
+  it over invoking `python3 -m unittest` directly, because it isolates `HOME`
+  and plugin environment variables, runs every variant's suite in its own
+  process, checks byte-identical shared files and model-catalog sync, and
+  runs `agy plugin validate --strict` and `claude plugin validate`.
+- Do **not** treat `--allow-missing-node` as a passing verification for code
+  or UI changes. If `node` or `claude` is hidden by a restricted sandbox,
+  rerun `run_all_tests.sh` with host permissions so all Node.js panel tests
+  and plugin validators actually execute with zero skips.
+- Put variant-specific and Node.js panel tests in each variant's
+  `tests/test_token_usage.py` (never in byte-identical
+  `tests/test_self_update.py`). New Node.js panel tests must honor
+  `TOKEN_USAGE_REQUIRE_NODE=1` (failing instead of skipping when set) and
+  cover every variant whose `ui/app.html` changed.
+- Keep tests portable across macOS and Linux: mock `sys.platform` when
+  testing OS-specific behavior (such as `/proc` or `systemd`), and resolve
+  home, config, and rollup paths from explicit `env` mappings rather than
+  `Path.home()` or `os.path.expanduser()`.
 
 ## Design new features for Antigravity first
 
@@ -70,11 +95,62 @@ feature from it. Anything a panel button does should also be available by
 asking in chat, through an MCP tool the agent can call. Plain-text tool
 results must stand on their own where no panel is shown.
 
-## Bump the version for every code change
+## Panel UI (`ui/app.html`) checklist
+
+- **Async & race safety**: Enforce single in-flight panel RPCs with
+  generation counters; test rapid pill, tab, and scope clicks while an RPC is
+  in flight. Bound automatic follow-up requests (never loop on `null`,
+  disabled features, or transient errors) and preserve caller-specified
+  options (`limit`, `include_subagents`, explicit `include_quota=false`).
+- **Avoid unnecessary subprocesses**: Do not send `include_quota: true` on
+  routine leaderboard clicks unless explicitly refreshed or a quota bucket is
+  active.
+- **Rendering & accessibility**: Preserve keyboard focus across re-renders
+  for interactive controls (such as Space/Enter toggles), use `textContent`
+  and `makeEl()` only (zero `innerHTML`), never assume `localStorage` is
+  writable in sandboxed iframes, and keep shared CSS rules (such as
+  `[hidden]`) and host-specific copy aligned across all three `ui/app.html`
+  files.
+
+## Core invariants
+
+- **Don't collapse error states**: Keep *corrupt* (`SQLITE_CORRUPT` /
+  `SQLITE_NOTADB`) separate from *transient I/O* (`ENOSPC` / `EROFS` /
+  `EIO`), *unreadable* separate from *missing*, and *lock-creation failure*
+  separate from *lock busy*. Fail closed on corrupt or unreadable
+  preferences, never unlink or rebuild Claude/Codex history indexes on I/O
+  errors, and never overstate cleanup or opt-out success.
+- **Security & CLI/MCP parity**: Treat all transcript-derived text as
+  untrusted (no prompt excerpts or raw tool arguments in ordinary MCP tools
+  or pre-approved CLI paths). Enforce session, leaderboard, write, and
+  isolation guards inside shared helpers so MCP tools and CLI entry points
+  stay in parity. Whenever adding a CLI flag, update CLI mutual-exclusion
+  guards (`PREF_MUTATING_FLAGS`, `allow_abbrev=False`). Preserve the
+  three-tier mutation split (`update_token_usage_preferences` for benign UI
+  prefs, `update_token_usage_security` with `destructiveHint: True` for
+  security/privacy settings, and standalone `token_usage_admin.py` for host
+  overrides and rollup admin).
+- **Protect hot paths**: Every status-line, hook, index-refresh, or
+  background-export entry point must pass `include_breakdown=False` and
+  `include_quota=False`, stay non-blocking on the MCP stdio loop, and be
+  registered in each variant's attribution-free entry-point test table.
+- **Verify undocumented harness internals**: Check real local transcripts or
+  host behavior (and [harness-differences.md](harness-differences.md)) before
+  designing around undocumented fields, environment variables, or host
+  isolation guarantees.
+
+## Bump the version once per published release
 
 The self-update feature offers an update only when the published version is
-higher than the installed one. Any change to a variant's code, UI or skills
-must therefore bump its version, or existing installs will never receive it.
+higher than the installed one. Any release that changes a variant's code, UI
+or skills must therefore bump its version above the last published version on
+`origin/main`, or existing installs will never receive it.
+
+Check `git diff origin/main..HEAD` before bumping: if an unpushed commit on
+the current branch already bumped a variant's version above `origin/main`, do
+**not** bump it again for follow-up or amended commits, and do not add legacy
+migration code for unpublished intermediate versions.
+
 Each variant records its version in three places, which must agree:
 
 - the manifest: `plugin.json` (agy), `.claude-plugin/plugin.json` (Claude

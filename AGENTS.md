@@ -1,9 +1,27 @@
 # Agent instructions
 
-## Commit messages
+## Commit messages and git workflow
 
-When creating or revising git commit messages in this repository, read and
-follow the skill in `skills/writing-commit-messages/SKILL.md`.
+- When creating or revising git commit messages in this repository, read and
+  follow the skill in `skills/writing-commit-messages/SKILL.md`.
+- When amending or rebasing an unpushed patch series, verify tests pass on
+  each commit to preserve bisectability.
+- Keep untracked backup or scratch files (`*.orig`, temporary diffs, review
+  notes) out of `*-plugins/` directories so they are never accidentally
+  committed and mirrored.
+
+## Code and security reviews
+
+- Keep security reports defensive (no exploit payloads).
+- Ground severity ratings in realistic threat models: distinguish local,
+  user-configured environment or debug knobs from untrusted inputs.
+- Verify static-scanner or automated findings against actual host
+  specifications (and `common-plugins/harness-differences.md` for
+  `token-usage`) before proposing fixes.
+- Weigh usability, atomicity, and cross-harness tradeoffs before recommending
+  invasive mitigations.
+- For open design choices, present a concise decision brief (options,
+  tradeoffs, and a concrete recommendation).
 
 ## Repository layout
 
