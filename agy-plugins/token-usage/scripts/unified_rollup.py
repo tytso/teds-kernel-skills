@@ -22,6 +22,7 @@ import bisect
 import contextlib
 import enum
 import hashlib
+import json
 import math
 import os
 import re
@@ -66,6 +67,7 @@ HARNESS_ORDER: Tuple[str, ...] = ("agy", "claude", "codex")
 MAX_ROLLUP_FILES = 64
 MAX_FILES_PER_HARNESS = 16
 MAX_FILE_BYTES = 32 * 1024 * 1024
+MAX_PUBLISHED_RECORD_BYTES = 1024 * 1024
 MIN_FILE_BYTES = 100
 MAX_ACTIVE_ROWS = 500_000
 ARCHIVE_WARN_ROWS = 400_000
@@ -1026,7 +1028,11 @@ def compute_source_id(
     *,
     create: bool = False,
 ) -> str:
-    """Return 16-char lowercase hex source_id, or '' on read-only paths when .host_id does not exist."""
+    """Return 16-char lowercase hex source_id.
+
+    With create=False, return '' if .host_id is missing or can't be read; see
+    host_id_warning() for the latter.
+    """
     info = resolve_rollup_dir_info(env=env)
     target_dir = rollup_dir if rollup_dir is not None else info["path"]
     if target_dir is None or not canonical_root:
@@ -1070,7 +1076,19 @@ def _publish_lock(
     timeout: float = LOCK_TIMEOUT_SECONDS,
 ) -> Iterator[None]:
     lock_name = f".{harness}.{source_id}.publish.lock"
-    fd = _open_or_create_lock(lambda flags: _open_in_dir(dir_fd, rollup_dir, lock_name, flags, 0o600))
+    with _exclusive_lock(dir_fd, rollup_dir, lock_name, timeout):
+        yield
+
+
+@contextlib.contextmanager
+def _exclusive_lock(
+    dir_fd: Optional[int],
+    lock_dir: Path,
+    lock_name: str,
+    timeout: float = LOCK_TIMEOUT_SECONDS,
+) -> Iterator[None]:
+    """Hold lock_dir/lock_name, waiting up to timeout seconds for it."""
+    fd = _open_or_create_lock(lambda flags: _open_in_dir(dir_fd, lock_dir, lock_name, flags, 0o600))
     locked = False
     try:
         st = os.fstat(fd)
@@ -1089,7 +1107,7 @@ def _publish_lock(
                 break
             except OSError:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out waiting for publish lock {lock_name}") from None
+                    raise TimeoutError(f"Timed out waiting for lock {lock_name}") from None
                 time.sleep(delay + (secrets.randbelow(25) / 1000.0))
                 delay = min(delay * 1.5, 0.15)
         if os.name == "nt" and os.fstat(fd).st_size == 0:
@@ -2451,8 +2469,13 @@ def write_rollup(
     now: Optional[datetime] = None,
     snapshot_seq: Optional[int] = None,
     check_enabled: Optional[Callable[[], bool]] = None,
+    state_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Atomically publish this profile's Format 1 SQLite rollup with sticky 500k archival."""
+    """Atomically publish this profile's Format 1 SQLite rollup with sticky 500k archival.
+
+    If state_dir is given, record the source_id there first, so that a later
+    export or opt-out can find the file even if .host_id is lost.
+    """
     validate_harness(harness)
     now_dt = _as_utc(now)
     now_iso = format_utc_iso(now_dt)
@@ -2498,12 +2521,24 @@ def write_rollup(
     arch_final_name: Optional[str] = None
     try:
         dir_fd, _ = _ensure_rollup_dir(rollup_dir, is_default_path=is_default)
-        salt = _get_or_create_host_id(dir_fd, rollup_dir, create=True)
+        try:
+            salt = _get_or_create_host_id(dir_fd, rollup_dir, create=True)
+        except TimeoutError:
+            raise
+        except (OSError, ValueError):
+            salt = None
         if not salt:
             base_res["error"] = "host_id_unavailable"
+            base_res["warning"] = host_id_warning(env=env)
             return base_res
         source_id = hashlib.sha256(f"{salt}\0{canonical_root}".encode("utf-8")).hexdigest()[:16]
         base_res["own_source_id"] = source_id
+        if state_dir is not None:
+            try:
+                _update_published(state_dir, harness, canonical_root, rollup_dir, add=source_id)
+            except OSError:
+                base_res["error"] = "state_dir_not_writable"
+                return base_res
         target_name = f"{harness}.{source_id}.sqlite3"
 
         existing_meta = _read_own_valid_meta(dir_fd, rollup_dir, target_name, harness, source_id)
@@ -2875,6 +2910,346 @@ def delete_rollup(
     finally:
         if dir_fd is not None:
             os.close(dir_fd)
+
+
+# ---------------------------------------------------------------------------
+# Record of this profile's published source_ids
+# ---------------------------------------------------------------------------
+#
+# A source_id depends on rollup_dir/.host_id. If that file is lost, the next
+# export gets a new ID, and nothing in the old file says which profile wrote it.
+# So each profile lists the IDs it has published in its state directory. This is
+# not in preferences.json, which users copy between machines: there, the IDs
+# would belong to another machine's rollups.
+
+PUBLISHED_RECORD_NAME = ".published_rollup.json"
+PUBLISHED_LOCK_NAME = ".published_rollup.lock"
+_PUBLISHED_KEYS = ("harness", "canonical_root", "rollup_dir", "source_id")
+
+
+def _read_published(state_dir: Path) -> List[Dict[str, str]]:
+    """Return the record's entries. Raise OSError if it exists but can't be read."""
+    try:
+        fd = _open_in_dir(None, state_dir, PUBLISHED_RECORD_NAME, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+            raise PermissionError(f"Unsafe {PUBLISHED_RECORD_NAME}")
+        raw = fh.read(MAX_PUBLISHED_RECORD_BYTES)
+    try:
+        items = json.loads(raw.decode("utf-8"))["published"]
+    except (ValueError, KeyError, TypeError):
+        return []  # Damaged: nothing in it can be recovered.
+    if not isinstance(items, list):
+        return []
+    return [
+        {k: item[k] for k in _PUBLISHED_KEYS}
+        for item in items
+        if isinstance(item, dict)
+        and all(isinstance(item.get(k), str) for k in _PUBLISHED_KEYS)
+        and SOURCE_ID_RE.fullmatch(item["source_id"])
+    ]
+
+
+def _published_key(harness: str, canonical_root: str, rollup_dir: Path) -> Tuple[str, str, str]:
+    return harness, canonical_root, os.path.normcase(os.path.realpath(str(rollup_dir)))
+
+
+def published_source_ids(state_dir: Path, harness: str, canonical_root: str, rollup_dir: Path) -> List[str]:
+    """Return the recorded IDs that belong to exactly this profile and rollup directory.
+
+    Never act on other entries: profiles that share a --plugin-data directory
+    also share the record. Raise OSError if the record can't be read.
+    """
+    key = _published_key(harness, canonical_root, rollup_dir)
+    return [
+        item["source_id"]
+        for item in _read_published(state_dir)
+        if (item["harness"], item["canonical_root"], item["rollup_dir"]) == key
+    ]
+
+
+def _update_published(
+    state_dir: Path,
+    harness: str,
+    canonical_root: str,
+    rollup_dir: Path,
+    *,
+    add: Optional[str] = None,
+    drop: Optional[str] = None,
+) -> None:
+    """Add or drop one source_id in the record, leaving every other entry alone."""
+    known = published_source_ids(state_dir, harness, canonical_root, rollup_dir)
+    if (add is None or add in known) and (drop is None or drop not in known):
+        return
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = _published_key(harness, canonical_root, rollup_dir)
+    with _exclusive_lock(None, state_dir, PUBLISHED_LOCK_NAME):
+        items = _read_published(state_dir)
+        for source_id in (add, drop):
+            if source_id is not None:
+                entry = dict(zip(_PUBLISHED_KEYS, (*key, source_id)))
+                items = [item for item in items if item != entry]
+                if source_id == add:
+                    items.append(entry)
+        tmp_name = f"{PUBLISHED_RECORD_NAME}.{secrets.token_hex(8)}.tmp"
+        fd = _open_in_dir(None, state_dir, tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            try:
+                _write_all(fd, (json.dumps({"published": items}, indent=2) + "\n").encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            _replace_in_dir(None, state_dir, tmp_name, PUBLISHED_RECORD_NAME)
+        except BaseException:
+            try:
+                _unlink_in_dir(None, state_dir, tmp_name)
+            except OSError:
+                pass
+            raise
+
+
+def host_id_warning(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Return how to repair a .host_id file that exists but can't be used, or None."""
+    info = resolve_rollup_dir_info(env=env)
+    rollup_dir: Optional[Path] = info["path"]
+    if rollup_dir is None:
+        return None
+    path = os.path.join(os.path.abspath(str(rollup_dir)), ".host_id")
+    prefix = f"Publishing is paused because {path} "
+    dir_fd: Optional[int] = None
+    try:
+        dir_fd, _ = _open_verified_dir(rollup_dir, check_managed_parent=bool(info["is_default"]))
+    except OSError:
+        return None  # The directory itself is unusable, which read_rollups() reports.
+    try:
+        _read_host_id(dir_fd, rollup_dir)
+    except OSError:
+        return prefix + f"can't be read. Check that you own the file and run: chmod 600 {shlex.quote(path)}"
+    except ValueError:
+        return prefix + f"is damaged. To give this machine a new ID, run: rm {shlex.quote(path)}"
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    return None
+
+
+def _rollup_files_present(rollup_dir: Path, harness: str, source_id: Optional[str] = None) -> bool:
+    """Return whether rollups or archives of harness (or of one source) exist, or True if unknown."""
+    root = os.path.abspath(str(rollup_dir))
+    for path, pattern in ((root, ACTIVE_FILENAME_RE), (os.path.join(root, "archive"), ARCHIVE_FILENAME_RE)):
+        try:
+            names = os.listdir(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        for name in names:
+            m = pattern.fullmatch(name)
+            if m and m.group(1) == harness and source_id in (None, m.group(2)):
+                return True
+    return False
+
+
+def delete_own_rollups(
+    harness: str,
+    canonical_root: Optional[str],
+    state_dir: Path,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Delete every rollup this profile is known to have published.
+
+    Set action to "delete_error" and explain in error unless they are all
+    confirmed gone, since other profiles would keep counting what is left.
+    """
+    validate_harness(harness)
+    info = resolve_rollup_dir_info(env=env)
+    rollup_dir: Optional[Path] = info["path"]
+    result: Dict[str, Any] = {
+        "action": "delete_error",
+        "deleted": False,
+        "removed_active": False,
+        "removed_archives": 0,
+        "removed_tmp": 0,
+        "rollup_dir": str(rollup_dir) if rollup_dir is not None else None,
+        "source_ids": [],
+        "error": None,
+    }
+    if rollup_dir is None or info["error"]:
+        result["error"] = info["error"] or "rollup_dir_unavailable"
+        return result
+    if not canonical_root:
+        result["error"] = "missing_canonical_root"
+        return result
+    if not os.path.lexists(str(rollup_dir)):
+        result["action"] = "deleted"
+        return result
+    try:
+        dir_fd, _ = _open_verified_dir(rollup_dir, check_managed_parent=bool(info["is_default"]))
+        if dir_fd is not None:
+            os.close(dir_fd)
+    except OSError as exc:
+        result["error"] = f"rollup_dir_unreadable: {exc}"
+        return result
+
+    live_id = compute_source_id(rollup_dir, canonical_root, env=env, create=False)
+    source_ids = [live_id] if live_id else []
+    try:
+        recorded = published_source_ids(state_dir, harness, canonical_root, rollup_dir)
+        source_ids += [sid for sid in recorded if sid != live_id]
+    except OSError as exc:
+        result["error"] = f"could not confirm that every rollup was removed: {PUBLISHED_RECORD_NAME}: {exc}"
+    if not source_ids and result["error"] is None and _rollup_files_present(rollup_dir, harness):
+        result["error"] = (
+            f"could not confirm that this profile's rollup was removed: {rollup_dir} has {harness} rollups, "
+            "but .host_id, which identifies this profile's, is missing or can't be read. "
+            "Run token_usage_admin.py list-rollups, then delete-rollup SOURCE_ID for any that is this profile's."
+        )
+    for source_id in source_ids:
+        res = delete_rollup(harness, source_id, env=env)
+        result["source_ids"].append(source_id)
+        result["deleted"] = result["deleted"] or res["deleted"]
+        result["removed_active"] = result["removed_active"] or res["removed_active"]
+        result["removed_archives"] += res["removed_archives"]
+        result["removed_tmp"] += res["removed_tmp"]
+        error = res["error"]
+        if error is None and _rollup_files_present(rollup_dir, harness, source_id):
+            error = f"could not confirm that {harness}.{source_id} was removed"
+        if error is None:
+            forget_published(harness, source_id, canonical_root, state_dir, env=env)
+        elif result["error"] is None:
+            result["error"] = error
+    if result["error"] is None:
+        result["action"] = "deleted"
+    return result
+
+
+def forget_published(
+    harness: str,
+    source_id: str,
+    canonical_root: Optional[str],
+    state_dir: Path,
+    env: Optional[Mapping[str, str]] = None,
+) -> None:
+    """Drop source_id from the record once its files are gone."""
+    rollup_dir: Optional[Path] = resolve_rollup_dir_info(env=env)["path"]
+    if rollup_dir is None or not canonical_root or _rollup_files_present(rollup_dir, harness, source_id):
+        return
+    try:
+        _update_published(state_dir, harness, canonical_root, rollup_dir, drop=source_id)
+    except OSError:
+        pass  # A leftover entry is harmless: deleting it again does nothing.
+
+
+def _old_rollup_has_archive(dir_fd: Optional[int], rollup_dir: Path, harness: str, source_id: str) -> bool:
+    """Return whether deleting an old rollup could lose archived history."""
+    if _source_may_have_archives(rollup_dir, harness, source_id):
+        return True
+    name = f"{harness}.{source_id}.sqlite3"
+    if not os.path.lexists(os.path.join(os.path.abspath(str(rollup_dir)), name)):
+        return False
+    meta = _read_own_valid_meta(dir_fd, rollup_dir, name, harness, source_id)
+    return meta is None or meta["archive"] is not None
+
+
+def _handle_old_rollups(
+    harness: str,
+    canonical_root: str,
+    state_dir: Path,
+    current_id: str,
+    env: Optional[Mapping[str, str]],
+    *,
+    retire: bool,
+) -> Optional[str]:
+    """Return a warning about old rollups to delete by hand; with retire, delete the rest."""
+    info = resolve_rollup_dir_info(env=env)
+    rollup_dir: Optional[Path] = info["path"]
+    if rollup_dir is None or not current_id:
+        return None
+    kept: List[str] = []
+    dir_fd: Optional[int] = None
+    try:
+        old_ids = [
+            sid
+            for sid in published_source_ids(state_dir, harness, canonical_root, rollup_dir)
+            if sid != current_id
+        ]
+        if not old_ids:
+            return None
+        dir_fd, _ = _open_verified_dir(rollup_dir, check_managed_parent=bool(info["is_default"]))
+        for old_id in old_ids:
+            if not retire:
+                if _old_rollup_has_archive(dir_fd, rollup_dir, harness, old_id):
+                    kept.append(old_id)
+                continue
+            with _publish_lock(dir_fd, rollup_dir, harness, old_id):
+                if _old_rollup_has_archive(dir_fd, rollup_dir, harness, old_id):
+                    kept.append(old_id)
+                    continue
+                _delete_rollup_locked(dir_fd, rollup_dir, harness, old_id, {"removed_active": False, "removed_archives": 0})
+            forget_published(harness, old_id, canonical_root, state_dir, env=env)
+    except OSError:
+        pass  # The next export tries again.
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    if not kept:
+        return None
+    return (
+        "This profile got a new rollup ID because .host_id was lost, and an earlier rollup with archived "
+        "history was kept. Other profiles may count its usage twice until you remove it with: "
+        + "; ".join(f"token_usage_admin.py delete-rollup --harness {harness} {sid}" for sid in kept)
+    )
+
+
+def retire_old_rollups(
+    export_result: Dict[str, Any],
+    harness: str,
+    canonical_root: str,
+    state_dir: Path,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """After a successful export, delete what this profile published under earlier IDs."""
+    if export_result.get("status") in ("exported", "unchanged", "verified"):
+        warning = _handle_old_rollups(
+            harness, canonical_root, state_dir, str(export_result.get("own_source_id") or ""), env, retire=True
+        )
+        export_result["warning"] = export_result.get("warning") or warning
+    return export_result
+
+
+def own_source_pairs(
+    harness: str,
+    canonical_root: Optional[str],
+    state_dir: Path,
+    own_source_id: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Tuple[str, str], ...]:
+    """Return the (harness, source_id) pairs a unified report must not add to its live totals."""
+    source_ids = [own_source_id] if own_source_id else []
+    rollup_dir: Optional[Path] = resolve_rollup_dir_info(env=env)["path"]
+    if canonical_root and rollup_dir is not None:
+        try:
+            source_ids += published_source_ids(state_dir, harness, canonical_root, rollup_dir)
+        except OSError:
+            pass
+    return tuple((harness, sid) for sid in dict.fromkeys(source_ids))
+
+
+def own_rollup_warning(
+    harness: str,
+    canonical_root: Optional[str],
+    state_dir: Path,
+    own_source_id: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Return what needs the user's attention about this profile's own rollup files, if anything."""
+    warning = host_id_warning(env=env) or own_rollup_blocked_warning(harness, own_source_id, env=env)
+    if warning is None and canonical_root:
+        warning = _handle_old_rollups(harness, canonical_root, state_dir, own_source_id, env, retire=False)
+    return warning
 
 
 def delete_stale_peer_rollup(

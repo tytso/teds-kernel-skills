@@ -1235,6 +1235,10 @@ def export_rollup(
     if unified_rollup.export_blocked_by_isolation_env(env=environ):
         base_res["status"] = "skipped_env_isolation"
         return base_res
+    if preferences.explicit_plugin_data_blocks_rollup(env=environ):
+        base_res["status"] = "skipped_env_isolation"
+        base_res["warning"] = preferences.EXPLICIT_PLUGIN_DATA_ROLLUP_NOTE
+        return base_res
 
     prefs = preferences.load_preferences(env=environ)
     if prefs.get("prefs_warning") or not prefs.get("unified_rollup"):
@@ -1346,7 +1350,8 @@ def export_rollup(
         p = preferences.load_preferences(env=environ)
         return not p.get("prefs_warning") and bool(p.get("unified_rollup"))
 
-    return unified_rollup.write_rollup(
+    state_dir = preferences.get_state_dir(env=environ)
+    result = unified_rollup.write_rollup(
         harness="codex",
         canonical_root=canonical_root,
         plugin_version=preferences.PLUGIN_VERSION,
@@ -1359,7 +1364,9 @@ def export_rollup(
         now=now_dt,
         snapshot_seq=snapshot_seq,
         check_enabled=_still_enabled,
+        state_dir=state_dir,
     )
+    return unified_rollup.retire_old_rollups(result, "codex", canonical_root, state_dir, env=environ)
 
 
 def analyze_leaderboard(
@@ -1673,7 +1680,9 @@ def analyze_leaderboard(
             env=environ,
             since_bucket=since_bucket,
             until_bucket=until_bucket,
-            exclude_source_ids=(("codex", own_source_id),) if own_source_id else (),
+            exclude_source_ids=unified_rollup.own_source_pairs(
+                "codex", canonical_root, preferences.get_state_dir(env=environ), own_source_id, env=environ
+            ),
             peer_cache=peer_cache,
             granularity=granularity,
             now=eff_now,
@@ -1682,10 +1691,8 @@ def analyze_leaderboard(
             "status": "read_only",
             "error": peer_res.get("dir_error"),
             "warning": peer_res.get("warning")
-            or (
-                unified_rollup.own_rollup_blocked_warning("codex", own_source_id, env=environ)
-                if own_meta is None
-                else None
+            or unified_rollup.own_rollup_warning(
+                "codex", canonical_root, preferences.get_state_dir(env=environ), own_source_id, env=environ
             ),
             "rollup_dir": peer_res.get("rollup_dir"),
             "own_source_id": own_source_id,

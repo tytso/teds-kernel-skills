@@ -241,6 +241,41 @@ def _is_in_default_agy_roots(candidate: Path, env: Optional[Mapping[str, str]] =
     return cand_norm in _default_agy_canonical_roots(env=env)
 
 
+def _is_forbidden_profile_root(root: Path, env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return True for shared directories that can't be one profile's root.
+
+    These are /, /tmp, /private/tmp, $HOME, ~/.gemini, and any other ancestor of
+    the built-in default surfaces.
+    """
+    root_abs = os.path.abspath(str(root))
+    root_real_raw = os.path.realpath(root_abs)
+    root_real = os.path.normcase(root_real_raw)
+    for path in (root_abs, root_real_raw):
+        if path == os.path.dirname(path) or path in ("/tmp", "/private/tmp"):
+            return True
+    home = _resolve_home_dir(env=env)
+    if root_real in (
+        os.path.normcase(os.path.realpath(str(home))),
+        os.path.normcase(os.path.realpath(str(home / ".gemini"))),
+    ):
+        return True
+    return any(
+        def_root != root_real and def_root.startswith(root_real.rstrip(os.sep) + os.sep)
+        for def_root in _default_agy_canonical_roots(env=env)
+    )
+
+
+def _env_app_data_dir(env: Mapping[str, str]) -> Tuple[bool, Optional[Path]]:
+    """Return (is_set, validated path or None) for ANTIGRAVITY_APP_DATA_DIR."""
+    raw = env.get("ANTIGRAVITY_APP_DATA_DIR")
+    if not isinstance(raw, str) or not raw.strip():
+        return False, None
+    path = _expand_abs_path(raw, env=env)
+    if path is None or _is_forbidden_profile_root(path, env=env):
+        return True, None
+    return True, path
+
+
 def derive_plugin_data_app_root_status(
     env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[str, Optional[Path]]:
@@ -284,27 +319,9 @@ def derive_plugin_data_app_root_status(
                 if st.st_uid != os.getuid() or not unified_rollup.is_safe_posix_mode(st):
                     return "rejected_root", None
 
-    gp_abs = os.path.abspath(str(grandparent))
-    gp_real_raw = os.path.realpath(gp_abs)
-    gp_real = os.path.normcase(gp_real_raw)
-    forbidden = {"/", "/tmp", "/private/tmp"}
-    if (
-        gp_abs == os.path.dirname(gp_abs)
-        or gp_real_raw == os.path.dirname(gp_real_raw)
-        or gp_abs in forbidden
-        or gp_real_raw in forbidden
-    ):
+    if _is_forbidden_profile_root(grandparent, env=environ):
         return "rejected_root", None
-    home = _resolve_home_dir(env=environ)
-    home_real = os.path.normcase(os.path.realpath(str(home)))
-    gemini_real = os.path.normcase(os.path.realpath(str(home / ".gemini")))
-    if gp_real in (home_real, gemini_real):
-        return "rejected_root", None
-    # Reject any strict ancestor of DEFAULT_APP_DATA_SUBDIRS.
-    for def_root in _default_agy_canonical_roots(env=environ):
-        if def_root != gp_real and def_root.startswith(gp_real.rstrip(os.sep) + os.sep):
-            return "rejected_root", None
-    return "valid_root", Path(gp_abs)
+    return "valid_root", Path(os.path.abspath(str(grandparent)))
 
 
 def derive_plugin_data_app_root(env: Optional[Mapping[str, str]] = None) -> Optional[Path]:
@@ -313,23 +330,56 @@ def derive_plugin_data_app_root(env: Optional[Mapping[str, str]] = None) -> Opti
     return root
 
 
+# Stands in for a directory when a profile variable is invalid. Nothing can be
+# created or read below the null device, so code that forgets to check
+# get_profile_isolation_warning() fails instead of using the default profile.
+_INVALID_PROFILE_DIR = Path(os.path.abspath(os.devnull)) / "token-usage-invalid-profile"
+
+
 def get_profile_isolation_warning(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
     """Return a fail-closed warning if profile env vars are malformed or rejected."""
     environ = env if env is not None else os.environ
-    env_app_raw = environ.get("ANTIGRAVITY_APP_DATA_DIR")
-    if isinstance(env_app_raw, str) and env_app_raw.strip():
-        if _expand_abs_path(env_app_raw, env=environ) is None:
-            return (
-                "Ignored invalid ANTIGRAVITY_APP_DATA_DIR (must be a safe absolute path); "
-                "failing closed with no scan roots."
-            )
+    env_app_set, env_app = _env_app_data_dir(environ)
+    if env_app_set and env_app is None:
+        return (
+            "ANTIGRAVITY_APP_DATA_DIR is not a safe absolute path to one profile's directory, so "
+            "token-usage can't tell which profile this is and won't fall back to the default one. "
+            "Set it to an absolute path or unset it."
+        )
     status, _derived = derive_plugin_data_app_root_status(env=environ)
     if status == "rejected_root":
         return (
-            "Rejected unsafe or invalid PLUGIN_DATA profile root; "
-            "failing closed with no scan roots."
+            "PLUGIN_DATA is not a safe absolute path inside one profile's directory, so "
+            "token-usage can't tell which profile this is and won't fall back to the default one. "
+            "Set it to an absolute path or unset it."
         )
     return None
+
+
+def require_valid_profile(env: Optional[Mapping[str, str]] = None) -> None:
+    """Raise ValueError if a profile variable is invalid."""
+    warning = get_profile_isolation_warning(env=env)
+    if warning is not None:
+        raise ValueError(warning)
+
+
+def env_for_config_dir(app_data_dir: str, env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Return env retargeted at the profile an --app-data-dir option names."""
+    environ = dict(env if env is not None else os.environ)
+    root = _expand_abs_path(app_data_dir, env=environ)
+    if root is None:
+        raise ValueError(f"--app-data-dir must be a safe absolute path (got {app_data_dir!r}).")
+    current = get_isolated_profile_root(env=environ)
+    if (
+        os.path.realpath(str(root)) == os.path.realpath(str(current))
+        if current is not None
+        else is_default_agy_profile(env=environ) and _is_in_default_agy_roots(root, env=environ)
+    ):
+        return environ
+    environ["ANTIGRAVITY_APP_DATA_DIR"] = str(root)
+    # An inherited state directory belongs to another profile.
+    environ.pop("PLUGIN_DATA", None)
+    return environ
 
 
 def is_default_agy_profile(
@@ -341,11 +391,9 @@ def is_default_agy_profile(
     if app_data_dir is not None:
         return False
     environ = env if env is not None else os.environ
-    env_app_raw = environ.get("ANTIGRAVITY_APP_DATA_DIR")
-    if isinstance(env_app_raw, str) and env_app_raw.strip():
-        env_app = _expand_abs_path(env_app_raw, env=environ)
-        if env_app is None or not _is_in_default_agy_roots(env_app, env=environ):
-            return False
+    env_app_set, env_app = _env_app_data_dir(environ)
+    if env_app_set and (env_app is None or not _is_in_default_agy_roots(env_app, env=environ)):
+        return False
     status, derived = derive_plugin_data_app_root_status(env=environ)
     if status == "rejected_root":
         return False
@@ -367,9 +415,8 @@ def get_isolated_profile_root(
     if app_data_dir is not None:
         return _expand_abs_path(app_data_dir, env=env)
     environ = env if env is not None else os.environ
-    env_app_raw = environ.get("ANTIGRAVITY_APP_DATA_DIR")
-    if isinstance(env_app_raw, str) and env_app_raw.strip():
-        env_app = _expand_abs_path(env_app_raw, env=environ)
+    env_app_set, env_app = _env_app_data_dir(environ)
+    if env_app_set:
         if env_app is None:
             return None
         if not _is_in_default_agy_roots(env_app, env=environ):
@@ -396,8 +443,11 @@ def get_state_dir(env: Optional[Mapping[str, str]] = None) -> Path:
       or <ANTIGRAVITY_APP_DATA_DIR>/plugin_data/token-usage when PLUGIN_DATA is unset.
     - Explicit non-surface $PLUGIN_DATA (e.g. test override not under a built-in
       default surface): honored directly.
+    - Invalid profile variables: an unusable path, never the default profile's.
     """
     environ = env if env is not None else os.environ
+    if get_profile_isolation_warning(env=environ) is not None:
+        return _INVALID_PROFILE_DIR
     plugin_data = get_plugin_data_dir(env=environ)
     status, _derived = derive_plugin_data_app_root_status(env=environ)
 
@@ -414,7 +464,7 @@ def get_state_dir(env: Optional[Mapping[str, str]] = None) -> Path:
         candidate = iso_root / "plugin_data" / "token-usage"
         if os.path.isabs(str(candidate)):
             return candidate
-    return get_default_state_dir(env=environ)
+    return _INVALID_PROFILE_DIR
 
 
 def get_profile_canonical_root(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
@@ -689,6 +739,9 @@ def load_host_config(
         "warning": None,
     }
 
+    result["warning"] = get_profile_isolation_warning(env=environ)
+    if result["warning"] is not None:
+        return result
     state_str = str(state_dir)
     if not state_str or "${" in state_str or not unified_rollup._is_strict_abs_path(state_str):
         result["warning"] = "Refused to read host.json from invalid state directory."
@@ -790,6 +843,7 @@ def save_host_config(
     environ = env if env is not None else os.environ
     if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
         raise PermissionError("Configuration writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
+    require_valid_profile(env=environ)
     unknown = sorted((set(updates.keys()) | set(clear_keys)) - HOST_CONFIG_KEYS)
     if unknown:
         raise ValueError(f"Unknown host.json key(s): {', '.join(unknown)}")
@@ -834,6 +888,8 @@ def is_quota_disabled(
 ) -> bool:
     """Return True if quota is disabled via TOKEN_USAGE_DISABLE_QUOTA or host.json."""
     environ = env if env is not None else os.environ
+    if get_profile_isolation_warning(env=environ) is not None:
+        return True
     raw = environ.get("TOKEN_USAGE_DISABLE_QUOTA")
     if isinstance(raw, str) and raw.strip():
         try:
@@ -854,6 +910,13 @@ def host_config_env(
     TOKEN_USAGE_MODEL_CATALOG so it remains export-eligible for unified rollups.
     """
     environ = dict(env if env is not None else os.environ)
+    if get_profile_isolation_warning(env=environ) is not None:
+        # host.json, which may forbid these, can't be found: don't assume it allows them.
+        environ["TOKEN_USAGE_DISABLE_SELF_UPDATE"] = "1"
+        environ["_TOKEN_USAGE_INVALID_PROFILE"] = "1"
+        environ["TOKEN_USAGE_UPDATE_STATE_DIR"] = str(_INVALID_PROFILE_DIR)
+        environ["TOKEN_USAGE_DISABLE_QUOTA"] = "1"
+        return environ
     hc = load_host_config(env=environ, plugin_root=plugin_root)["overrides"]
 
     if not environ.get("TOKEN_USAGE_UPDATE_STATE_DIR", "").strip():
@@ -984,8 +1047,51 @@ def _get_agy_settings_path_info(
     hc = load_host_config(env=environ, plugin_root=plugin_root)["overrides"]
     if hc.get("cli_settings_path"):
         return Path(str(hc["cli_settings_path"])), True
+    if not is_default_agy_profile(env=environ):
+        return _INVALID_PROFILE_DIR / "settings.json", False
     home = _resolve_home_dir(env=environ)
     return home / ".gemini" / "antigravity-cli" / "settings.json", False
+
+
+def get_statusline_unavailable_reason(
+    env: Optional[Mapping[str, str]] = None,
+    plugin_root: Optional[Path] = None,
+) -> Optional[str]:
+    """Return why this profile's status line can't be changed, or None if it can.
+
+    An isolated profile must name its CLI settings file: the default one
+    belongs to the default profile, and we don't know where agy keeps others.
+    """
+    path = get_agy_settings_path(env=env, plugin_root=plugin_root)
+    if _INVALID_PROFILE_DIR not in path.parents:
+        return None
+    return (
+        "The agy settings.json for this isolated profile is not known, and the default profile's "
+        "was left alone. To name it, run: token_usage_admin.py set-host --cli-settings-path <path>"
+    )
+
+
+def get_shared_hooks_reason(
+    env: Optional[Mapping[str, str]] = None,
+    plugin_root: Optional[Path] = None,
+) -> Optional[str]:
+    """Return why an isolated profile must not change hooks.json, or None if it may.
+
+    hooks.json is part of the installed plugin, so other profiles use it too
+    unless the plugin is installed inside this profile's own directory.
+    """
+    if is_default_agy_profile(env=env):
+        return None
+    iso_root = get_isolated_profile_root(env=env)
+    if iso_root is not None:
+        iso_real = os.path.normcase(os.path.realpath(str(iso_root)))
+        root_real = os.path.normcase(os.path.realpath(str(get_plugin_root(plugin_root=plugin_root, env=env))))
+        if root_real.startswith(iso_real.rstrip(os.sep) + os.sep):
+            return None
+    return (
+        "hooks.json is shared with other Antigravity profiles, so it was left alone. "
+        "Change precision_speed_hooks from the default profile."
+    )
 
 
 def get_agy_settings_path(
@@ -1133,6 +1239,7 @@ def sync_agy_statusline(
 ) -> Dict[str, Any]:
     """Enable or disable this plugin's statusLine entry in agy CLI settings.json."""
     environ = env if env is not None else os.environ
+    unavailable = get_statusline_unavailable_reason(env=environ, plugin_root=plugin_root)
     settings_path, strict_ancestors = _get_agy_settings_path_info(env=environ, plugin_root=plugin_root)
     script_path = get_statusline_script_path(plugin_root=plugin_root, env=environ)
     command = build_statusline_command(plugin_root=plugin_root, env=environ)
@@ -1140,15 +1247,18 @@ def sync_agy_statusline(
 
     result: Dict[str, Any] = {
         "synced": False,
-        "settings_path": str(settings_path),
+        "settings_path": str(settings_path) if unavailable is None else None,
         "script_path": str(script_path),
         "command": command,
         "enabled": target,
+        "skipped": unavailable is not None,
         "restored_previous": False,
         "saved_previous": None,
         "clear_previous": False,
-        "error": None,
+        "error": unavailable,
     }
+    if unavailable is not None:
+        return result
 
     try:
         if _has_symlink_component(settings_path, allow_user_ancestor_symlinks=not strict_ancestors):
@@ -1312,8 +1422,14 @@ def sync_hooks_json(
         "synced": False,
         "hooks_path": str(hooks_path),
         "enabled": target,
+        "skipped": False,
         "error": None,
     }
+    shared = get_shared_hooks_reason(env=env, plugin_root=plugin_root)
+    if shared is not None:
+        result["skipped"] = True
+        result["error"] = shared
+        return result
     try:
         if os.path.lexists(str(hooks_path)) and _is_reparse_or_symlink(os.lstat(str(hooks_path))):
             result["error"] = f"Refusing to modify symlinked hooks.json at {hooks_path}"
@@ -1640,6 +1756,8 @@ def load_preferences(
     script_path = get_statusline_script_path(plugin_root=plugin_root, env=environ)
     sl_state = _read_statusline_state(settings_path, script_path, strict_ancestors=strict_anc)
 
+    statusline_reason = get_statusline_unavailable_reason(env=environ, plugin_root=plugin_root)
+    hooks_reason = get_shared_hooks_reason(env=environ, plugin_root=plugin_root)
     host_cfg = load_host_config(env=environ, plugin_root=plugin_root)
     rollup_info = unified_rollup.resolve_rollup_dir_info(env=environ)
 
@@ -1659,15 +1777,20 @@ def load_preferences(
         "prefs_file_exists": file_exists,
         "prefs_warning": prefs_warning,
         "host_config": host_cfg,
-        "admin_commands": build_admin_commands(env=environ, plugin_root=plugin_root),
+        # Without a valid profile, the commands would act on the default one.
+        "admin_commands": {}
+        if isolation_warning is not None
+        else build_admin_commands(env=environ, plugin_root=plugin_root),
         "hooks_path": str(hooks_path),
         "hooks_enabled_on_disk": hooks_enabled,
-        "hooks_writable": _is_hooks_writable(hooks_path),
-        "statusline_settings_path": str(settings_path),
+        "hooks_writable": hooks_reason is None and _is_hooks_writable(hooks_path),
+        "hooks_unavailable_reason": hooks_reason,
+        "statusline_settings_path": str(settings_path) if statusline_reason is None else None,
         "statusline_script_path": str(script_path),
         "statusline_enabled_on_disk": sl_state["enabled_on_disk"],
         "statusline_command_on_disk": sl_state["command_on_disk"],
-        "statusline_writable": _is_path_writable(settings_path),
+        "statusline_writable": statusline_reason is None and _is_path_writable(settings_path),
+        "statusline_unavailable_reason": statusline_reason,
         "env_overrides": overrides,
         "writes_disabled": env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ),
     }
@@ -1717,9 +1840,7 @@ def save_preferences(
     environ = env if env is not None else os.environ
     if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
         raise PermissionError("Preference writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
-    iso_warn = get_profile_isolation_warning(env=environ)
-    if iso_warn is not None:
-        raise ValueError(iso_warn)
+    require_valid_profile(env=environ)
 
     _maybe_migrate_default_agy_prefs(environ, plugin_root=plugin_root)
     parsed_updates = {key: parse_bool_value(val) for key, val in updates.items()}
@@ -1731,12 +1852,20 @@ def save_preferences(
             raise ValueError(f"Refusing to overwrite preferences.json: {warning}")
         current_disk = _extract_preserved_disk(stored)
         previous_statusline = current_disk.get(PREVIOUS_STATUSLINE_META_KEY)
-        current_disk.update(parsed_updates)
+        current_disk.update(
+            {
+                key: val
+                for key, val in parsed_updates.items()
+                # Don't record a change that this profile isn't allowed to make.
+                if not (key == "agy_statusline" and get_statusline_unavailable_reason(environ, plugin_root))
+                and not (key == "precision_speed_hooks" and get_shared_hooks_reason(environ, plugin_root))
+            }
+        )
 
         statusline_sync: Optional[Dict[str, Any]] = None
         if "agy_statusline" in parsed_updates:
             statusline_sync = sync_agy_statusline(
-                current_disk["agy_statusline"],
+                parsed_updates["agy_statusline"],
                 plugin_root=plugin_root,
                 env=environ,
                 previous_statusline=previous_statusline,
@@ -1757,7 +1886,7 @@ def save_preferences(
         hooks_sync: Optional[Dict[str, Any]] = None
         if "precision_speed_hooks" in parsed_updates:
             hooks_sync = sync_hooks_json(
-                current_disk["precision_speed_hooks"],
+                parsed_updates["precision_speed_hooks"],
                 plugin_root=plugin_root,
                 env=environ,
             )
@@ -1785,9 +1914,7 @@ def save_security_settings(
     environ = env if env is not None else os.environ
     if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
         raise PermissionError("Preference writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
-    iso_warn = get_profile_isolation_warning(env=environ)
-    if iso_warn is not None:
-        raise ValueError(iso_warn)
+    require_valid_profile(env=environ)
 
     _maybe_migrate_default_agy_prefs(environ, plugin_root=plugin_root)
     parsed: Dict[str, Any] = {}
@@ -1819,62 +1946,9 @@ def save_security_settings(
             if unified_rollup.delete_blocked_by_isolation_env(env=environ):
                 unified_rollup_sync = {"action": "delete_skipped_env_isolation", "deleted": False, "error": None}
             else:
-                rollup_info = unified_rollup.resolve_rollup_dir_info(env=environ)
-                rollup_dir = rollup_info["path"]
-                if rollup_info["error"] or rollup_dir is None:
-                    unified_rollup_sync = {
-                        "action": "delete_error",
-                        "deleted": False,
-                        "removed_active": False,
-                        "removed_archives": 0,
-                        "error": rollup_info["error"] or "rollup_dir_unavailable",
-                    }
-                elif os.path.lexists(str(rollup_dir)):
-                    verify_err: Optional[str] = None
-                    dir_fd: Optional[int] = None
-                    try:
-                        dir_fd, _ = unified_rollup._open_verified_dir(
-                            rollup_dir, check_managed_parent=bool(rollup_info["is_default"])
-                        )
-                    except OSError as exc:
-                        verify_err = f"rollup_dir_unreadable: {exc}"
-                    finally:
-                        if dir_fd is not None:
-                            os.close(dir_fd)
-                    if verify_err is not None:
-                        unified_rollup_sync = {
-                            "action": "delete_error",
-                            "deleted": False,
-                            "removed_active": False,
-                            "removed_archives": 0,
-                            "error": verify_err,
-                        }
-                    else:
-                        canonical_root = get_profile_canonical_root(env=environ)
-                        sid = (
-                            unified_rollup.compute_source_id(rollup_dir, canonical_root, env=environ, create=False)
-                            if canonical_root
-                            else ""
-                        )
-                        if sid:
-                            unified_rollup_sync = unified_rollup.delete_rollup("agy", sid, env=environ)
-                            unified_rollup_sync["action"] = "deleted"
-                        else:
-                            unified_rollup_sync = {
-                                "action": "deleted",
-                                "deleted": False,
-                                "removed_active": False,
-                                "removed_archives": 0,
-                                "error": None,
-                            }
-                else:
-                    unified_rollup_sync = {
-                        "action": "deleted",
-                        "deleted": False,
-                        "removed_active": False,
-                        "removed_archives": 0,
-                        "error": None,
-                    }
+                unified_rollup_sync = unified_rollup.delete_own_rollups(
+                    "agy", get_profile_canonical_root(env=environ), get_state_dir(env=environ), env=environ
+                )
         elif parsed.get("unified_rollup") is True or ("profile_label" in parsed and current_disk.get("unified_rollup")):
             unified_rollup_sync = {"action": "export_needed", "enabled": True, "error": None}
 

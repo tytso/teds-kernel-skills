@@ -1386,7 +1386,10 @@
         var cb2 = document.createElement("input");
         cb2.type = "checkbox";
         cb2.checked = Boolean(state.prefs.precision_speed_hooks);
-        cb2.disabled = writesDisabled;
+        cb2.disabled = writesDisabled || Boolean(state.prefs.hooks_unavailable_reason);
+        if (state.prefs.hooks_unavailable_reason) {
+          i2.appendChild(makeEl("div", "settings-desc", state.prefs.hooks_unavailable_reason));
+        }
         cb2.addEventListener("change", function () {
           updatePreference({ precision_speed_hooks: Boolean(cb2.checked) });
         });

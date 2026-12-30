@@ -27,7 +27,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
@@ -87,6 +87,8 @@ _OWNED_STATE_FILES = frozenset(
         ".rollup_export.lock",
         ".last_rollup_export",
         ".last_rollup_export_fail",
+        unified_rollup.PUBLISHED_RECORD_NAME,
+        unified_rollup.PUBLISHED_LOCK_NAME,
         "history_index.sqlite3",
         "history_index.sqlite3-wal",
         "history_index.sqlite3-shm",
@@ -638,6 +640,7 @@ def _build_env_with_profile(
             environ.pop("CLAUDE_PLUGIN_DATA", None)
     if plugin_data is not None:
         environ["CLAUDE_PLUGIN_DATA"] = _validate_profile_opt(plugin_data, "--plugin-data", environ)
+        environ[preferences.EXPLICIT_PLUGIN_DATA_ENV] = "1"
     return environ
 
 
@@ -887,7 +890,11 @@ def _is_forbidden_state_dir(state_dir: Path, env: Mapping[str, str]) -> bool:
     return False
 
 
-def _remove_owned_state_dir(state_dir: Path, env: Mapping[str, str]) -> Tuple[bool, Optional[str]]:
+def _remove_owned_state_dir(
+    state_dir: Path,
+    env: Mapping[str, str],
+    keep: AbstractSet[str] = frozenset(),
+) -> Tuple[bool, Optional[str]]:
     """Safely remove only allowlisted plugin files/subdirs inside state_dir, then rmdir if empty."""
     if not os.path.lexists(str(state_dir)):
         return False, None
@@ -916,6 +923,8 @@ def _remove_owned_state_dir(state_dir: Path, env: Mapping[str, str]) -> Tuple[bo
         for entry in list(state_dir.iterdir()):
             est = os.lstat(str(entry))
             if unified_rollup._is_reparse_or_symlink(est):
+                continue
+            if entry.name in keep:
                 continue
             if entry.name in _OWNED_STATE_FILES and stat.S_ISREG(est.st_mode):
                 entry.unlink()
@@ -985,7 +994,7 @@ def _cmd_disable_unified(args: argparse.Namespace, env: Dict[str, str]) -> int:
                 f"archives={sync.get('removed_archives', 0)} in {sync.get('rollup_dir')}"
             )
         if sync_err:
-            print(f"Error: Failed to remove rollup files: {sync_err}", file=sys.stderr)
+            print(f"Error: Rollup cleanup: {sync_err}", file=sys.stderr)
     return 1 if sync_err else 0
 
 
@@ -1165,12 +1174,29 @@ def _cmd_list_rollups(args: argparse.Namespace, env: Dict[str, str]) -> int:
     return 0
 
 
+def _delete_own_rollups(env: Mapping[str, str]) -> Dict[str, Any]:
+    return unified_rollup.delete_own_rollups(
+        HARNESS, preferences.get_profile_canonical_root(env=env), preferences.get_state_dir(env=env), env=env
+    )
+
+
 def _cmd_delete_rollup(args: argparse.Namespace, env: Dict[str, str]) -> int:
     if preferences.env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=env):
         print("Error: Writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.", file=sys.stderr)
         return 2
     if preferences.env_flag("TOKEN_USAGE_CURRENT_SESSION_ONLY", env=env):
         print("Error: Rollup deletion is disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY.", file=sys.stderr)
+        return 2
+
+    if unified_rollup.delete_blocked_by_isolation_env(env=env):
+        print(
+            "Error: Refusing to delete the real rollup while TOKEN_USAGE_PREFS_FILE or TOKEN_USAGE_INDEX_DB "
+            "is set without TOKEN_USAGE_ROLLUP_DIR.",
+            file=sys.stderr,
+        )
+        return 2
+    if preferences.explicit_plugin_data_blocks_rollup(env=env):
+        print(f"Error: {preferences.EXPLICIT_PLUGIN_DATA_ROLLUP_NOTE}", file=sys.stderr)
         return 2
 
     harness = getattr(args, "harness", None) or HARNESS
@@ -1192,33 +1218,39 @@ def _cmd_delete_rollup(args: argparse.Namespace, env: Dict[str, str]) -> int:
             print("Error: Specify SOURCE_ID when deleting another harness's rollup.", file=sys.stderr)
             return 2
         print(f"Target state directory: {preferences.get_state_dir(env=env)}", file=sys.stderr)
-        canonical_root = preferences.get_profile_canonical_root(env=env)
-        rollup_dir = unified_rollup.get_rollup_dir(env=env)
-        source_id = (
-            unified_rollup.compute_source_id(rollup_dir, canonical_root, env=env, create=False)
-            if canonical_root
-            else ""
-        )
-        if not source_id:
-            res = {"deleted": False, "removed_active": False, "removed_archives": 0, "error": None}
-            if getattr(args, "format", "text") == "json":
-                print(json.dumps(res, indent=2))
-            else:
-                print("No rollup found for the current profile.")
-            return 0
 
-    print(f"Target rollup: {harness}.{source_id}", file=sys.stderr)
-    res = unified_rollup.delete_rollup(harness, source_id, env=env)
+    if source_id is None:
+        res = _delete_own_rollups(env)
+        target = ", ".join(f"{harness}.{sid}" for sid in res["source_ids"])
+    else:
+        target = f"{harness}.{source_id}"
+        print(f"Target rollup: {target}", file=sys.stderr)
+        res = unified_rollup.delete_rollup(harness, source_id, env=env)
+        if harness == HARNESS and not res.get("error"):
+            unified_rollup.forget_published(
+                harness,
+                source_id,
+                preferences.get_profile_canonical_root(env=env),
+                preferences.get_state_dir(env=env),
+                env=env,
+            )
     if getattr(args, "format", "text") == "json":
         print(json.dumps(res, indent=2))
+    elif res.get("error"):
+        print(f"Error: {res['error']}", file=sys.stderr)
+    elif not res["deleted"] and source_id is None:
+        print("No rollup found for the current profile.")
     else:
-        if res.get("error"):
-            print(f"Error: {res['error']}", file=sys.stderr)
-        else:
-            print(
-                f"Deleted rollup {harness}.{source_id}: active={res['removed_active']}, "
-                f"archives={res['removed_archives']} (dir: {res.get('rollup_dir')})"
-            )
+        print(
+            f"Deleted rollup {target}: active={res['removed_active']}, "
+            f"archives={res['removed_archives']} (dir: {res.get('rollup_dir')})"
+        )
+    if source_id is None and preferences.load_preferences(env=env).get("unified_rollup"):
+        print(
+            "Note: Unified rollup is still enabled, so the next export publishes it again. "
+            "Run disable-unified to stop that.",
+            file=sys.stderr,
+        )
     return 0 if not res.get("error") else 1
 
 
@@ -1450,19 +1482,11 @@ def _cmd_prepare_uninstall(args: argparse.Namespace, env: Dict[str, str]) -> int
             summary["errors"].append(f"panel_permissions: {p_sync['error']}")
         if d_sync.get("error"):
             summary["errors"].append(f"detailed_panel_permissions: {d_sync['error']}")
-        if not unified_rollup.delete_blocked_by_isolation_env(env=env):
-            canonical_root = preferences.get_profile_canonical_root(env=env)
-            rollup_dir = unified_rollup.get_rollup_dir(env=env)
-            sid = (
-                unified_rollup.compute_source_id(rollup_dir, canonical_root, env=env, create=False)
-                if canonical_root
-                else ""
-            )
-            if sid:
-                del_res = unified_rollup.delete_rollup(HARNESS, sid, env=env)
-                summary["rollup_cleanup"] = del_res
-                if del_res.get("error"):
-                    summary["errors"].append(f"rollup_cleanup: {del_res['error']}")
+        if not preferences.rollup_isolated_by_env(env=env):
+            del_res = _delete_own_rollups(env)
+            summary["rollup_cleanup"] = del_res
+            if del_res.get("error"):
+                summary["errors"].append(f"rollup_cleanup: {del_res['error']}")
     except (PermissionError, OSError) as exc:
         summary["errors"].append(f"security: {exc}")
 
@@ -1488,7 +1512,11 @@ def _cmd_prepare_uninstall(args: argparse.Namespace, env: Dict[str, str]) -> int
             remove_state = True
 
     if remove_state:
-        removed_state, state_err = _remove_owned_state_dir(state_dir, env)
+        # The record is the only way to find rollups that could not be deleted.
+        rollups_left = bool((summary.get("rollup_cleanup") or {}).get("error"))
+        removed_state, state_err = _remove_owned_state_dir(
+            state_dir, env, keep={unified_rollup.PUBLISHED_RECORD_NAME} if rollups_left else frozenset()
+        )
         summary["state_dir_removed"] = removed_state
         if state_err:
             summary["errors"].append(f"state_dir: {state_err}")
@@ -1710,6 +1738,7 @@ def main(argv: Optional[Sequence[str]] = None, env: Optional[Mapping[str, str]] 
     try:
         app_dir, plugin_data, rest = _extract_profile_opts(raw_argv)
         eff_env = _build_env_with_profile(env, app_dir, plugin_data)
+        preferences.require_valid_profile(env=eff_env)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

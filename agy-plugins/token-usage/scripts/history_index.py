@@ -1285,7 +1285,8 @@ def export_rollup(
         p = preferences.load_preferences(env=environ)
         return not p.get("prefs_warning") and bool(p.get("unified_rollup"))
 
-    return unified_rollup.write_rollup(
+    state_dir = preferences.get_state_dir(env=environ)
+    result = unified_rollup.write_rollup(
         harness="agy",
         canonical_root=canonical_root,
         plugin_version=preferences.PLUGIN_VERSION,
@@ -1298,7 +1299,9 @@ def export_rollup(
         now=now_dt,
         snapshot_seq=snapshot_seq,
         check_enabled=_still_enabled,
+        state_dir=state_dir,
     )
+    return unified_rollup.retire_old_rollups(result, "agy", canonical_root, state_dir, env=environ)
 
 
 def analyze_leaderboard(
@@ -1748,12 +1751,13 @@ def analyze_leaderboard(
             first_activity_override=min(all_firsts) if all_firsts else None,
             last_activity_override=max(all_lasts) if all_lasts else None,
         )
-        exclude = (("agy", own_source_id),) if own_source_id else ()
         peers_res = unified_rollup.read_rollups(
             env=environ,
             since_bucket=since_bucket,
             until_bucket=until_bucket,
-            exclude_source_ids=exclude,
+            exclude_source_ids=unified_rollup.own_source_pairs(
+                "agy", canonical_root, preferences.get_state_dir(env=environ), own_source_id, env=environ
+            ),
             peer_cache=peer_cache,
             granularity=granularity,
             now=until_dt,
@@ -1762,10 +1766,8 @@ def analyze_leaderboard(
             "status": "read_only",
             "error": peers_res.get("dir_error"),
             "warning": peers_res.get("warning")
-            or (
-                unified_rollup.own_rollup_blocked_warning("agy", own_source_id, env=environ)
-                if own_meta is None
-                else None
+            or unified_rollup.own_rollup_warning(
+                "agy", canonical_root, preferences.get_state_dir(env=environ), own_source_id, env=environ
             ),
             "rollup_dir": peers_res.get("rollup_dir"),
             "own_source_id": own_source_id,

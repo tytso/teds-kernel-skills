@@ -177,6 +177,13 @@ Codex, or separate profiles:
    `token_usage_admin.py disable-unified`) immediately deletes this profile's
    active and archived rollup files.
 
+**Separate profiles** (for example, work and personal): `ANTIGRAVITY_APP_DATA_DIR` must
+be an absolute path such as `~/.gemini/jetski`. If it is not, the plugin reports
+an error rather than reading or changing your default profile. An alternate
+profile also leaves the shared `hooks.json` and the default profile's status
+line alone; to use the status line there, name that profile's settings file with
+`token_usage_admin.py set-host --cli-settings-path <path>`.
+
 **What Unified rollup shares**: Each opted-in profile exports only a private
 (`0600`) SQLite file in a private (`0700`) rollup directory containing a
 `buckets` table (per-session 15-minute UTC timing, randomized opaque

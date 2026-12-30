@@ -1351,6 +1351,10 @@ def _handle_tool_call(
         arguments = {}
     if not isinstance(arguments, Mapping):
         return _tool_error("Tool arguments must be a JSON object."), []
+    # Preferences stay readable so that the panel can show what is wrong.
+    invalid_profile = preferences.get_profile_isolation_warning()
+    if invalid_profile is not None and name != GET_PREFS_TOOL_NAME:
+        return _tool_error(invalid_profile), []
 
     if name == TOOL_NAME:
         return _handle_conversation_tool(arguments), []

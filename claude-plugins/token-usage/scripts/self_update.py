@@ -177,6 +177,8 @@ def self_update_disabled(env: Optional[Mapping[str, str]] = None) -> bool:
 
 def self_update_disabled_reason(env: Optional[Mapping[str, str]] = None) -> str:
     environ = _env(env)
+    if _env_str(environ, "_TOKEN_USAGE_INVALID_PROFILE"):
+        return "Self-update is disabled because the environment names an invalid profile directory."
     if _env_str(environ, "_TOKEN_USAGE_HOST_DISABLE_SELF_UPDATE"):
         return "Self-update is disabled by host.json (disable_self_update)."
     return "Self-update is disabled by TOKEN_USAGE_DISABLE_SELF_UPDATE."

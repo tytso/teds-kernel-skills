@@ -171,6 +171,10 @@ Code, or multiple `CODEX_HOME` profiles:
    `token_usage_admin.py disable-unified`) immediately deletes this profile's
    active and archived rollup files.
 
+**Separate profiles** (for example, work and personal): `CODEX_HOME` must
+be an absolute path such as `~/.codex-work`. If it is not, the plugin reports
+an error rather than reading or changing your default profile.
+
 **What Unified rollup shares**: Each opted-in profile writes only a private
 (`0600`) SQLite file in a private (`0700`) rollup directory containing a
 `buckets` table (per-session 15-minute UTC timing, randomized opaque

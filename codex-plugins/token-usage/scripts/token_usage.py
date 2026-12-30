@@ -1457,6 +1457,8 @@ def allowed_config_roots(env: Optional[Mapping[str, str]] = None) -> List[Path]:
     (+ explicit TOKEN_USAGE_ALLOWED_APP_DATA_DIRS), never appending ~/.codex.
     """
     environ = env if env is not None else os.environ
+    if preferences.get_profile_isolation_warning(env=environ) is not None:
+        return []
     primary = _config_dir(app_data_dir=None, env=environ)
     if preferences.is_default_codex_profile(env=environ):
         raw_roots: List[Path] = [primary, _resolve_home_dir(environ) / ".codex"]
@@ -1515,6 +1517,8 @@ def _config_dirs(
     env: Optional[Mapping[str, str]] = None,
 ) -> List[Path]:
     """Return every Codex home to scan (Codex keeps all local threads in one)."""
+    if preferences.get_profile_isolation_warning(env=env) is not None:
+        return []
     return [_config_dir(app_data_dir=app_data_dir, env=env)]
 
 
@@ -5616,9 +5620,14 @@ def _print_prefs(prefs: Mapping[str, Any], as_json: bool) -> None:
         print("writes           : disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE")
 
 
-def _run_preferences(args: argparse.Namespace) -> int:
-    import preferences
+def _preferences_env(args: argparse.Namespace) -> Dict[str, str]:
+    """Return the environment of the profile whose preferences these options concern."""
+    if args.app_data_dir is None:
+        return dict(os.environ)
+    return preferences.env_for_config_dir(args.app_data_dir)
 
+
+def _run_preferences(args: argparse.Namespace) -> int:
     if args.enable_statusline and args.disable_statusline:
         print("Error: --enable-statusline and --disable-statusline conflict.", file=sys.stderr)
         return 2
@@ -5634,11 +5643,16 @@ def _run_preferences(args: argparse.Namespace) -> int:
         updates["statusline"] = True
     elif args.disable_statusline:
         updates["statusline"] = False
+    try:
+        environ = _preferences_env(args)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     if not updates:
-        _print_prefs(preferences.load_preferences(), as_json)
+        _print_prefs(preferences.load_preferences(env=environ), as_json)
         return 0
     try:
-        result = preferences.save_preferences(updates)
+        result = preferences.save_preferences(updates, env=environ)
     except PermissionError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -5727,7 +5741,7 @@ def _run_leaderboard(args: argparse.Namespace) -> int:
 
 
 PREF_MUTATING_FLAGS = ("set_pref", "enable_statusline", "disable_statusline", "show_prefs")
-PREF_ALLOWED_FLAGS = frozenset(PREF_MUTATING_FLAGS) | frozenset({"format"})
+PREF_ALLOWED_FLAGS = frozenset(PREF_MUTATING_FLAGS) | frozenset({"format", "app_data_dir"})
 
 
 def _has_pref_flags(args: argparse.Namespace) -> bool:
@@ -5764,7 +5778,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if _has_pref_flags(args) and _has_non_pref_args(args):
         print(
             "Error: --set-pref, --show-prefs, --enable-statusline and --disable-statusline "
-            "cannot be combined with other options (except --format).",
+            "cannot be combined with other options (except --format and --app-data-dir).",
             file=sys.stderr,
         )
         return 2
@@ -5792,6 +5806,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if (args.all is not None or args.hours is not None) and session_only():
             raise ValueError("Cross-session queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY.")
         if not args.statusline_stdin:  # That mode is checked once its payload is read.
+            preferences.require_valid_profile()
             apply_cli_session_policy(args)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -5887,6 +5902,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if isinstance(cid, str) and cid.strip():
                         conversation_id = cid.strip()
         try:
+            preferences.require_valid_profile()
             conversation_id, transcript_path = _pin_statusline_session(
                 args, conversation_id, transcript_path
             )

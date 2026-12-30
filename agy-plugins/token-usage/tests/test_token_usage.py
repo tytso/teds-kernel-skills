@@ -24,9 +24,11 @@ import detailed_report  # noqa: E402
 import history_index  # noqa: E402
 import mcp_server  # noqa: E402
 import preferences  # noqa: E402
+import self_update  # noqa: E402
 import speed_telemetry  # noqa: E402
 import telemetry_hook  # noqa: E402
 import token_usage  # noqa: E402
+import token_usage_admin  # noqa: E402
 import unified_rollup  # noqa: E402
 
 
@@ -3441,6 +3443,164 @@ console.log('TZ_15M_OK');
             self.assertEqual(rc, 0)
             self.assertTrue(c_home.is_dir())
             self.assertIsNone(unified_rollup.read_own_rollup_meta("agy", preferences.get_profile_canonical_root(env=c_env), env=c_env))
+
+
+class TestInvalidProfileAgy(unittest.TestCase):
+    """A profile that can't be identified must never act as the default one."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(os.path.realpath(tmp.name))
+        self.default_state = self.home / ".gemini/config/token-usage"
+        self.default_state.mkdir(parents=True)
+        self.rollups = self.home / "rollups"
+        self.base = {"HOME": str(self.home), "TOKEN_USAGE_ROLLUP_DIR": str(self.rollups)}
+        preferences.save_security_settings({"unified_rollup": True}, env=self.base)
+        preferences.save_host_config({"disable_self_update": True}, env=self.base)
+
+    def _tree(self):
+        return {str(p): p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
+
+    def _bad_envs(self):
+        for var, val in (('ANTIGRAVITY_APP_DATA_DIR', 'jetski'), ('ANTIGRAVITY_APP_DATA_DIR', '/tmp'), ('ANTIGRAVITY_APP_DATA_DIR', '~'), ('ANTIGRAVITY_APP_DATA_DIR', '~/.gemini'), ('PLUGIN_DATA', 'rel/data')):
+            yield dict(self.base, **{var: val})
+
+    def _run(self, main, argv, env):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_invalid_variables_refuse_everything(self) -> None:
+        before = self._tree()
+        for env in self._bad_envs():
+            bad = (set(env) - set(self.base)).pop()
+            with self.subTest(var=bad, value=env[bad]):
+                self.assertIn(bad, preferences.get_profile_isolation_warning(env=env))
+                self.assertFalse(preferences.is_default_agy_profile(env=env))
+                self.assertFalse(preferences.get_profile_canonical_root(env=env))
+                self.assertNotIn(self.home, preferences.get_state_dir(env=env).parents)
+                prefs = preferences.load_preferences(env=env)
+                self.assertIn(bad, prefs["prefs_warning"])
+                self.assertFalse(prefs["unified_rollup"])
+                self.assertEqual(prefs["admin_commands"], {})
+                self.assertIn(bad, preferences.load_host_config(env=env)["warning"])
+                for save in (
+                    lambda: preferences.save_preferences({}, env=env),
+                    lambda: preferences.save_security_settings({"unified_rollup": False}, env=env),
+                    lambda: preferences.save_host_config({"disable_self_update": False}, env=env),
+                ):
+                    with self.assertRaisesRegex(ValueError, bad):
+                        save()
+                self.assertEqual(history_index.export_rollup(token_usage, env=env)["status"], "disabled")
+                merged = preferences.host_config_env(env=env)
+                self.assertTrue(self_update.self_update_disabled(merged))
+                self.assertIn("invalid profile", self_update.self_update_disabled_reason(merged))
+                self.assertNotIn(self.home, self_update.state_dir("agy", merged).parents)
+                for main, argv in (
+                    (token_usage.main, ["--leaderboard", "--no-quota"]),
+                    (token_usage.main, ["--set-pref", "show_sidebar_entrypoint=false"]),
+                    (detailed_report.main, ["--disable-excerpts"]),
+                    (token_usage_admin.main, ["disable-unified"]),
+                    (token_usage_admin.main, ["set-host", "--clear", "disable_self_update"]),
+                    (token_usage_admin.main, ["prepare-uninstall", "--yes", "--remove-state"]),
+                ):
+                    code, _, err = self._run(main, argv, env)
+                    self.assertEqual(code, 2, argv)
+                    self.assertIn(bad, err)
+                with mock.patch.dict(os.environ, env, clear=True):
+                    def call(name):
+                        msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}}
+                        return mcp_server.handle_message(msg)["result"]
+
+                    res = call(mcp_server.LEADERBOARD_TOOL_NAME)
+                    self.assertTrue(res["isError"])
+                    self.assertIn(bad, res["content"][0]["text"])
+                    self.assertFalse(call(mcp_server.GET_PREFS_TOOL_NAME).get("isError"))
+        self.assertEqual(self._tree(), before)
+
+    def test_app_data_dir_retargets_settings(self) -> None:
+        work = self.home / ".gemini/jetski"
+        work.mkdir(mode=0o700, parents=True)
+        env = dict(self.base, **{"PLUGIN_DATA": str(self.default_state)})
+        code, _, err = self._run(token_usage.main, ["--set-pref", "show_sidebar_entrypoint=false", "--app-data-dir", str(work)], env)
+        self.assertEqual(code, 0, err)
+        code, _, err = self._run(detailed_report.main, ["--enable-excerpts", "all_local", "--app-data-dir", str(work)], env)
+        self.assertEqual(code, 0, err)
+        work_env = dict(self.base, ANTIGRAVITY_APP_DATA_DIR=str(work))
+        key = "show_sidebar_entrypoint"
+        self.assertFalse(preferences.load_preferences(env=work_env)[key])
+        self.assertTrue(preferences.load_preferences(env=work_env)["prompt_excerpt_policy"]["enabled"])
+        self.assertTrue(preferences.load_preferences(env=self.base)[key])
+        self.assertFalse(preferences.load_preferences(env=self.base)["prompt_excerpt_policy"]["enabled"])
+        code, _, err = self._run(token_usage.main, ["--set-pref", "show_sidebar_entrypoint=false", "--app-data-dir", "relative"], env)
+        self.assertEqual(code, 2)
+        self.assertIn("absolute", err)
+
+    def test_delete_rollup_isolation_and_lost_host_id(self) -> None:
+        self.assertEqual(history_index.export_rollup(token_usage, env=self.base)["status"], "exported")
+        isolated = {"HOME": str(self.home), "TOKEN_USAGE_INDEX_DB": str(self.home / "x.sqlite3")}
+        code, _, err = self._run(token_usage_admin.main, ["delete-rollup"], isolated)
+        self.assertEqual(code, 2)
+        self.assertIn("TOKEN_USAGE_ROLLUP_DIR", err)
+        record = self.default_state / unified_rollup.PUBLISHED_RECORD_NAME
+        saved = record.read_bytes()
+        (self.rollups / ".host_id").unlink()
+        record.unlink()
+        code, out, err = self._run(token_usage_admin.main, ["delete-rollup"], self.base)
+        self.assertEqual(code, 1)
+        self.assertIn("could not confirm", err)
+        self.assertNotIn("No rollup found", out)
+        record.write_bytes(saved)
+        code, out, err = self._run(token_usage_admin.main, ["delete-rollup"], self.base)
+        self.assertEqual(code, 0, err)
+        self.assertIn("still enabled", err)
+        self.assertEqual(list(self.rollups.glob("agy.*.sqlite3")), [])
+
+    def test_uninstall_finds_rollup_after_host_id_is_lost(self) -> None:
+        self.assertEqual(history_index.export_rollup(token_usage, env=self.base)["status"], "exported")
+        (self.rollups / ".host_id").unlink()
+        (self.default_state / "preferences.json").write_text("damaged")
+        self._run(token_usage_admin.main, ["prepare-uninstall", "--yes", "--remove-state"], self.base)
+        self.assertEqual(list(self.rollups.glob("agy.*.sqlite3")), [])
+        self.assertFalse((self.default_state / unified_rollup.PUBLISHED_RECORD_NAME).exists())
+
+    def test_isolated_profile_leaves_shared_settings_alone(self) -> None:
+        plugin = self.home / "plugin"
+        (plugin / "scripts").mkdir(parents=True)
+        (plugin / "scripts" / "statusline.py").write_text("")
+        hooks = plugin / "hooks.json"
+        hooks.write_text(json.dumps({preferences.HOOK_NAME: {"enabled": True}}))
+        settings = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        base = dict(self.base, PLUGIN_ROOT=str(plugin))
+        self.assertTrue(preferences.save_preferences({"agy_statusline": True}, env=base)["statusline_sync"]["synced"])
+        before = (hooks.read_bytes(), settings.read_bytes())
+
+        work = self.home / ".gemini" / "jetski"
+        work.mkdir(mode=0o700)
+        env = dict(base, ANTIGRAVITY_APP_DATA_DIR=str(work))
+        prefs = preferences.load_preferences(env=env)
+        self.assertFalse(prefs["statusline_writable"])
+        self.assertFalse(prefs["hooks_writable"])
+        self.assertIn("--cli-settings-path", prefs["statusline_unavailable_reason"])
+        res = preferences.save_preferences({"agy_statusline": True, "precision_speed_hooks": True}, env=env)
+        self.assertIn("--cli-settings-path", res["statusline_sync"]["error"])
+        self.assertIn("shared", res["hooks_sync"]["error"])
+        self.assertFalse(res["agy_statusline"])
+        self.assertFalse(res["precision_speed_hooks"])
+        code, out, err = self._run(token_usage_admin.main, ["prepare-uninstall", "--yes"], env)
+        self.assertEqual(code, 0, err)
+        self.assertIn("shared with other Antigravity profiles", err)
+        self.assertEqual((hooks.read_bytes(), settings.read_bytes()), before)
+
+        # Once the profile names its own settings file, the status line works there.
+        own = work / "settings.json"
+        preferences.save_host_config({"cli_settings_path": str(own)}, env=env)
+        self.assertTrue(preferences.save_preferences({"agy_statusline": True}, env=env)["statusline_sync"]["synced"])
+        self.assertTrue(own.is_file())
+        self.assertEqual(settings.read_bytes(), before[1])
 
 
 if __name__ == "__main__":

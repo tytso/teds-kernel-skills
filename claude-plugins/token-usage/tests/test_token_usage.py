@@ -26,8 +26,10 @@ import detailed_report  # noqa: E402
 import history_index  # noqa: E402
 import mcp_server  # noqa: E402
 import preferences  # noqa: E402
+import self_update  # noqa: E402
 import speed_telemetry  # noqa: E402
 import token_usage  # noqa: E402
+import token_usage_admin  # noqa: E402
 import unified_rollup  # noqa: E402
 
 
@@ -801,8 +803,8 @@ class TestLeaderboard(unittest.TestCase):
         )
         fallback = history_index.get_index_db_path({"HOME": "/home/u", "CLAUDE_CONFIG_DIR": "/evil"})
         self.assertEqual(fallback.parent, Path("/evil") / "plugins" / "data" / "token-usage-teds-token-usage")
-        fallback_default = history_index.get_index_db_path({"HOME": "/home/u", "CLAUDE_CONFIG_DIR": "relative/evil"})
-        self.assertEqual(fallback_default.parent, Path("/home/u") / preferences.DEFAULT_PLUGIN_DATA_SUBPATH)
+        invalid = history_index.get_index_db_path({"HOME": "/home/u", "CLAUDE_CONFIG_DIR": "relative/evil"})
+        self.assertNotIn(Path("/home/u"), invalid.parents)
 
         # A symlinked index path is never opened; an in-memory index is used instead.
         target = self.tmp / "elsewhere.sqlite3"
@@ -3004,6 +3006,162 @@ console.log('CLAUDE_TZ_15M_OK');
                     {"disable_self_update": True},
                     env={**env, "TOKEN_USAGE_DISABLE_PREFS_WRITE": "1"},
                 )
+
+
+class TestInvalidProfileClaude(unittest.TestCase):
+    """A profile that can't be identified must never act as the default one."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(os.path.realpath(tmp.name))
+        self.default_state = self.home / ".claude/plugins/data/token-usage-teds-token-usage"
+        self.default_state.mkdir(parents=True)
+        self.rollups = self.home / "rollups"
+        self.base = {"HOME": str(self.home), "TOKEN_USAGE_ROLLUP_DIR": str(self.rollups)}
+        preferences.save_security_settings({"unified_rollup": True}, env=self.base)
+        preferences.save_host_config({"disable_self_update": True}, env=self.base)
+
+    def _tree(self):
+        return {str(p): p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
+
+    def _bad_envs(self):
+        for var, val in (('CLAUDE_CONFIG_DIR', '.claude-work'), ('CLAUDE_CONFIG_DIR', '${X}/y'), ('CLAUDE_PLUGIN_DATA', 'rel/data')):
+            yield dict(self.base, **{var: val})
+
+    def _run(self, main, argv, env):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_invalid_variables_refuse_everything(self) -> None:
+        before = self._tree()
+        for env in self._bad_envs():
+            bad = (set(env) - set(self.base)).pop()
+            with self.subTest(var=bad, value=env[bad]):
+                self.assertIn(bad, preferences.get_profile_isolation_warning(env=env))
+                self.assertFalse(preferences.is_default_claude_profile(env=env))
+                self.assertFalse(preferences.get_profile_canonical_root(env=env))
+                self.assertNotIn(self.home, preferences.get_state_dir(env=env).parents)
+                prefs = preferences.load_preferences(env=env)
+                self.assertIn(bad, prefs["prefs_warning"])
+                self.assertFalse(prefs["unified_rollup"])
+                self.assertEqual(prefs["admin_commands"], {})
+                self.assertIn(bad, preferences.load_host_config(env=env)["warning"])
+                for save in (
+                    lambda: preferences.save_preferences({}, env=env),
+                    lambda: preferences.save_security_settings({"unified_rollup": False}, env=env),
+                    lambda: preferences.save_host_config({"disable_self_update": False}, env=env),
+                ):
+                    with self.assertRaisesRegex(ValueError, bad):
+                        save()
+                self.assertEqual(history_index.export_rollup(token_usage, env=env)["status"], "disabled")
+                merged = preferences.host_config_env(env=env)
+                self.assertTrue(self_update.self_update_disabled(merged))
+                self.assertIn("invalid profile", self_update.self_update_disabled_reason(merged))
+                self.assertNotIn(self.home, self_update.state_dir("claude", merged).parents)
+                for main, argv in (
+                    (token_usage.main, ["--leaderboard", "--no-quota"]),
+                    (token_usage.main, ["--set-pref", "prompt_titles=false"]),
+                    (detailed_report.main, ["--disable-excerpts"]),
+                    (token_usage_admin.main, ["disable-unified"]),
+                    (token_usage_admin.main, ["set-host", "--clear", "disable_self_update"]),
+                    (token_usage_admin.main, ["prepare-uninstall", "--yes", "--remove-state"]),
+                ):
+                    code, _, err = self._run(main, argv, env)
+                    self.assertEqual(code, 2, argv)
+                    self.assertIn(bad, err)
+                with mock.patch.dict(os.environ, env, clear=True):
+                    def call(name):
+                        msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}}
+                        return mcp_server.handle_message(msg)["result"]
+
+                    res = call(mcp_server.LEADERBOARD_TOOL_NAME)
+                    self.assertTrue(res["isError"])
+                    self.assertIn(bad, res["content"][0]["text"])
+                    self.assertFalse(call(mcp_server.GET_PREFS_TOOL_NAME).get("isError"))
+        self.assertEqual(self._tree(), before)
+
+    def test_app_data_dir_retargets_settings(self) -> None:
+        work = self.home / ".claude-work"
+        work.mkdir(mode=0o700)
+        env = dict(self.base, **{"CLAUDE_PLUGIN_DATA": str(self.default_state)})
+        code, _, err = self._run(token_usage.main, ["--set-pref", "prompt_titles=false", "--app-data-dir", str(work)], env)
+        self.assertEqual(code, 0, err)
+        code, _, err = self._run(detailed_report.main, ["--enable-excerpts", "all_local", "--app-data-dir", str(work)], env)
+        self.assertEqual(code, 0, err)
+        work_env = dict(self.base, CLAUDE_CONFIG_DIR=str(work))
+        key = "prompt_titles"
+        self.assertFalse(preferences.load_preferences(env=work_env)[key])
+        self.assertTrue(preferences.load_preferences(env=work_env)["prompt_excerpt_policy"]["enabled"])
+        self.assertTrue(preferences.load_preferences(env=self.base)[key])
+        self.assertFalse(preferences.load_preferences(env=self.base)["prompt_excerpt_policy"]["enabled"])
+        code, _, err = self._run(token_usage.main, ["--set-pref", "prompt_titles=false", "--app-data-dir", "relative"], env)
+        self.assertEqual(code, 2)
+        self.assertIn("absolute", err)
+
+    def test_delete_rollup_isolation_and_lost_host_id(self) -> None:
+        self.assertEqual(history_index.export_rollup(token_usage, env=self.base)["status"], "exported")
+        isolated = {"HOME": str(self.home), "TOKEN_USAGE_INDEX_DB": str(self.home / "x.sqlite3")}
+        code, _, err = self._run(token_usage_admin.main, ["delete-rollup"], isolated)
+        self.assertEqual(code, 2)
+        self.assertIn("TOKEN_USAGE_ROLLUP_DIR", err)
+        record = self.default_state / unified_rollup.PUBLISHED_RECORD_NAME
+        saved = record.read_bytes()
+        (self.rollups / ".host_id").unlink()
+        record.unlink()
+        code, out, err = self._run(token_usage_admin.main, ["delete-rollup"], self.base)
+        self.assertEqual(code, 1)
+        self.assertIn("could not confirm", err)
+        self.assertNotIn("No rollup found", out)
+        record.write_bytes(saved)
+        code, out, err = self._run(token_usage_admin.main, ["delete-rollup"], self.base)
+        self.assertEqual(code, 0, err)
+        self.assertIn("still enabled", err)
+        self.assertEqual(list(self.rollups.glob("claude.*.sqlite3")), [])
+
+    def test_uninstall_finds_rollup_after_host_id_is_lost(self) -> None:
+        self.assertEqual(history_index.export_rollup(token_usage, env=self.base)["status"], "exported")
+        (self.rollups / ".host_id").unlink()
+        (self.default_state / "preferences.json").write_text("damaged")
+        self._run(token_usage_admin.main, ["prepare-uninstall", "--yes", "--remove-state"], self.base)
+        self.assertEqual(list(self.rollups.glob("claude.*.sqlite3")), [])
+        self.assertFalse((self.default_state / unified_rollup.PUBLISHED_RECORD_NAME).exists())
+
+    def test_source_id_ignores_plugin_data_dir(self) -> None:
+        # Host-supplied data directories, however unusual, must not change the profile's identity.
+        def root(**extra):
+            return preferences.get_profile_canonical_root(env=dict(self.base, **extra))
+
+        self.assertEqual(root(CLAUDE_PLUGIN_DATA=str(self.home / "elsewhere")), root())
+        self.assertNotEqual(root(CLAUDE_CONFIG_DIR=str(self.home / ".claude-work")), root())
+        self.assertFalse(preferences.rollup_isolated_by_env(env={"HOME": str(self.home), "CLAUDE_PLUGIN_DATA": "/elsewhere"}))
+
+    def test_explicit_plugin_data_leaves_the_real_rollup_alone(self) -> None:
+        plain = {"HOME": str(self.home)}
+        self.assertEqual(history_index.export_rollup(token_usage, env=plain)["status"], "exported")
+        before = {p: p.read_bytes() for p in self.home.rglob("claude.*.sqlite3")}
+        self.assertEqual(len(before), 1)
+        scratch = ["--plugin-data", str(self.home / "scratch")]
+        code, out, _ = self._run(token_usage_admin.main, scratch + ["enable-unified"], plain)
+        self.assertIn("skipped_env_isolation", out)
+        self.assertEqual(self._run(token_usage_admin.main, scratch + ["delete-rollup"], plain)[0], 2)
+        self.assertEqual(self._run(token_usage_admin.main, scratch + ["disable-unified"], plain)[0], 0)
+        self.assertEqual({p: p.read_bytes() for p in self.home.rglob("claude.*.sqlite3")}, before)
+        # The panel's own commands name nonstandard directories in the usual place; those still work.
+        inline = ["--plugin-data", str(self.home / ".claude/plugins/data/token-usage-inline")]
+        code, out, err = self._run(token_usage_admin.main, inline + ["enable-unified"], plain)
+        self.assertNotIn("skipped_env_isolation", out)
+        self.assertEqual(code, 0, err)
+
+    def test_settings_commands_name_the_profile(self) -> None:
+        work = self.home / ".claude-work"
+        cmds = preferences.load_preferences(env=dict(self.base, CLAUDE_CONFIG_DIR=str(work)))["settings_commands"]
+        for cmd in cmds.values():
+            self.assertTrue(cmd.endswith(f" --app-data-dir {work}"), cmd)
+        for cmd in preferences.load_preferences(env=self.base)["settings_commands"].values():
+            self.assertNotIn("--app-data-dir", cmd)
 
 
 if __name__ == "__main__":

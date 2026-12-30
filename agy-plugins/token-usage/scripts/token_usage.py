@@ -5926,7 +5926,7 @@ def _write_output(rendered: str, output: str, env: Optional[Mapping[str, str]] =
 
 
 PREF_MUTATING_FLAGS = ("set_pref", "enable_statusline", "disable_statusline", "show_prefs")
-PREF_ALLOWED_FLAGS = frozenset(PREF_MUTATING_FLAGS) | frozenset({"format"})
+PREF_ALLOWED_FLAGS = frozenset(PREF_MUTATING_FLAGS) | frozenset({"format", "app_data_dir"})
 
 
 def _has_pref_flags(args: argparse.Namespace) -> bool:
@@ -5953,6 +5953,13 @@ def _has_non_pref_args(args: argparse.Namespace) -> bool:
     return False
 
 
+def _preferences_env(args: argparse.Namespace) -> Dict[str, str]:
+    """Return the environment of the profile whose preferences these options concern."""
+    if args.app_data_dir is None:
+        return dict(os.environ)
+    return preferences.env_for_config_dir(args.app_data_dir)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
@@ -5963,7 +5970,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if _has_pref_flags(args) and _has_non_pref_args(args):
         print(
             "Error: --set-pref, --show-prefs, --enable-statusline and --disable-statusline "
-            "cannot be combined with other options (except --format).",
+            "cannot be combined with other options (except --format and --app-data-dir).",
             file=sys.stderr,
         )
         return 2
@@ -5991,7 +5998,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif args.disable_statusline:
             updates["agy_statusline"] = False
         try:
-            prefs = preferences.save_preferences(updates)
+            prefs = preferences.save_preferences(updates, env=_preferences_env(args))
         except (ValueError, PermissionError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -6027,7 +6034,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.show_prefs:
-        prefs = preferences.load_preferences()
+        try:
+            prefs = preferences.load_preferences(env=_preferences_env(args))
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         if args.format == "json":
             print(json.dumps(prefs, indent=2))
         else:
@@ -6053,7 +6064,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"host.json warning       : {_strip_control_chars(hc['warning'])}")
             print(f"hooks.json              : {prefs['hooks_path']} (enabled={prefs['hooks_enabled_on_disk']}, writable={prefs['hooks_writable']})")
             print(
-                f"agy settings.json       : {prefs['statusline_settings_path']} "
+                f"agy settings.json       : {prefs['statusline_settings_path'] or '(unknown)'} "
                 f"(enabled={prefs['statusline_enabled_on_disk']}, writable={prefs['statusline_writable']})"
             )
             admin_cmds = prefs.get("admin_commands") or {}
@@ -6089,6 +6100,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if (args.all is not None or args.hours is not None) and session_only():
             raise ValueError("Cross-session queries are disabled by TOKEN_USAGE_CURRENT_SESSION_ONLY.")
         if not args.statusline_stdin:  # That mode is checked once its payload is read.
+            preferences.require_valid_profile()
             apply_cli_session_policy(args)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -6269,6 +6281,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if isinstance(cid, str) and cid.strip():
                         conversation_id = cid.strip()
         try:
+            preferences.require_valid_profile()
             conversation_id, transcript_path = _pin_statusline_session(
                 args, conversation_id, transcript_path
             )

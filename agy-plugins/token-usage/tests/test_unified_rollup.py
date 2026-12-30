@@ -882,6 +882,137 @@ class TestFreshnessArchivalConcurrencyAndBenchmark(unittest.TestCase):
             self.assertEqual(res3["sources"][0]["reason"], "timeout")
 
 
+class TestPublishedRecord(unittest.TestCase):
+    """A profile must find its own rollups after .host_id is lost, and never another profile's."""
+
+    NOW = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.rollups = Path(tmp.name) / "rollups"
+        self.state = Path(tmp.name) / "state"
+        self.host_id = self.rollups / ".host_id"
+        self.env = {"HOME": tmp.name, "TOKEN_USAGE_ROLLUP_DIR": str(self.rollups)}
+
+    def _export(self, watermark: str = "a", root: str = "/work", rows: Any = None) -> Dict[str, Any]:
+        res = ur.write_rollup(
+            harness="claude", canonical_root=root, plugin_version="1.5.0",
+            pricing_catalog_version="2026-12-01", pricing_fingerprint="fp", source_watermark=_wm(watermark),
+            rows=rows or [("2026-12-20T10:00", "s", 1000, 100, 1, 1, 0.01)],
+            env=self.env, now=self.NOW, state_dir=self.state,
+        )
+        return ur.retire_old_rollups(res, "claude", root, self.state, env=self.env)
+
+    def _delete(self, root: str = "/work") -> Dict[str, Any]:
+        return ur.delete_own_rollups("claude", root, self.state, env=self.env)
+
+    def _recorded(self, root: str = "/work") -> List[str]:
+        return ur.published_source_ids(self.state, "claude", root, self.rollups)
+
+    def _files(self) -> List[str]:
+        return sorted(p.name.split(".")[1] for p in self.rollups.glob("claude.*.sqlite3"))
+
+    def test_rotation_excludes_then_retires_the_old_rollup(self) -> None:
+        old = self._export()["own_source_id"]
+        self.assertEqual(self._recorded(), [old])
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE((self.state / ur.PUBLISHED_RECORD_NAME).stat().st_mode), 0o600)
+        self.host_id.unlink()
+        # Before the next export, a unified report must not add the old file to the live totals.
+        pairs = ur.own_source_pairs("claude", "/work", self.state, "", env=self.env)
+        self.assertEqual(pairs, (("claude", old),))
+        self.assertEqual(ur.read_rollups(env=self.env, now=self.NOW, exclude_source_ids=pairs)["sources"], [])
+        res = self._export()
+        self.assertEqual((res["status"], res["warning"]), ("exported", None))
+        self.assertNotEqual(res["own_source_id"], old)
+        self.assertEqual(self._files(), [res["own_source_id"]])
+        self.assertEqual(self._recorded(), [res["own_source_id"]])
+
+    def test_interrupted_exports_leave_nothing_unrecorded(self) -> None:
+        ids = [self._export()["own_source_id"]]
+        real = ur._replace_in_dir
+        for n in range(2):
+            self.host_id.unlink()
+
+            def crash_after_publishing(dir_fd: Any, path: Path, src: str, dst: str) -> None:
+                real(dir_fd, path, src, dst)
+                if dst.startswith("claude."):
+                    raise KeyboardInterrupt
+
+            with mock.patch.object(ur, "_replace_in_dir", side_effect=crash_after_publishing):
+                with self.assertRaises(KeyboardInterrupt):
+                    self._export(f"crash{n}")
+        self.assertEqual(len(self._files()), 3)
+        self.assertEqual(sorted(self._recorded()), self._files())
+        self.assertIn(ids[0], self._recorded())
+        self.host_id.unlink()
+        res = self._delete()
+        self.assertEqual((res["action"], res["deleted"], res["error"]), ("deleted", True, None))
+        self.assertEqual((self._files(), self._recorded()), ([], []))
+
+    def test_unwritable_record_blocks_publishing(self) -> None:
+        self.state.write_text("a file")
+        res = self._export()
+        self.assertEqual((res["status"], res["error"]), ("error", "state_dir_not_writable"))
+        self.assertEqual(self._files(), [])
+
+    def test_profiles_sharing_a_state_dir_keep_their_own_rollups(self) -> None:
+        self._export()
+        other = self._export(root="/personal")["own_source_id"]
+        self.host_id.unlink()
+        self._export("b")
+        self.assertIn(other, self._files())
+        self._delete()
+        self.assertEqual(self._files(), [other])
+        self.assertEqual(self._recorded("/personal"), [other])
+
+    def test_old_rollup_with_archives_is_kept_and_reported(self) -> None:
+        rows = [
+            ((self.NOW - timedelta(days=d)).strftime("%Y-%m-%dT10:00"), f"s{d}", 1000, 100, 1, 1, 0.01)
+            for d in list(range(300, 280, -1)) + list(range(20, 0, -1))
+        ]
+        with mock.patch.object(ur, "MAX_ACTIVE_ROWS", 25), mock.patch.object(ur, "ARCHIVE_TARGET_ROWS", 20):
+            old = self._export(rows=rows)["own_source_id"]
+        self.host_id.unlink()
+        res = self._export("b")
+        self.assertIn(f"delete-rollup --harness claude {old}", res["warning"])
+        self.assertIn(old, self._files())
+        self.assertEqual(len(list((self.rollups / "archive").glob(f"claude.{old}.*"))), 1)
+        warning = ur.own_rollup_warning("claude", "/work", self.state, res["own_source_id"], env=self.env)
+        self.assertEqual(warning, res["warning"])
+        # The active file alone holds the archived totals, so it counts too.
+        for path in (self.rollups / "archive").glob("*"):
+            path.unlink()
+        self.assertIn(old, self._export("c")["warning"])
+        ur.delete_rollup("claude", old, env=self.env)
+        self.assertIsNone(self._export("d")["warning"])
+        self.assertEqual(self._recorded(), [res["own_source_id"]])
+
+    def test_opt_out_without_a_known_id_is_an_error(self) -> None:
+        self._export()
+        self.host_id.unlink()
+        (self.state / ur.PUBLISHED_RECORD_NAME).unlink()
+        res = self._delete()
+        self.assertEqual((res["action"], res["deleted"]), ("delete_error", False))
+        self.assertIn("could not confirm", res["error"])
+        self.assertEqual(len(self._files()), 1)
+        # Another harness's files say nothing about this one.
+        res = ur.delete_own_rollups("codex", "/work", self.state, env=self.env)
+        self.assertEqual((res["action"], res["error"]), ("deleted", None))
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX permissions")
+    def test_unreadable_host_id_is_explained_and_does_not_stop_opt_out(self) -> None:
+        self._export()
+        os.chmod(self.host_id, 0o644)
+        res = self._export("b")
+        self.assertEqual((res["status"], res["error"]), ("error", "host_id_unavailable"))
+        self.assertIn(f"chmod 600 {self.host_id}", res["warning"])
+        self.assertEqual(ur.own_rollup_warning("claude", "/work", self.state, "", env=self.env), res["warning"])
+        self.assertEqual(self._delete()["action"], "deleted")
+        self.assertEqual(self._files(), [])
+
+
 class TestCombineLabelsWindowsAndSeries(unittest.TestCase):
     def test_single_vs_multi_profile_labels_and_iso_week_year_boundary(self) -> None:
         now = datetime(2027, 1, 5, 14, 7, 0, tzinfo=timezone.utc)

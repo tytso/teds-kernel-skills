@@ -103,7 +103,6 @@ DETAILED_PANEL_PERMISSION_RULES = (
 )
 LOCK_FILENAME = ".settings.lock"
 PREFS_FILENAME = "preferences.json"
-DEFAULT_PLUGIN_DATA_SUBPATH = Path(".claude") / "plugins" / "data" / "token-usage-teds-token-usage"
 MAX_SETTINGS_BYTES = 4 * 1024 * 1024
 MAX_PREFS_BYTES = 256 * 1024
 MAX_HOST_CONFIG_BYTES = 64 * 1024
@@ -311,24 +310,83 @@ def get_plugin_root(
     return Path(__file__).resolve().parent.parent
 
 
+# Set by the admin CLI's --plugin-data option; see explicit_plugin_data_blocks_rollup().
+EXPLICIT_PLUGIN_DATA_ENV = "_TOKEN_USAGE_EXPLICIT_PLUGIN_DATA"
+EXPLICIT_PLUGIN_DATA_ROLLUP_NOTE = (
+    "--plugin-data names a separate state directory, so this profile's real rollup was left alone. "
+    "Set TOKEN_USAGE_ROLLUP_DIR to use a separate rollup directory as well."
+)
+
+# Stands in for a directory when a profile variable is invalid. Nothing can be
+# created or read below the null device, so code that forgets to check
+# get_profile_isolation_warning() fails instead of using the default profile.
+_INVALID_PROFILE_DIR = Path(os.path.abspath(os.devnull)) / "token-usage-invalid-profile"
+
+
+def get_profile_isolation_warning(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Return why this profile can't be identified, or None if its variables are valid.
+
+    Never resolve a relative path instead: the MCP server and the CLI run in
+    different directories, and a repository could capture the plugin's state.
+    """
+    environ = env if env is not None else os.environ
+    for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_PLUGIN_DATA"):
+        raw = environ.get(key)
+        if isinstance(raw, str) and raw.strip() and _validated_abs_dir_env(raw, env=environ) is None:
+            return (
+                f"{key} is not a safe absolute path, so token-usage can't tell which profile "
+                "this is and won't fall back to the default one. Set it to an absolute path or unset it."
+            )
+    return None
+
+
+def require_valid_profile(env: Optional[Mapping[str, str]] = None) -> None:
+    """Raise ValueError if a profile variable is invalid."""
+    warning = get_profile_isolation_warning(env=env)
+    if warning is not None:
+        raise ValueError(warning)
+
+
+def _is_same_dir(a: Path, b: Path) -> bool:
+    return os.path.normcase(os.path.realpath(str(a))) == os.path.normcase(os.path.realpath(str(b)))
+
+
+def env_for_config_dir(app_data_dir: str, env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Return env retargeted at the profile an --app-data-dir option names."""
+    environ = dict(env if env is not None else os.environ)
+    cfg = _validated_abs_dir_env(app_data_dir, env=environ)
+    if cfg is None:
+        raise ValueError(f"--app-data-dir must be a safe absolute path (got {app_data_dir!r}).")
+    if _is_same_dir(cfg, get_claude_config_dir(env=environ)):
+        return environ
+    environ["CLAUDE_CONFIG_DIR"] = str(cfg)
+    # An inherited state directory belongs to another profile.
+    environ.pop("CLAUDE_PLUGIN_DATA", None)
+    return environ
+
+
 def get_claude_config_dir(env: Optional[Mapping[str, str]] = None) -> Path:
     """Resolve the active Claude config root (validated CLAUDE_CONFIG_DIR or ~/.claude)."""
     environ = env if env is not None else os.environ
     cfg = _validated_abs_dir_env(environ.get("CLAUDE_CONFIG_DIR"), env=environ)
     if cfg is not None:
         return cfg
+    if (environ.get("CLAUDE_CONFIG_DIR") or "").strip():
+        return _INVALID_PROFILE_DIR
     return _resolve_home_dir(env=environ) / ".claude"
 
 
 def is_default_claude_profile(env: Optional[Mapping[str, str]] = None) -> bool:
     """Return True iff CLAUDE_CONFIG_DIR is unset or resolves canonically to ~/.claude."""
     environ = env if env is not None else os.environ
+    if get_profile_isolation_warning(env=environ) is not None:
+        return False
     raw = environ.get("CLAUDE_CONFIG_DIR")
     if not isinstance(raw, str) or not raw.strip():
         return True
     cfg = _validated_abs_dir_env(raw, env=environ)
     if cfg is None:
-        return True
+        return False
     default_dir = _resolve_home_dir(env=environ) / ".claude"
     return os.path.normcase(os.path.realpath(str(cfg))) == os.path.normcase(
         os.path.realpath(str(default_dir))
@@ -336,33 +394,46 @@ def is_default_claude_profile(env: Optional[Mapping[str, str]] = None) -> bool:
 
 
 def get_profile_canonical_root(env: Optional[Mapping[str, str]] = None) -> str:
-    """Return the canonical profile root path used for unified rollup source_id derivation.
+    """Return the root path that identifies this profile's unified rollup, or '' if it is invalid.
 
-    When CLAUDE_PLUGIN_DATA is explicitly pointed outside <config_dir>/plugins/data/,
-    incorporate it so separate --plugin-data state directories receive distinct source_ids.
+    Leave the plugin data directory out: it holds state, not transcripts, so
+    including it would give one set of transcripts two rollups.
     """
     environ = env if env is not None else os.environ
-    cfg_dir = get_claude_config_dir(env=environ)
-    cfg_canon = unified_rollup.canonicalize_root(cfg_dir, env=environ)
-    pd = _validated_abs_dir_env(environ.get("CLAUDE_PLUGIN_DATA"), env=environ)
-    if pd is not None:
-        pd_canon = unified_rollup.canonicalize_root(pd, env=environ)
-        std_parent = unified_rollup.canonicalize_root(cfg_dir / "plugins" / "data", env=environ)
-        if not pd_canon.startswith(std_parent.rstrip(os.sep) + os.sep):
-            return f"{cfg_canon}\0plugin_data={pd_canon}"
-    return cfg_canon
+    if get_profile_isolation_warning(env=environ) is not None:
+        return ""
+    return unified_rollup.canonicalize_root(get_claude_config_dir(env=environ), env=environ)
+
+
+def explicit_plugin_data_blocks_rollup(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return True if --plugin-data names a scratch state directory for the real profile.
+
+    The rollup is identified by the profile root alone, so exporting or deleting
+    with another state directory's history would replace or remove the real one.
+    Only the admin CLI sets this marker: a host may pass an unusual directory.
+    """
+    environ = env if env is not None else os.environ
+    if not environ.get(EXPLICIT_PLUGIN_DATA_ENV) or (environ.get("TOKEN_USAGE_ROLLUP_DIR") or "").strip():
+        return False
+    std_parent = unified_rollup.canonicalize_root(get_claude_config_dir(env=environ) / "plugins" / "data", env=environ)
+    pd_canon = unified_rollup.canonicalize_root(get_plugin_data_dir(env=environ), env=environ)
+    return not pd_canon.startswith(std_parent.rstrip(os.sep) + os.sep)
+
+
+def rollup_isolated_by_env(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return True if this environment must not delete the real profile's rollup."""
+    return unified_rollup.delete_blocked_by_isolation_env(env=env) or explicit_plugin_data_blocks_rollup(env=env)
 
 
 def get_plugin_data_dir(env: Optional[Mapping[str, str]] = None) -> Path:
-    """Resolve the profile's plugin data directory, rejecting unexpanded/relative env values."""
+    """Resolve the profile's plugin data directory (an unusable path if the profile is invalid)."""
     environ = env if env is not None else os.environ
+    if get_profile_isolation_warning(env=environ) is not None:
+        return _INVALID_PROFILE_DIR
     pd = _validated_abs_dir_env(environ.get("CLAUDE_PLUGIN_DATA"), env=environ)
     if pd is not None:
         return pd
-    cfg = _validated_abs_dir_env(environ.get("CLAUDE_CONFIG_DIR"), env=environ)
-    if cfg is not None:
-        return cfg / "plugins" / "data" / "token-usage-teds-token-usage"
-    return _resolve_home_dir(env=environ) / DEFAULT_PLUGIN_DATA_SUBPATH
+    return get_claude_config_dir(env=environ) / "plugins" / "data" / "token-usage-teds-token-usage"
 
 
 def get_state_dir(env: Optional[Mapping[str, str]] = None) -> Path:
@@ -561,6 +632,9 @@ def load_host_config(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
         "overrides": {},
         "warning": None,
     }
+    result["warning"] = get_profile_isolation_warning(env=environ)
+    if result["warning"] is not None:
+        return result
     state_str = str(state_dir)
     if not state_str or "${" in state_str or not unified_rollup._is_strict_abs_path(state_str):
         result["warning"] = "Refused to read host.json from invalid state directory."
@@ -659,6 +733,7 @@ def save_host_config(
     environ = env if env is not None else os.environ
     if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
         raise PermissionError("Configuration writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
+    require_valid_profile(env=environ)
     clear_tuple = tuple(clear_keys or ())
     unknown = sorted((set(updates.keys()) | set(clear_tuple)) - HOST_CONFIG_KEYS)
     if unknown:
@@ -689,6 +764,12 @@ def host_config_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     """Return an env dict merging validated host.json overrides under explicit env vars."""
     environ = env if env is not None else os.environ
     merged: Dict[str, str] = {str(k): str(v) for k, v in environ.items()}
+    if get_profile_isolation_warning(env=environ) is not None:
+        # host.json, which may forbid these, can't be found: don't assume it allows them.
+        merged["TOKEN_USAGE_DISABLE_SELF_UPDATE"] = "1"
+        merged["_TOKEN_USAGE_INVALID_PROFILE"] = "1"
+        merged["TOKEN_USAGE_UPDATE_STATE_DIR"] = str(_INVALID_PROFILE_DIR)
+        return merged
     state_dir = get_state_dir(env=environ)
     if not (merged.get("TOKEN_USAGE_UPDATE_STATE_DIR") or "").strip():
         merged["TOKEN_USAGE_UPDATE_STATE_DIR"] = str(state_dir / "update")
@@ -1148,6 +1229,8 @@ def ensure_panel_permissions(version: str, env: Optional[Mapping[str, str]] = No
     environ = env if env is not None else os.environ
     if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
         return None
+    if get_profile_isolation_warning(env=environ) is not None:
+        return None
     prefs_path = get_preferences_path(env=environ)
     with _settings_lock(env=environ):
         stored, warn = _read_stored_checked(prefs_path)
@@ -1275,7 +1358,10 @@ def load_preferences(
     """Effective preferences plus on-disk status line, permission rules, host config, and rollup state."""
     environ = env if env is not None else os.environ
     prefs_path = get_preferences_path(env=environ)
-    stored, prefs_warning = _read_stored_checked(prefs_path)
+    prefs_warning = get_profile_isolation_warning(env=environ)
+    stored: Dict[str, Any] = {}
+    if prefs_warning is None:
+        stored, prefs_warning = _read_stored_checked(prefs_path)
     effective: Dict[str, Any] = dict(DEFAULT_PREFERENCES)
     if prefs_warning:
         # Fail closed on corrupt preferences.json: disable prompt_titles too!
@@ -1311,9 +1397,14 @@ def load_preferences(
 
     hc = load_host_config(env=environ)
     rollup_info = unified_rollup.resolve_rollup_dir_info(env=environ)
-    admin_cmds = build_admin_commands(env=environ, plugin_root=plugin_root)
+    # Without a valid profile, the commands would act on the default one.
+    invalid_profile = get_profile_isolation_warning(env=environ) is not None
+    admin_cmds = {} if invalid_profile else build_admin_commands(env=environ, plugin_root=plugin_root)
     scripts_dir = get_plugin_root(plugin_root=plugin_root, env=environ) / "scripts"
     py = "python" if os.name == "nt" else "python3"
+    profile_opt = ""
+    if not is_default_claude_profile(env=environ):
+        profile_opt = f" --app-data-dir {_quote_cmd_arg(str(get_claude_config_dir(env=environ)))}"
 
     return {
         "statusline": bool(effective["statusline"]),
@@ -1354,8 +1445,10 @@ def load_preferences(
         "writes_disabled": env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ),
         "admin_commands": admin_cmds,
         # Shown by the panel, for the user to run, when Claude Code refuses a change.
-        "settings_commands": {
-            name: f"{py} {_quote_cmd_arg(str(scripts_dir / (name + '.py')))}"
+        "settings_commands": {}
+        if invalid_profile
+        else {
+            name: f"{py} {_quote_cmd_arg(str(scripts_dir / (name + '.py')))}{profile_opt}"
             for name in ("token_usage", "detailed_report", "token_usage_admin")
         },
     }
@@ -1378,6 +1471,7 @@ def save_preferences(
     environ = env if env is not None else os.environ
     if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
         raise PermissionError("Preference writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
+    require_valid_profile(env=environ)
     parsed_updates = {key: parse_bool_value(val) for key, val in updates.items()}
 
     prefs_path = get_preferences_path(env=environ)
@@ -1481,6 +1575,7 @@ def save_security_settings(
     environ = env if env is not None else os.environ
     if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
         raise PermissionError("Preference writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE.")
+    require_valid_profile(env=environ)
 
     parsed: Dict[str, Any] = {}
     if "prompt_excerpt_policy" in updates:
@@ -1590,7 +1685,7 @@ def save_security_settings(
         )
 
         if parsed.get("unified_rollup") is False:
-            if unified_rollup.delete_blocked_by_isolation_env(env=environ):
+            if rollup_isolated_by_env(env=environ):
                 unified_rollup_sync = {
                     "action": "delete_skipped_env_isolation",
                     "deleted": False,
@@ -1599,62 +1694,9 @@ def save_security_settings(
                     "error": None,
                 }
             else:
-                rollup_info = unified_rollup.resolve_rollup_dir_info(env=environ)
-                rollup_dir = rollup_info["path"]
-                if rollup_info["error"] or rollup_dir is None:
-                    unified_rollup_sync = {
-                        "action": "delete_error",
-                        "deleted": False,
-                        "removed_active": False,
-                        "removed_archives": 0,
-                        "error": rollup_info["error"] or "rollup_dir_unavailable",
-                    }
-                elif os.path.lexists(str(rollup_dir)):
-                    verify_err: Optional[str] = None
-                    dir_fd: Optional[int] = None
-                    try:
-                        dir_fd, _ = unified_rollup._open_verified_dir(
-                            rollup_dir, check_managed_parent=bool(rollup_info["is_default"])
-                        )
-                    except OSError as exc:
-                        verify_err = f"rollup_dir_unreadable: {exc}"
-                    finally:
-                        if dir_fd is not None:
-                            os.close(dir_fd)
-                    if verify_err is not None:
-                        unified_rollup_sync = {
-                            "action": "delete_error",
-                            "deleted": False,
-                            "removed_active": False,
-                            "removed_archives": 0,
-                            "error": verify_err,
-                        }
-                    else:
-                        canonical_root = get_profile_canonical_root(env=environ)
-                        source_id = (
-                            unified_rollup.compute_source_id(rollup_dir, canonical_root, env=environ, create=False)
-                            if canonical_root
-                            else ""
-                        )
-                        if source_id:
-                            unified_rollup_sync = unified_rollup.delete_rollup("claude", source_id, env=environ)
-                            unified_rollup_sync["action"] = "deleted"
-                        else:
-                            unified_rollup_sync = {
-                                "action": "deleted",
-                                "deleted": False,
-                                "removed_active": False,
-                                "removed_archives": 0,
-                                "error": None,
-                            }
-                else:
-                    unified_rollup_sync = {
-                        "action": "deleted",
-                        "deleted": False,
-                        "removed_active": False,
-                        "removed_archives": 0,
-                        "error": None,
-                    }
+                unified_rollup_sync = unified_rollup.delete_own_rollups(
+                    "claude", get_profile_canonical_root(env=environ), get_state_dir(env=environ), env=environ
+                )
         elif parsed.get("unified_rollup") is True:
             unified_rollup_sync = {"enabled": True, "error": None}
         elif "profile_label" in parsed:

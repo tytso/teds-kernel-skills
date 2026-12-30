@@ -69,6 +69,14 @@ def main(argv: Optional[List[str]] = None, env: Optional[Mapping[str, str]] = No
     parser = _build_parser()
     args = parser.parse_args(argv)
     environ = env if env is not None else os.environ
+    try:
+        # Settings and the policy to check belong to the profile being read.
+        if args.app_data_dir is not None:
+            environ = preferences.env_for_config_dir(args.app_data_dir, env=environ)
+        preferences.require_valid_profile(env=environ)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     if args.show_policy:
         prefs = preferences.load_preferences(env=environ)
