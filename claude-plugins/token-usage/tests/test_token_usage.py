@@ -2856,6 +2856,12 @@ assert(m);
 
 function runPanel(snapshotReport) {
   const byId = {};
+  let doc = null;
+  function containsNode(root, target) {
+    if (!root || !target) return false;
+    if (root === target) return true;
+    return (root.children || []).some(c => containsNode(c, target));
+  }
   function makeNode(tag, id) {
     const n = {
       tagName: tag.toUpperCase(), id: id || '', className: '', textContent: '', value: '', checked: false,
@@ -2866,13 +2872,18 @@ function runPanel(snapshotReport) {
         toggle(c, on) { if (on) this.add(c); else this.remove(c); }
       },
       appendChild(c) { n.children.push(c); c.parentNode = n; return c; },
-      removeChild(c) { n.children = n.children.filter(x => x !== c); return c; },
+      removeChild(c) {
+        n.children = n.children.filter(x => x !== c);
+        if (doc && containsNode(c, doc.activeElement)) doc.activeElement = doc.body;
+        return c;
+      },
       get firstChild() { return n.children[0] || null; },
       get childNodes() { return n.children; },
       setAttribute(k, v) { n.attrs[k] = String(v); },
       getAttribute(k) { return n.attrs[k] || null; },
       addEventListener(ev, fn) { (n.listeners[ev] = n.listeners[ev] || []).push(fn); },
       click() { (n.listeners.click || []).forEach(fn => fn({ preventDefault() {} })); },
+      focus() { if (doc) doc.activeElement = n; },
       select() {}
     };
     if (id) byId[id] = n;
@@ -2892,8 +2903,8 @@ function runPanel(snapshotReport) {
     matchMedia() { return { matches: false }; },
     requestAnimationFrame(fn) { fn(); return 1; }
   };
-  const doc = {
-    documentElement: makeNode('html'), body: makeNode('body'),
+  doc = {
+    documentElement: makeNode('html'), body: makeNode('body'), activeElement: null,
     getElementById(id) { return byId[id] || null; },
     createElement(tag) { return makeNode(tag); },
     createElementNS(_ns, tag) { return makeNode(tag); },
@@ -2901,8 +2912,9 @@ function runPanel(snapshotReport) {
     addEventListener() {},
     execCommand() { return true; }
   };
+  doc.activeElement = doc.body;
   vm.runInNewContext(m[1], { window: win, document: doc, navigator: {}, console, setTimeout, clearTimeout, setInterval, clearInterval, Date, Math, Map, Set, WeakMap, Promise, JSON, Number, String, Boolean, Array, Object, RegExp, Error, isNaN });
-  return { byId, sent, win, getOnMsg: () => onMsg };
+  return { byId, sent, win, doc, getOnMsg: () => onMsg };
 }
 function textOf(n) { if (!n) return ''; if (n.nodeType === 3) return n.textContent; return (n.textContent || '') + (n.children || []).map(textOf).join(' '); }
 function findAll(n, pred, acc = []) { if (!n) return acc; if (pred(n)) acc.push(n); (n.children || []).forEach(c => findAll(c, pred, acc)); return acc; }
@@ -2918,8 +2930,8 @@ const sampleUnifiedReport = {
   unified: {
     requested_window: {}, effective_window: {},
     sources: [
-      { index: 0, harness: 'claude', source_id: '1111111111111111', display_label: 'Claude Code (Work)', is_own: true, available: true, totals: { total_tokens: 1000, sessions: 2, cost_usd: 0.05, unpriced_calls: 0 } },
-      { index: 1, harness: 'agy', source_id: '2222222222222222', display_label: 'Antigravity', is_own: false, available: true, stale: true, evictable_stale: true, verified_at: '2026-12-01T10:00:00Z', age_seconds: 900000, totals: { total_tokens: 4000, sessions: 5, cost_usd: 0.25, unpriced_calls: 0 } }
+      { index: 0, harness: 'claude', source_id: '1111111111111111', display_label: 'Claude Code (Work)', is_own: true, available: true, totals: { total_tokens: 1000, calls: 3, sessions: 2, cost_usd: 0.05, unpriced_calls: 0 }, activity: { active_days: 1, current_streak_days: 1, longest_streak_days: 1, peak_day: { date: '2026-12-20', tokens: 1000 } } },
+      { index: 1, harness: 'agy', source_id: '2222222222222222', display_label: 'Antigravity', is_own: false, available: true, stale: true, evictable_stale: true, verified_at: '2026-12-01T10:00:00Z', age_seconds: 900000, totals: { total_tokens: 4000, calls: 7, sessions: 5, cost_usd: 0.25, unpriced_calls: 0 }, activity: { active_days: 2, current_streak_days: 1, longest_streak_days: 2, peak_day: { date: '2026-12-20', tokens: 4000 } } }
     ],
     coverage: { active_sources: 2, multi_profile: true },
     combined_totals: { total_tokens: 5000, calls: 10, sessions: 7, cost_usd: 0.30, unpriced_calls: 0 },
@@ -2937,6 +2949,61 @@ const sampleUnifiedReport = {
   const snap = runPanel(sampleUnifiedReport);
   assert.strictEqual(snap.sent.length, 0);
   assert(textOf(snap.byId.content).includes('Breakdown by Source'));
+  // Per-source row click filtering works offline with 0 RPCs (select A -> switch to B -> toggle B off).
+  const snapRows0 = findAll(snap.byId.content, n => String(n.className || '').includes('unified-src-row'));
+  assert.strictEqual(snapRows0.length, 2);
+  snapRows0[0].click();
+  assert.strictEqual(snap.sent.length, 0);
+  const snapRowsA = findAll(snap.byId.content, n => String(n.className || '').includes('unified-src-row'));
+  assert(String(snapRowsA[0].className).includes('is-selected') && snapRowsA[0].attrs['aria-pressed'] === 'true');
+  assert.deepStrictEqual(findAll(snap.byId.content, n => n.className === 'kpi-value').map(n => textOf(n)), ['1.0k', '$0.050', '2', '1']);
+  assert.strictEqual(findAll(snap.byId.content, n => String(n.className || '').includes('heat-cell') && n.attrs.title && n.attrs.title.includes('1.0k')).length, 1);
+  snapRowsA[1].click();
+  const snapRowsB = findAll(snap.byId.content, n => String(n.className || '').includes('unified-src-row'));
+  assert(!String(snapRowsB[0].className).includes('is-selected') && String(snapRowsB[1].className).includes('is-selected'));
+  assert.deepStrictEqual(findAll(snap.byId.content, n => n.className === 'kpi-value').map(n => textOf(n)), ['4.0k', '$0.250', '5', '2']);
+  assert.strictEqual(findAll(snap.byId.content, n => String(n.className || '').includes('heat-cell') && n.attrs.title && n.attrs.title.includes('4.0k')).length, 1);
+  snapRowsB[1].click();
+  assert.deepStrictEqual(findAll(snap.byId.content, n => n.className === 'kpi-value').map(n => textOf(n)), ['5.0k', '$0.300', '7', '3']);
+  assert.strictEqual(findAll(snap.byId.content, n => String(n.className || '').includes('heat-cell') && n.attrs.title && n.attrs.title.includes('5.0k')).length, 1);
+  // Enter/Space on a control nested in a row belong to that control; on the row itself they toggle the filter and restore focus.
+  const pressKey = (row, target, key) => {
+    let prevented = false;
+    (row.listeners.keydown || []).forEach(fn => fn({ key, target, currentTarget: row, preventDefault() { prevented = true; } }));
+    return prevented;
+  };
+  const srcRowsNow = () => findAll(snap.byId.content, n => String(n.className || '').split(' ').includes('unified-src-row'));
+  const selectedNow = () => srcRowsNow().map(r => String(r.className).includes('is-selected')).slice(0, 2);
+  for (const key of ['Enter', ' ']) {
+    assert.strictEqual(pressKey(srcRowsNow()[1], srcRowsNow()[1].children[0], key), false, 'nested control must keep its own key handling');
+    assert.deepStrictEqual(selectedNow(), [false, false]);
+    srcRowsNow()[1].focus();
+    assert.strictEqual(pressKey(snap.doc.activeElement, snap.doc.activeElement, key), true);
+    assert.deepStrictEqual(selectedNow(), [false, true]);
+    assert.strictEqual(snap.doc.activeElement, srcRowsNow()[1], 'focus must remain on replacement source row after ' + JSON.stringify(key));
+    assert.strictEqual(snap.doc.activeElement.attrs['aria-pressed'], 'true');
+    assert.strictEqual(pressKey(snap.doc.activeElement, snap.doc.activeElement, key), true);
+    assert.deepStrictEqual(selectedNow(), [false, false]);
+    assert.strictEqual(snap.doc.activeElement, srcRowsNow()[1], 'focus must remain on source row after second ' + JSON.stringify(key));
+    assert.strictEqual(snap.doc.activeElement.attrs['aria-pressed'], 'false');
+  }
+
+  // A filtered week is partial only for a window edge or the selected source's own archive cutoff.
+  const wkReport = snap.win.__TOKEN_USAGE_REPORT__;
+  wkReport.window = { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-20T12:00:00Z' };
+  wkReport.unified.sources[1].archived_before = '2026-12-10';
+  wkReport.unified.weekly_series = [
+    { week: '2026-W49', start_date: '2026-11-30', end_date: '2026-12-06', tokens: 100, partial: true, edge_partial: false, by_source: { '0': 100 } },
+    { week: '2026-W50', start_date: '2026-12-07', end_date: '2026-12-13', tokens: 300, partial: true, edge_partial: false, by_source: { '0': 100, '1': 200 } },
+    { week: '2026-W51', start_date: '2026-12-14', end_date: '2026-12-20', tokens: 200, partial: true, edge_partial: true, by_source: { '1': 200 } }
+  ];
+  const partialWeeks = () => findAll(snap.byId.content, n => String(n.className || '').split(' ').includes('weekly-row')).map(r => textOf(r).includes('*'));
+  srcRowsNow()[0].click();
+  assert.deepStrictEqual(partialWeeks(), [false, false, true]);
+  srcRowsNow()[1].click();
+  assert.deepStrictEqual(partialWeeks(), [true, true, true]);
+  srcRowsNow()[1].click();
+  assert.deepStrictEqual(partialWeeks(), [true, true, true]);
   const singleBtn = findAll(snap.byId.content, n => n.tagName === 'BUTTON' && n.textContent === 'This profile')[0];
   assert(singleBtn, 'expected This profile toggle in offline snapshot');
   singleBtn.click();

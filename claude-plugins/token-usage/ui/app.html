@@ -815,13 +815,18 @@
     td.bd-cause, td.bd-prompt { min-width: 140px; }
     tr.bd-selected td { background: var(--bg-tertiary); }
     .unified-bar { display: flex; height: 10px; border-radius: 999px; background: var(--bg-tertiary); overflow: hidden; margin-bottom: 10px; }
-    .unified-bar-seg { height: 100%; min-width: 2px; }
+    .unified-bar-seg { height: 100%; min-width: 2px; transition: opacity 120ms ease; }
+    .unified-bar-seg.is-dimmed { opacity: 0.28; }
     .unified-bar-seg.h-agy { background: var(--accent); }
     .unified-bar-seg.h-claude { background: var(--bar-ok); }
     .unified-bar-seg.h-codex { background: #a855f7; }
     .unified-sources { display: flex; flex-direction: column; gap: 6px; }
-    .unified-src-row { display: grid; grid-template-columns: minmax(110px, 1.3fr) auto auto auto auto; align-items: center; gap: 10px; font-size: 12px; padding: 4px 0; border-bottom: 1px solid var(--border-primary); }
+    .unified-src-row { display: grid; grid-template-columns: minmax(110px, 1.3fr) auto auto auto auto; align-items: center; gap: 10px; font-size: 12px; padding: 5px 8px; border-bottom: 1px solid var(--border-primary); border-radius: 6px; }
     .unified-src-row:last-child { border-bottom: none; }
+    .unified-src-row.is-selectable { cursor: pointer; transition: background-color 120ms ease, box-shadow 120ms ease; }
+    .unified-src-row.is-selectable:hover { background: var(--bg-tertiary); }
+    .unified-src-row.is-selectable:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .unified-src-row.is-selected { background: var(--bg-tertiary); box-shadow: inset 3px 0 0 var(--accent); }
     .unified-src-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .unified-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
     .unified-dot.h-agy { background: var(--accent); }
@@ -896,7 +901,7 @@
 
       var PROTOCOL_VERSION = "2026-01-26";
       var APP_NAME = "Token Usage";
-      var APP_VERSION = "1.5.0";
+      var APP_VERSION = "1.5.1";
       var TOOL_NAME = "get_conversation_token_usage";
       var TOOL_BREAKDOWN = "get_token_usage_breakdown";
       var TOOL_LEADERBOARD = "get_token_usage_leaderboard";
@@ -958,6 +963,7 @@
         lastGoodUpdatedAt: "",
         activeView: "session",
         lbScope: "harness",
+        lbSelectedSourceKey: null,
         lbWindow: "all",
         lbSort: "tokens",
         lbLimit: 25,
@@ -1967,6 +1973,7 @@
             }
             if (updates && updates.unified_rollup === false && !p.unified_rollup) {
               state.unifiedDisabledInSession = true;
+              state.lbSelectedSourceKey = null;
               state.selectionGen += 1;
               state.lbScope = "harness";
               state.displayedLbScope = "harness";
@@ -2468,6 +2475,131 @@
         return legend;
       }
 
+      function unifiedSourceKey(s) {
+        if (!s || typeof s !== "object") return "";
+        var h = s.harness ? String(s.harness) : "";
+        var sid = s.source_id ? String(s.source_id) : (s.index !== undefined ? ("#" + s.index) : "");
+        return h + ":" + sid;
+      }
+
+      function resolveSelectedUnifiedSource(unified) {
+        if (!state.lbSelectedSourceKey || !unified || !Array.isArray(unified.sources)) return null;
+        for (var i = 0; i < unified.sources.length; i++) {
+          var s = unified.sources[i];
+          if (s && s.available && unifiedSourceKey(s) === state.lbSelectedSourceKey) return s;
+        }
+        state.lbSelectedSourceKey = null;
+        return null;
+      }
+
+      function extractSourceSeriesEntry(entry, idxStr, singleActive) {
+        if (!entry || typeof entry !== "object") return null;
+        if (singleActive) return entry;
+        var bs = entry.by_source;
+        if (!bs || typeof bs !== "object") return null;
+        var tok = Number(bs[idxStr] || 0);
+        if (!(tok > 0)) return null;
+        var nonZero = 0;
+        var keys = Object.keys(bs);
+        for (var i = 0; i < keys.length; i++) {
+          if (Number(bs[keys[i]] || 0) > 0) nonZero += 1;
+        }
+        if (nonZero === 1) {
+          var sole = Object.assign({}, entry);
+          delete sole.by_source;
+          return sole;
+        }
+        var out = { tokens: tok };
+        if (entry.date !== undefined) out.date = entry.date;
+        if (entry.start !== undefined) out.start = entry.start;
+        return out;
+      }
+
+      function buildFilteredUnifiedActivity(unified, selectedSource, isAll) {
+        var base = (unified && unified.activity) || {};
+        var singleActive = Number((unified && unified.coverage && unified.coverage.active_sources) || 0) <= 1;
+        var idxStr = String(selectedSource.index);
+        var rawDaily = Array.isArray(base.daily_series) ? base.daily_series : [];
+        var rawBuckets = Array.isArray(base.bucket_series) ? base.bucket_series : [];
+        var daily = [];
+        for (var i = 0; i < rawDaily.length; i++) {
+          var d = extractSourceSeriesEntry(rawDaily[i], idxStr, singleActive);
+          if (d) daily.push(d);
+        }
+        var buckets = [];
+        for (var j = 0; j < rawBuckets.length; j++) {
+          var b = extractSourceSeriesEntry(rawBuckets[j], idxStr, singleActive);
+          if (b) buckets.push(b);
+        }
+        var srcAct = selectedSource.activity && typeof selectedSource.activity === "object" ? selectedSource.activity : null;
+        var peakDay = srcAct ? srcAct.peak_day : null;
+        if (!srcAct && daily.length > 0) {
+          for (var p = 0; p < daily.length; p++) {
+            if (!peakDay || Number(daily[p].tokens || 0) > Number(peakDay.tokens || 0)) {
+              peakDay = { date: daily[p].date, tokens: Number(daily[p].tokens || 0) };
+            }
+          }
+        }
+        return {
+          active_days: srcAct ? Number(srcAct.active_days || 0) : daily.length,
+          current_streak_days: srcAct ? Number(srcAct.current_streak_days || 0) : 0,
+          longest_streak_days: srcAct ? Number(srcAct.longest_streak_days || 0) : 0,
+          peak_day: peakDay,
+          daily_series: daily,
+          granularity: base.granularity || "1d",
+          bucket_series: buckets,
+          clipped_at_archived_before: Boolean(selectedSource.clipped_at_archived_before || (isAll && selectedSource.has_archived_history)),
+          forceRenderEmpty: rawDaily.length > 0 || rawBuckets.length > 0
+        };
+      }
+
+      // The combined partial flag covers every source's archive cutoff; use only this source's.
+      function isWeekPartialForSource(w, source) {
+        if (typeof w.edge_partial !== "boolean") return Boolean(w.partial);
+        return w.edge_partial || Boolean(source.archived_before && w.start_date < source.archived_before);
+      }
+
+      function buildFilteredWeeklySeries(unified, selectedSource, filteredDaily) {
+        var weeks = (unified && Array.isArray(unified.weekly_series)) ? unified.weekly_series : [];
+        var singleActive = Number((unified && unified.coverage && unified.coverage.active_sources) || 0) <= 1;
+        if (singleActive) return weeks;
+        var idxStr = String(selectedSource.index);
+        var activeDates = Array.isArray(filteredDaily) ? filteredDaily : [];
+        return weeks.map(function (w) {
+          var bs = w && w.by_source && typeof w.by_source === "object" ? w.by_source : null;
+          var tok = bs ? Number(bs[idxStr] || 0) : 0;
+          var nonZero = 0;
+          if (bs) {
+            var ks = Object.keys(bs);
+            for (var i = 0; i < ks.length; i++) {
+              if (Number(bs[ks[i]] || 0) > 0) nonZero += 1;
+            }
+          }
+          if (tok > 0 && nonZero === 1) {
+            var sole = Object.assign({}, w, { partial: isWeekPartialForSource(w, selectedSource) });
+            delete sole.by_source;
+            return sole;
+          }
+          var ad = 0;
+          if (tok > 0 && w.start_date && w.end_date) {
+            for (var j = 0; j < activeDates.length; j++) {
+              var ds = activeDates[j] && activeDates[j].date;
+              if (ds && ds >= w.start_date && ds <= w.end_date) ad += 1;
+            }
+          }
+          return {
+            week: w.week,
+            start_date: w.start_date,
+            end_date: w.end_date,
+            tokens: tok,
+            cost_usd: null,
+            unpriced_calls: 0,
+            active_days: ad,
+            partial: isWeekPartialForSource(w, selectedSource)
+          };
+        });
+      }
+
       // Memoized UTC bucket_series -> local-time slot aggregator.
       var _groupedBucketsCache = typeof WeakMap === "function" ? new WeakMap() : null;
 
@@ -2484,14 +2616,25 @@
           var k = keyFn(dt);
           var slot = out.slots[k];
           if (!slot) {
-            slot = { tokens: 0, calls: 0, unpriced_calls: 0, sessions: 0, cost_usd: null, dt: dt, by_source: null };
+            slot = { tokens: 0, calls: 0, hasCalls: true, unpriced_calls: 0, sessions: 0, hasSessions: false, hasAllSessions: true, cost_usd: null, hasCost: true, dt: dt, by_source: null };
             out.slots[k] = slot;
           }
           slot.tokens += Number(b.tokens || 0);
-          slot.calls += Number(b.calls || 0);
-          slot.unpriced_calls += Number(b.unpriced_calls || 0);
-          slot.sessions += Number(b.sessions || 0);
-          if (isFiniteNum(b.cost_usd)) slot.cost_usd = (slot.cost_usd || 0) + Number(b.cost_usd);
+          if (isFiniteNum(b.calls)) {
+            slot.calls += Number(b.calls);
+            slot.unpriced_calls += Number(b.unpriced_calls || 0);
+          } else {
+            slot.hasCalls = false;
+            slot.hasCost = false;
+            slot.cost_usd = null;
+          }
+          if (isFiniteNum(b.sessions)) {
+            slot.sessions += Number(b.sessions);
+            slot.hasSessions = true;
+          } else {
+            slot.hasAllSessions = false;
+          }
+          if (slot.hasCost && isFiniteNum(b.cost_usd)) slot.cost_usd = (slot.cost_usd || 0) + Number(b.cost_usd);
           if (b.by_source && typeof b.by_source === "object") {
             if (!slot.by_source) slot.by_source = {};
             var srcKeys = Object.keys(b.by_source);
@@ -2536,9 +2679,9 @@
         var partial = Number(rec.unpriced_calls || 0) > 0;
         return range + " \u00b7 " + fmtCompact(rec.tokens) + " tokens" +
           formatBySourceTip(rec.by_source, sourcesByIdx) +
-          (isFiniteNum(rec.cost_usd) ? " \u00b7 " + fmtUsd(rec.cost_usd, partial, "-") : "") +
-          " \u00b7 " + fmtInt(rec.calls) + (rec.calls === 1 ? " call" : " calls") +
-          (withSessions ? " \u00b7 " + fmtInt(rec.sessions) + (rec.sessions === 1 ? " session" : " sessions") : "");
+          (rec.hasCost !== false && isFiniteNum(rec.cost_usd) ? " \u00b7 " + fmtUsd(rec.cost_usd, partial, "-") : "") +
+          (rec.hasCalls !== false ? (" \u00b7 " + fmtInt(rec.calls) + (rec.calls === 1 ? " call" : " calls")) : "") +
+          (withSessions && rec.hasSessions && rec.hasAllSessions ? " \u00b7 " + fmtInt(rec.sessions) + (rec.sessions === 1 ? " session" : " sessions") : "");
       }
 
       function heatCard(title, note, matrix, ariaLabel, peakText) {
@@ -2560,14 +2703,16 @@
         return d.getTime() - (d.getMinutes() * 60000 + d.getSeconds() * 1000 + d.getMilliseconds());
       }
 
-      function renderHeatmapCard(activity, win, unifiedSources) {
+      function renderHeatmapCard(activity, win, unifiedSources, selectedSourceLabel) {
         var dailySeries = activity && Array.isArray(activity.daily_series) ? activity.daily_series : [];
         var bucketSeries = activity && Array.isArray(activity.bucket_series) ? activity.bucket_series : [];
-        if (dailySeries.length === 0 && bucketSeries.length === 0) return null;
+        var forceEmpty = Boolean(activity && activity.forceRenderEmpty);
+        if (dailySeries.length === 0 && bucketSeries.length === 0 && !forceEmpty) return null;
 
         var isUnified = Array.isArray(unifiedSources);
+        var titleSuffix = selectedSourceLabel ? (" \u2014 " + selectedSourceLabel) : "";
         var sourcesByIdx = null;
-        if (isUnified) {
+        if (isUnified && !selectedSourceLabel) {
           sourcesByIdx = Object.create(null);
           unifiedSources.forEach(function (s) {
             if (s && s.index !== undefined) sourcesByIdx[String(s.index)] = s.display_label || s.harness_label || s.harness || "";
@@ -2586,7 +2731,7 @@
         }
 
         // <= 24h: 4 quarter-hour rows x N local-hour columns (DST offset-disambiguated).
-        if (gran === "15m" && bucketSeries.length > 0) {
+        if (gran === "15m" && (bucketSeries.length > 0 || forceEmpty)) {
           var endHourMs = floorLocalHourMs(endDate);
           var spanHours = Math.max(1, Math.min(26, winHours > 0 ? Math.ceil(winHours) + (startDate ? 1 : 0) : 24));
           if (startDate) {
@@ -2623,7 +2768,7 @@
           });
           var pk15 = g15.peak;
           return heatCard(
-            "Activity (" + (winSpec || spanHours + "h") + " \u00b7 15 min)",
+            "Activity (" + (winSpec || spanHours + "h") + " \u00b7 15 min)" + titleSuffix,
             fmtInt(g15.active) + " active 15-min " + (g15.active === 1 ? "slot" : "slots"),
             m15,
             "Tokens per 15 minutes over the last " + spanHours + " hours",
@@ -2633,7 +2778,7 @@
         }
 
         // <= 7d: N local-day rows x 24 local-hour columns (omit sessions in unified 1h since 15m buckets merge).
-        if (gran === "1h" && bucketSeries.length > 0) {
+        if (gran === "1h" && (bucketSeries.length > 0 || forceEmpty)) {
           var endDay = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
           var spanDays = Math.max(1, Math.min(14, winHours > 0 ? Math.ceil(winHours / 24) : 7));
           if (startDate) {
@@ -2664,7 +2809,7 @@
           }
           var pk1h = g1h.peak;
           return heatCard(
-            "Activity (" + (winSpec || spanDays + "d") + " \u00b7 hourly)",
+            "Activity (" + (winSpec || spanDays + "d") + " \u00b7 hourly)" + titleSuffix,
             fmtInt(g1h.active) + " active " + (g1h.active === 1 ? "hour" : "hours") + " \u00b7 " +
               fmtInt(activity.active_days || 0) + " active days",
             m1h,
@@ -2675,7 +2820,7 @@
         }
 
         // <= 35d: 4 local 6-hour rows x N local-day columns.
-        if (gran === "6h" && bucketSeries.length > 0) {
+        if (gran === "6h" && (bucketSeries.length > 0 || forceEmpty)) {
           var endDay30 = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
           var spanDays30 = Math.max(7, Math.min(36, winHours > 0 ? Math.ceil(winHours / 24) : 30));
           if (startDate) {
@@ -2713,7 +2858,7 @@
           var pk6h = g6h.peak;
           var pkBlk = pk6h ? Math.floor(pk6h.dt.getHours() / 6) : 0;
           return heatCard(
-            "Activity (" + (winSpec || spanDays30 + "d") + " \u00b7 6 hours)",
+            "Activity (" + (winSpec || spanDays30 + "d") + " \u00b7 6 hours)" + titleSuffix,
             note30.join(" \u00b7 "),
             m6h,
             "Tokens per 6-hour block over the last " + spanDays30 + " days",
@@ -2723,7 +2868,7 @@
         }
 
         // All Time (and longer windows): daily calendar, one column per week (UTC).
-        if (dailySeries.length === 0) return null;
+        if (dailySeries.length === 0 && !forceEmpty) return null;
         var byDate = {};
         var maxTokens = 1;
         for (var i = 0; i < dailySeries.length; i++) {
@@ -2746,7 +2891,7 @@
             tip = iso + " \u00b7 " + fmtCompact(tok) + " tokens" +
               formatBySourceTip(rec.by_source, sourcesByIdx) +
               (isFiniteNum(rec.cost_usd) ? " \u00b7 " + fmtUsd(rec.cost_usd, Number(rec.unpriced_calls || 0) > 0, "-") : "") +
-              " \u00b7 " + fmtInt(rec.sessions || 0) + (Number(rec.sessions) === 1 ? " session" : " sessions");
+              (isFiniteNum(rec.sessions) ? (" \u00b7 " + fmtInt(rec.sessions) + (Number(rec.sessions) === 1 ? " session" : " sessions")) : "");
           }
           var cell = makeEl("div", heatLevelClass(tok, maxTokens));
           cell.setAttribute("title", tip);
@@ -2762,7 +2907,7 @@
           dailyPeakText = (dailyPeakText ? dailyPeakText + " \u00b7 " : "") + "Older archived history summarized in totals";
         }
         return heatCard(
-          "Daily Activity (UTC)",
+          "Daily Activity (UTC)" + titleSuffix,
           noteParts.join(" \u00b7 "),
           grid,
           "Tokens per day over the last " + weeks + " weeks",
@@ -2801,14 +2946,23 @@
         return "Claude Code";
       }
 
-      function renderUnifiedSourcesCard(unified, can) {
+      function renderUnifiedSourcesCard(unified, can, selectedSource) {
         var srcs = Array.isArray(unified.sources) ? unified.sources : [];
+        var selectedKey = selectedSource ? unifiedSourceKey(selectedSource) : "";
         var card = makeEl("div", "card");
         var hdr = makeEl("div", "card-header");
         hdr.appendChild(makeEl("h2", "card-title", "Breakdown by Source"));
         var cov = unified.coverage || {};
         var activeCount = Number(cov.active_sources || 0);
-        hdr.appendChild(makeEl("span", "card-note", activeCount + (activeCount === 1 ? " source active" : " sources active")));
+        var noteTxt;
+        if (selectedSource) {
+          noteTxt = "Showing " + (selectedSource.display_label || selectedSource.harness_label || selectedSource.harness) + " \u00b7 Click again to show all";
+        } else if (activeCount > 0) {
+          noteTxt = activeCount + (activeCount === 1 ? " source active" : " sources active") + " \u00b7 Click a row to filter";
+        } else {
+          noteTxt = activeCount + " sources active";
+        }
+        hdr.appendChild(makeEl("span", "card-note", noteTxt));
         card.appendChild(hdr);
 
         var totalTok = Number((unified.combined_totals && unified.combined_totals.total_tokens) || 0);
@@ -2819,7 +2973,8 @@
             if (!isFiniteNum(tok) || !(tok > 0)) return;
             var pct = Math.max(0, Math.min(100, (tok / totalTok) * 100));
             var hClass = s.harness === "agy" ? "h-agy" : (s.harness === "codex" ? "h-codex" : "h-claude");
-            var seg = makeEl("div", "unified-bar-seg " + hClass);
+            var isDimmed = Boolean(selectedKey && unifiedSourceKey(s) !== selectedKey);
+            var seg = makeEl("div", "unified-bar-seg " + hClass + (isDimmed ? " is-dimmed" : ""));
             seg.style.width = pct.toFixed(2) + "%";
             seg.setAttribute("title", (s.display_label || s.harness) + ": " + fmtCompact(tok) + " tokens (" + pct.toFixed(1) + "%)");
             bar.appendChild(seg);
@@ -2827,9 +2982,49 @@
           card.appendChild(bar);
         }
 
+        function focusUnifiedSourceRow(key) {
+          if (!key || !elContent) return;
+          var stack = [elContent];
+          while (stack.length) {
+            var node = stack.pop();
+            if (!node) continue;
+            if (typeof node.getAttribute === "function" && node.getAttribute("data-source-key") === key) {
+              if (typeof node.focus === "function") node.focus();
+              return;
+            }
+            var kids = node.children;
+            if (kids && kids.length) {
+              for (var i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+            }
+          }
+        }
+
         var list = makeEl("div", "unified-sources");
         srcs.forEach(function (s) {
-          var row = makeEl("div", "unified-src-row");
+          var rowKey = unifiedSourceKey(s);
+          var isSelectable = Boolean(s && s.available);
+          var isSelected = Boolean(isSelectable && selectedKey && rowKey === selectedKey);
+          var row = makeEl("div", "unified-src-row" + (isSelectable ? " is-selectable" : "") + (isSelected ? " is-selected" : ""));
+          if (isSelectable) {
+            row.setAttribute("role", "button");
+            row.setAttribute("tabindex", "0");
+            row.setAttribute("aria-pressed", isSelected ? "true" : "false");
+            row.setAttribute("data-source-key", rowKey);
+            var toggleRow = function (restoreFocus) {
+              state.lbSelectedSourceKey = (state.lbSelectedSourceKey === rowKey) ? null : rowKey;
+              renderActiveView();
+              if (restoreFocus) focusUnifiedSourceRow(rowKey);
+            };
+            row.addEventListener("click", function () { toggleRow(false); });
+            row.addEventListener("keydown", function (ev) {
+              // Leave keys pressed on a nested control (Remove stale) to that control.
+              if (ev.target !== row) return;
+              if (ev.key === "Enter" || ev.key === " ") {
+                ev.preventDefault();
+                toggleRow(true);
+              }
+            });
+          }
           var nameCell = makeEl("div", "unified-src-name");
           var dotCls = !s.available ? "h-off" : (s.harness === "agy" ? "h-agy" : (s.harness === "codex" ? "h-codex" : "h-claude"));
           nameCell.appendChild(makeEl("span", "unified-dot " + dotCls));
@@ -2860,7 +3055,8 @@
               var rmBtn = makeEl("button", "btn", "Remove stale");
               rmBtn.type = "button";
               rmBtn.style.marginLeft = "6px";
-              rmBtn.addEventListener("click", function () {
+              rmBtn.addEventListener("click", function (ev) {
+                if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
                 updateSecuritySetting({
                   delete_stale_source: { harness: s.harness, source_id: s.source_id }
                 });
@@ -2886,13 +3082,16 @@
         return card;
       }
 
-      function renderWeeklyStripCard(unified, win) {
-        var weeks = Array.isArray(unified.weekly_series) ? unified.weekly_series : [];
+      function renderWeeklyStripCard(unified, win, selectedSource, filteredDaily) {
+        var weeks = selectedSource
+          ? buildFilteredWeeklySeries(unified, selectedSource, filteredDaily)
+          : (Array.isArray(unified.weekly_series) ? unified.weekly_series : []);
         if (weeks.length < 2) return null;
         if (win && win.mode !== "all" && isFiniteNum(win.hours) && Number(win.hours) <= 168) return null;
         var card = makeEl("div", "card");
         var hdr = makeEl("div", "card-header");
-        hdr.appendChild(makeEl("h2", "card-title", "Last 8 ISO Weeks (UTC)"));
+        var wkTitle = "Last 8 ISO Weeks (UTC)" + (selectedSource ? (" \u2014 " + (selectedSource.display_label || selectedSource.harness_label || selectedSource.harness)) : "");
+        hdr.appendChild(makeEl("h2", "card-title", wkTitle));
         hdr.appendChild(makeEl("span", "card-note", "* marks partial edge week"));
         card.appendChild(hdr);
         var maxTok = 1;
@@ -2910,7 +3109,10 @@
           fill.style.width = pct.toFixed(1) + "%";
           track.appendChild(fill);
           row.appendChild(track);
-          row.appendChild(makeEl("span", "weekly-val", fmtCompact(w.tokens || 0) + " \u00b7 " + fmtUsd(w.cost_usd, Number(w.unpriced_calls || 0) > 0, "-")));
+          var costPart = isFiniteNum(w.cost_usd)
+            ? (" \u00b7 " + fmtUsd(w.cost_usd, Number(w.unpriced_calls || 0) > 0, "-"))
+            : (selectedSource ? "" : " \u00b7 -");
+          row.appendChild(makeEl("span", "weekly-val", fmtCompact(w.tokens || 0) + costPart));
           rows.appendChild(row);
         });
         card.appendChild(rows);
@@ -2935,6 +3137,7 @@
             btn.addEventListener("click", function () {
               if (state.lbScope === sc[0]) return;
               state.lbScope = sc[0];
+              if (sc[0] !== "unified") state.lbSelectedSourceKey = null;
               if (can) triggerLeaderboardRefresh();
               else renderActiveView();
             });
@@ -2983,8 +3186,15 @@
             elContent.appendChild(makeEl("div", "muted-notice", "Unified rollup warning: " + unified.export.warning));
           }
         }
-        var totals = unified ? (unified.combined_totals || {}) : (report.combined_totals || {});
-        var activity = unified ? (unified.activity || {}) : (report.activity || {});
+        var isAllWin = !report.window || String(report.window.mode || "all").toLowerCase() === "all";
+        var selectedSource = unified ? resolveSelectedUnifiedSource(unified) : null;
+        var selectedLabel = selectedSource ? (selectedSource.display_label || selectedSource.harness_label || selectedSource.harness || "") : "";
+        var totals = unified
+          ? ((selectedSource && selectedSource.totals) || unified.combined_totals || {})
+          : (report.combined_totals || {});
+        var activity = unified
+          ? (selectedSource ? buildFilteredUnifiedActivity(unified, selectedSource, isAllWin) : (unified.activity || {}))
+          : (report.activity || {});
         var cov = unified ? (unified.coverage || {}) : null;
 
         var grid = makeEl("div", "kpi-grid");
@@ -2995,7 +3205,9 @@
           "div",
           "kpi-sub",
           unified
-            ? fmtInt(totals.calls || 0) + " calls \u00b7 " + fmtInt((cov && cov.active_sources) || 0) + " sources"
+            ? (selectedSource
+              ? fmtInt(totals.calls || 0) + " calls \u00b7 " + selectedLabel
+              : fmtInt(totals.calls || 0) + " calls \u00b7 " + fmtInt((cov && cov.active_sources) || 0) + " sources")
             : fmtInt(totals.calls || 0) + " calls \u00b7 " + fmtPct(totals.cache_hit_rate || 0) + " cache"
         ));
         grid.appendChild(c1);
@@ -3007,10 +3219,13 @@
         );
         var c2Sub = "API-equivalent USD";
         if (unified && cov) {
-          if (cov.clipped_at_archived_before && cov.archived_before_min) {
-            c2Sub = "clipped at " + cov.archived_before_min;
-          } else if (cov.has_archived_history && cov.archived_before_min) {
-            c2Sub = "incl. archive < " + cov.archived_before_min;
+          var isClipped = selectedSource ? Boolean(selectedSource.clipped_at_archived_before) : Boolean(cov.clipped_at_archived_before);
+          var hasArch = selectedSource ? Boolean(selectedSource.has_archived_history) : Boolean(cov.has_archived_history);
+          var archBefore = selectedSource ? selectedSource.archived_before : cov.archived_before_min;
+          if (isClipped && archBefore) {
+            c2Sub = "clipped at " + archBefore;
+          } else if (hasArch && archBefore) {
+            c2Sub = "incl. archive < " + archBefore;
           }
         } else if (isFiniteNum(totals.cache_savings_usd) && Number(totals.cache_savings_usd) > 0) {
           c2Sub = "saved " + fmtUsd(totals.cache_savings_usd, false, "-") + " via cache";
@@ -3034,14 +3249,14 @@
         elContent.appendChild(grid);
 
         if (unified) {
-          elContent.appendChild(renderUnifiedSourcesCard(unified, can));
+          elContent.appendChild(renderUnifiedSourcesCard(unified, can, selectedSource));
         }
 
-        var heat = renderHeatmapCard(activity, report.window, unified ? unified.sources : null);
+        var heat = renderHeatmapCard(activity, report.window, unified ? unified.sources : null, selectedLabel);
         if (heat) elContent.appendChild(heat);
 
         if (unified) {
-          var wkCard = renderWeeklyStripCard(unified, report.window);
+          var wkCard = renderWeeklyStripCard(unified, report.window, selectedSource, activity.daily_series);
           if (wkCard) elContent.appendChild(wkCard);
         }
 
@@ -3612,6 +3827,7 @@
           var resolvedScope = report.unified ? "unified" : "harness";
           state.lbScope = resolvedScope;
           state.displayedLbScope = resolvedScope;
+          if (resolvedScope !== "unified") state.lbSelectedSourceKey = null;
           if (report.window && typeof report.window.spec === "string") {
             state.lbWindow = report.window.spec;
             state.displayedLbWindow = report.window.spec;
@@ -3623,6 +3839,7 @@
           if (fromHost) {
             state.selectionGen += 1;
             clearDrilldown();
+            state.lbSelectedSourceKey = null;
             state.activeView = "leaderboard";
             if (state.liveEnabled) stopLiveWatch("");
           }

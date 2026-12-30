@@ -3092,6 +3092,12 @@ const assert = require('assert');
 const html = fs.readFileSync(process.argv[1], 'utf8');
 const js = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]).join('\n');
 
+function containsNode(root, target) {
+  if (!root || !target) return false;
+  if (root === target) return true;
+  return (root.children || []).some(c => containsNode(c, target));
+}
+let docRef = null;
 function mkEl(tag) {
   return {
     tagName: String(tag || 'DIV').toUpperCase(),
@@ -3103,14 +3109,18 @@ function mkEl(tag) {
       contains(c) { return this._s.has(c); }
     },
     appendChild(ch) { if (ch && typeof ch === 'object') ch.parentElement = this; this.children.push(ch); return ch; },
-    removeChild(ch) { const i = this.children.indexOf(ch); if (i >= 0) this.children.splice(i, 1); },
+    removeChild(ch) {
+      const i = this.children.indexOf(ch);
+      if (i >= 0) this.children.splice(i, 1);
+      if (docRef && containsNode(ch, docRef.activeElement)) docRef.activeElement = docRef.body;
+    },
     get firstChild() { return this.children[0] || null; },
     setAttribute(k, v) { this.attrs[k] = String(v); },
     getAttribute(k) { return this.attrs[k]; },
     addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
     click() { (this.listeners.click || []).forEach(fn => fn()); },
     dispatch(ev) { (this.listeners[ev] || []).forEach(fn => fn()); },
-    focus() {}, select() {},
+    focus() { if (docRef) docRef.activeElement = this; }, select() {},
     getBoundingClientRect() { return { width: 800, height: 600 }; }
   };
 }
@@ -3126,7 +3136,7 @@ const win = {
   requestAnimationFrame(fn) { fn(); return 1; }
 };
 const doc = {
-  documentElement: mkEl('HTML'), body: mkEl('BODY'), hidden: false, visibilityState: 'visible',
+  documentElement: mkEl('HTML'), body: mkEl('BODY'), activeElement: null, hidden: false, visibilityState: 'visible',
   getElementById(id) { return byId[id] || null; },
   createElement(tag) { return mkEl(tag); },
   createElementNS(ns, tag) { return mkEl(tag); },
@@ -3180,8 +3190,9 @@ const textOf = n => !n ? '' : (n.textContent || '') + ' ' + (n.children || []).m
       unified: {
         requested_window: {}, effective_window: {},
         sources: [
-          { index: 0, harness: 'agy', source_id: '1111111111111111', display_label: 'Antigravity (Work)', is_own: true, available: true, totals: { total_tokens: 1000, sessions: 2, cost_usd: 0.05, unpriced_calls: 0 } },
-          { index: 1, harness: 'claude', source_id: '2222222222222222', display_label: 'Claude Code', is_own: false, available: true, stale: true, evictable_stale: true, verified_at: '2026-12-01T10:00:00Z', age_seconds: 900000, totals: { total_tokens: 4000, sessions: 5, cost_usd: 0.25, unpriced_calls: 0 } }
+          { index: 0, harness: 'agy', source_id: '1111111111111111', display_label: 'Antigravity (Work)', is_own: true, available: true, totals: { total_tokens: 1000, calls: 3, sessions: 2, cost_usd: 0.05, unpriced_calls: 0 }, activity: { active_days: 1, current_streak_days: 1, longest_streak_days: 1, peak_day: { date: '2026-12-20', tokens: 1000 } } },
+          { index: 1, harness: 'claude', source_id: '2222222222222222', display_label: 'Claude Code', is_own: false, available: true, stale: true, evictable_stale: true, verified_at: '2026-12-01T10:00:00Z', age_seconds: 900000, totals: { total_tokens: 4000, calls: 7, sessions: 5, cost_usd: 0.25, unpriced_calls: 0 }, activity: { active_days: 2, current_streak_days: 1, longest_streak_days: 2, peak_day: { date: '2026-12-20', tokens: 4000 } } },
+          { index: 2, harness: 'codex', source_id: '', display_label: 'Codex', is_own: false, available: false, reason: 'missing', totals: null, activity: null }
         ],
         coverage: { active_sources: 2, multi_profile: true },
         combined_totals: { total_tokens: 5000, calls: 10, sessions: 7, cost_usd: 0.30, unpriced_calls: 0 },
@@ -3205,6 +3216,84 @@ const textOf = n => !n ? '' : (n.textContent || '') + ' ' + (n.children || []).m
   assert(heatCells[0].attrs.title.includes('Claude Code 4.0k'), heatCells[0].attrs.title);
   assert(heatCells[0].attrs.title.includes('$0.300+'), heatCells[0].attrs.title);
   assert(!heatCells[0].attrs.title.includes('session'), '1h unified slot must omit sessions: ' + heatCells[0].attrs.title);
+
+  // 3b. Clicking a source row highlights it and filters top KPIs + heatmap; clicking another switches; clicking again reverts.
+  const srcRows0 = findAll(byId.content, n => String(n.className || '').includes('source-row'));
+  assert.strictEqual(srcRows0.length, 3);
+  assert(String(srcRows0[0].className).includes('is-selectable'));
+  assert(String(srcRows0[1].className).includes('is-selectable'));
+  assert(!String(srcRows0[2].className).includes('is-selectable'), 'missing row must not be selectable');
+  srcRows0[0].click();
+  await flush();
+  const srcRowsA = findAll(byId.content, n => String(n.className || '').includes('source-row'));
+  assert(String(srcRowsA[0].className).includes('is-selected') && srcRowsA[0].attrs['aria-pressed'] === 'true');
+  assert(!String(srcRowsA[1].className).includes('is-selected') && srcRowsA[1].attrs['aria-pressed'] === 'false');
+  const kpiValsA = findAll(byId.content, n => n.className === 'kpi-value').map(n => textOf(n).trim());
+  assert.deepStrictEqual(kpiValsA, ['1.0k', '$0.050', '2', '1d']);
+  const heatCellsA = findAll(byId.content, n => String(n.className || '').includes('heat-cell') && n.attrs.title && n.attrs.title.includes('1.0k'));
+  assert.strictEqual(heatCellsA.length, 1, 'filtered heatmap cell must show 1.0k for Antigravity (Work)');
+  assert(!heatCellsA[0].attrs.title.includes('Claude Code'), 'filtered tooltip must not include other sources');
+  assert(textOf(byId.content).includes('— Antigravity (Work)'));
+  // Click second source row -> switches highlight, KPIs, and heatmap.
+  srcRowsA[1].click();
+  await flush();
+  const srcRowsB = findAll(byId.content, n => String(n.className || '').includes('source-row'));
+  assert(!String(srcRowsB[0].className).includes('is-selected'));
+  assert(String(srcRowsB[1].className).includes('is-selected') && srcRowsB[1].attrs['aria-pressed'] === 'true');
+  const kpiValsB = findAll(byId.content, n => n.className === 'kpi-value').map(n => textOf(n).trim());
+  assert.deepStrictEqual(kpiValsB, ['4.0k', '$0.250', '5', '2d']);
+  const heatCellsB = findAll(byId.content, n => String(n.className || '').includes('heat-cell') && n.attrs.title && n.attrs.title.includes('4.0k'));
+  assert.strictEqual(heatCellsB.length, 1, 'filtered heatmap cell must show 4.0k for Claude Code');
+  // Click second source row again -> un-highlights and reverts to combined totals.
+  srcRowsB[1].click();
+  await flush();
+  const srcRowsC = findAll(byId.content, n => String(n.className || '').includes('source-row'));
+  assert(!String(srcRowsC[0].className).includes('is-selected') && !String(srcRowsC[1].className).includes('is-selected'));
+  const kpiValsC = findAll(byId.content, n => n.className === 'kpi-value').map(n => textOf(n).trim());
+  assert.deepStrictEqual(kpiValsC, ['5.0k', '$0.300', '7', '3d']);
+  const heatCellsC = findAll(byId.content, n => String(n.className || '').includes('heat-cell') && n.attrs.title && n.attrs.title.includes('5.0k'));
+  assert.strictEqual(heatCellsC.length, 1, 'reverted heatmap cell must show combined 5.0k');
+
+  docRef = doc;
+  doc.activeElement = doc.body;
+  // Enter/Space on a control nested in a row belong to that control; on the row itself they toggle the filter and restore focus.
+  const pressKey = (row, target, key) => {
+    let prevented = false;
+    (row.listeners.keydown || []).forEach(fn => fn({ key, target, currentTarget: row, preventDefault() { prevented = true; } }));
+    return prevented;
+  };
+  const srcRowsNow = () => findAll(byId.content, n => String(n.className || '').split(' ').includes('source-row'));
+  const selectedNow = () => srcRowsNow().map(r => String(r.className).includes('is-selected')).slice(0, 2);
+  for (const key of ['Enter', ' ']) {
+    assert.strictEqual(pressKey(srcRowsNow()[1], findAll(srcRowsNow()[1], n => n.textContent === 'Remove stale')[0], key), false, 'nested control must keep its own key handling');
+    assert.deepStrictEqual(selectedNow(), [false, false]);
+    srcRowsNow()[1].focus();
+    assert.strictEqual(pressKey(doc.activeElement, doc.activeElement, key), true);
+    assert.deepStrictEqual(selectedNow(), [false, true]);
+    assert.strictEqual(doc.activeElement, srcRowsNow()[1], 'focus must remain on replacement source row after ' + JSON.stringify(key));
+    assert.strictEqual(doc.activeElement.attrs['aria-pressed'], 'true');
+    assert.strictEqual(pressKey(doc.activeElement, doc.activeElement, key), true);
+    assert.deepStrictEqual(selectedNow(), [false, false]);
+    assert.strictEqual(doc.activeElement, srcRowsNow()[1], 'focus must remain on source row after second ' + JSON.stringify(key));
+    assert.strictEqual(doc.activeElement.attrs['aria-pressed'], 'false');
+  }
+
+  // A filtered week is partial only for a window edge or the selected source's own archive cutoff.
+  const wkReport = win.__TOKEN_USAGE_APP__.getState().lastLeaderboardReport;
+  wkReport.window = { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-20T12:00:00Z' };
+  wkReport.unified.sources[1].archived_before = '2026-12-10';
+  wkReport.unified.weekly_series = [
+    { week: '2026-W49', start_date: '2026-11-30', end_date: '2026-12-06', tokens: 100, partial: true, edge_partial: false, by_source: { '0': 100 } },
+    { week: '2026-W50', start_date: '2026-12-07', end_date: '2026-12-13', tokens: 300, partial: true, edge_partial: false, by_source: { '0': 100, '1': 200 } },
+    { week: '2026-W51', start_date: '2026-12-14', end_date: '2026-12-20', tokens: 200, partial: true, edge_partial: true, by_source: { '1': 200 } }
+  ];
+  const partialWeeks = () => findAll(byId.content, n => String(n.className || '').split(' ').includes('weekly-row')).map(r => textOf(r).includes('*'));
+  srcRowsNow()[0].click();
+  assert.deepStrictEqual(partialWeeks(), [false, false, true]);
+  srcRowsNow()[1].click();
+  assert.deepStrictEqual(partialWeeks(), [true, true, true]);
+  srcRowsNow()[1].click();
+  assert.deepStrictEqual(partialWeeks(), [true, true, true]);
 
   // 4. Refused security update shows 1-click Copy command box; confirmed disable hides Unified and rejects late unified payloads.
   byId['settings-btn'].click();

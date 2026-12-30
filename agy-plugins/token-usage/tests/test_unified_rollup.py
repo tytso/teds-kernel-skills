@@ -1078,6 +1078,38 @@ class TestCombineLabelsWindowsAndSeries(unittest.TestCase):
         self.assertEqual(len(day_jan4["by_source"]), 3)
         self.assertTrue(all(k.isdigit() and v > 0 for k, v in day_jan4["by_source"].items()))
 
+        # Per-source activity summaries reflect each source's own active days, UTC streaks, and peak day.
+        by_sid_multi = {s["source_id"]: s for s in comb_multi["sources"] if s["source_id"]}
+        self.assertEqual(
+            by_sid_multi["1111111111111111"]["activity"],
+            {
+                "active_days": 2,
+                "current_streak_days": 0,
+                "longest_streak_days": 2,
+                "peak_day": {"date": "2027-01-01", "tokens": 2000},
+            },
+        )
+        self.assertEqual(
+            by_sid_multi["aaaa111111111111"]["activity"],
+            {
+                "active_days": 0,
+                "current_streak_days": 0,
+                "longest_streak_days": 0,
+                "peak_day": None,
+            },
+        )
+        self.assertEqual(
+            by_sid_multi["bbbb222222222222"]["activity"],
+            {
+                "active_days": 1,
+                "current_streak_days": 1,
+                "longest_streak_days": 1,
+                "peak_day": {"date": "2027-01-04", "tokens": 500},
+            },
+        )
+        missing_row = next(s for s in comb_single["sources"] if s["reason"] == "missing")
+        self.assertIsNone(missing_row["activity"])
+
     def test_granularities_staleness_and_effective_window(self) -> None:
         now = datetime(2026, 12, 20, 12, 7, 30, tzinfo=timezone.utc)
         since_24h = now - timedelta(hours=24)
@@ -1124,6 +1156,40 @@ class TestCombineLabelsWindowsAndSeries(unittest.TestCase):
         self.assertEqual(len(comb_30d["activity"]["bucket_series"]), 1)
         self.assertEqual(comb_30d["activity"]["bucket_series"][0]["start"], "2026-12-20T11:00:00Z")
         self.assertNotIn("sessions", comb_30d["activity"]["bucket_series"][0])
+
+    def test_weekly_edge_partial_excludes_archive_cutoffs(self) -> None:
+        now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        s_own = ur.build_live_source(
+            harness="agy", source_id="1111111111111111", plugin_version="1.6.0",
+            rows=[("2026-12-08T10:00", "a1", 500, 100, 1, 1, 0.02), ("2026-12-29T10:00", "a2", 500, 100, 1, 1, 0.02)],
+            granularity="1d", now=now,
+        )
+        s_peer = ur.build_live_source(
+            harness="claude", source_id="2222222222222222", plugin_version="1.5.0",
+            rows=[("2026-12-16T10:00", "c1", 200, 40, 1, 1, 0.01)], granularity="1d", now=now,
+            archive={
+                "archived_before": "2026-12-15", "archived_total_tokens": 900, "archived_output_tokens": 90,
+                "archived_calls": 9, "archived_priced_calls": 9, "archived_sessions": 3, "archived_cost_usd": 0.9,
+            },
+        )
+        s_peer["is_own"] = False
+
+        def flags(**kwargs: Any) -> List[Tuple[str, bool, bool]]:
+            comb = ur.combine([s_own, s_peer], until_dt=now, granularity="1d", now=now, **kwargs)
+            return [(w["start_date"], w["partial"], w["edge_partial"]) for w in comb["weekly_series"]]
+
+        self.assertEqual(
+            flags(since_dt=None, window_mode="all"),
+            [
+                ("2026-12-07", True, False),
+                ("2026-12-14", True, False),
+                ("2026-12-21", False, False),
+                ("2026-12-28", True, True),
+            ],
+        )
+        # A window that starts mid-week makes its first week an edge week too.
+        since = datetime(2026, 12, 9, tzinfo=timezone.utc)
+        self.assertEqual(flags(since_dt=since, window_mode="hours")[0], ("2026-12-07", True, True))
 
     def test_windows_locking_and_replace_delete_retries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

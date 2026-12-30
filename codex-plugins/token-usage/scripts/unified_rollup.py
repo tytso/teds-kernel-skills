@@ -3544,6 +3544,54 @@ def _finalize_totals(
     }
 
 
+def _compute_streaks(parsed_dates: Sequence[date], today_utc: date) -> Tuple[int, int]:
+    """Return (current_streak_days, longest_streak_days) for sorted UTC dates."""
+    longest_streak = 0
+    run = 0
+    prev_d: Optional[date] = None
+    for d_obj in parsed_dates:
+        if prev_d is not None and (d_obj - prev_d).days == 1:
+            run += 1
+        else:
+            run = 1
+        if run > longest_streak:
+            longest_streak = run
+        prev_d = d_obj
+
+    date_set = set(parsed_dates)
+    current_streak = 0
+    cursor = today_utc if today_utc in date_set else (today_utc - timedelta(days=1))
+    while cursor in date_set:
+        current_streak += 1
+        cursor -= timedelta(days=1)
+    return current_streak, longest_streak
+
+
+def _compute_source_activity_summary(
+    daily_map: Mapping[str, Any],
+    until_date: date,
+) -> Dict[str, Any]:
+    """Build per-source active_days, UTC streaks, and peak_day for UI filtering."""
+    parsed_dates: List[date] = []
+    peak_day: Optional[Dict[str, Any]] = None
+    for dstr in sorted(daily_map.keys()):
+        d_obj = _parse_date_utc(dstr)
+        if d_obj is None:
+            continue
+        parsed_dates.append(d_obj)
+        vals = daily_map[dstr]
+        tok = int(vals[0])
+        if peak_day is None or (tok, dstr) > (peak_day["tokens"], peak_day["date"]):
+            peak_day = {"date": dstr, "tokens": tok}
+    current_streak, longest_streak = _compute_streaks(parsed_dates, until_date)
+    return {
+        "active_days": len(parsed_dates),
+        "current_streak_days": current_streak,
+        "longest_streak_days": longest_streak,
+        "peak_day": peak_day,
+    }
+
+
 def _compute_weekly_series(
     daily_combined: Mapping[str, Dict[str, Any]],
     *,
@@ -3634,6 +3682,9 @@ def _compute_weekly_series(
             )
             if until_utc < next_mon:
                 partial = True
+        # Kept apart from archive clipping so the UI can work out "partial" for
+        # one source without inheriting another source's archive cutoff.
+        edge_partial = partial
         for ab_d in archived_before_dates:
             if cur < ab_d:
                 partial = True
@@ -3650,6 +3701,7 @@ def _compute_weekly_series(
             "cost_usd": round(wb["cost_usd"], 6) if (wb and wb["priced_calls"] > 0) else None,
             "active_days": wb["active_days"] if wb else 0,
             "partial": partial,
+            "edge_partial": edge_partial,
         }
         if active_sources > 1 and wb:
             sparse = {k: v for k, v in wb["by_source"].items() if v > 0}
@@ -3810,6 +3862,7 @@ def combine(
                         evictable_stale = True
 
         src_totals: Optional[Dict[str, Any]] = None
+        src_activity: Optional[Dict[str, Any]] = None
         if available:
             at = s.get("active_totals") or {}
             s_tt = int(at.get("total_tokens", 0))
@@ -3828,6 +3881,7 @@ def combine(
                 s_cost += float(archive.get("archived_cost_usd", 0.0))
 
             src_totals = _finalize_totals(s_tt, s_ot, s_cl, s_pc, s_sess, s_cost)
+            src_activity = _compute_source_activity_summary(s.get("daily") or {}, until_utc.date())
             comb_tt += s_tt
             comb_ot += s_ot
             comb_cl += s_cl
@@ -3944,6 +3998,7 @@ def combine(
                 "archived_before": ab_str,
                 "clipped_at_archived_before": clipped,
                 "totals": src_totals,
+                "activity": src_activity,
             }
         )
 
@@ -3975,25 +4030,7 @@ def combine(
         if peak_day is None or (entry["tokens"], entry["date"]) > (peak_day["tokens"], peak_day["date"]):
             peak_day = entry
 
-    longest_streak = 0
-    run = 0
-    prev_d: Optional[date] = None
-    for d_obj in parsed_dates:
-        if prev_d is not None and (d_obj - prev_d).days == 1:
-            run += 1
-        else:
-            run = 1
-        if run > longest_streak:
-            longest_streak = run
-        prev_d = d_obj
-
-    date_set = set(parsed_dates)
-    today_utc = until_utc.date()
-    current_streak = 0
-    cursor = today_utc if today_utc in date_set else (today_utc - timedelta(days=1))
-    while cursor in date_set:
-        current_streak += 1
-        cursor -= timedelta(days=1)
+    current_streak, longest_streak = _compute_streaks(parsed_dates, until_utc.date())
 
     # Build bucket_series according to granularity.
     bucket_series: List[Dict[str, Any]] = []
