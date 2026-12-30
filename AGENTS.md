@@ -20,6 +20,12 @@ mirror with `git subtree split` on every push to `main`. Keep instructions
 like these at the repository root: anything inside a variant directory ends
 up in that mirror, where the other variants don't exist.
 
+Read [common-plugins/harness-differences.md](common-plugins/harness-differences.md)
+before changing profile resolution, transcripts, history indexes, status lines,
+or UI surfaces: it documents where the three harnesses differ so a design that
+fits one isn't copied to another where it makes no sense. Keep it up to date
+when harness-specific behavior changes.
+
 ### Change all three variants together
 
 - Treat the three variants as one product. A change to one variant goes in
