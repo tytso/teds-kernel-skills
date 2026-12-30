@@ -8,7 +8,7 @@
 # Read-only by default; pass --apply to write the systemd environment.d file
 # (Linux) or run launchctl setenv (macOS).
 #
-# Usage: scripts/sync-rollup-env.sh [--dir ABS_PATH] [--apply] [--target auto|systemd|launchd|shell] [--env-dir DIR]
+# Usage: common-plugins/scripts/sync-rollup-env.sh [--dir ABS_PATH] [--apply] [--target auto|systemd|launchd|shell] [--env-dir DIR]
 
 set -euo pipefail
 
@@ -19,7 +19,7 @@ env_dir_override=""
 
 usage() {
     cat <<'EOF'
-Usage: scripts/sync-rollup-env.sh [OPTIONS]
+Usage: common-plugins/scripts/sync-rollup-env.sh [OPTIONS]
 
 Print (default, read-only) or apply a TOKEN_USAGE_ROLLUP_DIR setting for GUI
 desktop apps and shells so all token-usage variants share one rollup directory.

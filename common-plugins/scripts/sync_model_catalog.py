@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
-"""Compile model-catalog/canonical_models.json + overlays/*.json into per-plugin
+"""Compile common-plugins/model-catalog/canonical_models.json + overlays/*.json into per-plugin
 scripts/model_catalog.json files (schemaVersion 2).
 
 Usage:
-  python3 scripts/sync_model_catalog.py          # write all plugin catalogs
-  python3 scripts/sync_model_catalog.py --check  # exit 1 if any plugin catalog is out of sync
+  python3 common-plugins/scripts/sync_model_catalog.py          # write all plugin catalogs
+  python3 common-plugins/scripts/sync_model_catalog.py --check  # exit 1 if any plugin catalog is out of sync
 """
 
 from __future__ import annotations
@@ -18,8 +18,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-CATALOG_DIR = REPO_ROOT / "model-catalog"
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+CATALOG_DIR = REPO_ROOT / "common-plugins" / "model-catalog"
 CANONICAL_PATH = CATALOG_DIR / "canonical_models.json"
 OVERLAYS_DIR = CATALOG_DIR / "overlays"
 
@@ -220,7 +220,7 @@ def sync_all(check_only: bool = False) -> int:
 
     if check_only and out_of_sync:
         print(
-            "\nRun `python3 scripts/sync_model_catalog.py` to regenerate plugin catalogs.",
+            "\nRun `python3 common-plugins/scripts/sync_model_catalog.py` to regenerate plugin catalogs.",
             file=sys.stderr,
         )
         return 1

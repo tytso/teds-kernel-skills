@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
-"""Update model-catalog/canonical_models.json from authoritative & structured feeds.
+"""Update common-plugins/model-catalog/canonical_models.json from authoritative & structured feeds.
 
 Sources (in priority order):
   1. Official vendor Models APIs (context limits only, when API keys are set):
@@ -14,7 +14,7 @@ Sources (in priority order):
   3. LiteLLM cost map (secondary cross-check + fallback for tiered/legacy models):
      - https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json
 
-Curated overlays in model-catalog/overlays/*.json are NEVER overwritten.
+Curated overlays in common-plugins/model-catalog/overlays/*.json are NEVER overwritten.
 Any discrepancy between models.dev and LiteLLM, or any upstream change affecting
 a model that has a curated overlay, is highlighted in the generated Markdown report
 for human PR review against official vendor pricing docs.
@@ -33,8 +33,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-CATALOG_DIR = REPO_ROOT / "model-catalog"
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+CATALOG_DIR = REPO_ROOT / "common-plugins" / "model-catalog"
 CANONICAL_PATH = CATALOG_DIR / "canonical_models.json"
 OVERLAYS_DIR = CATALOG_DIR / "overlays"
 

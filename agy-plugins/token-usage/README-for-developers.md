@@ -365,8 +365,8 @@ ignored fail-closed with a warning.
   busy.
 - **Sharing `TOKEN_USAGE_ROLLUP_DIR` with desktop apps**: Run
   `scripts/token_usage_admin.py print-rollup-env` (or the monorepo helper
-  `scripts/sync-rollup-env.sh` — read-only by default, `--apply` for systemd
-  `environment.d` / macOS `launchctl`).
+  `common-plugins/scripts/sync-rollup-env.sh` — read-only by default,
+  `--apply` for systemd `environment.d` / macOS `launchctl`).
 - **Multi-host sync (`rsync` rules)**: When syncing rollup files into a
   `remotes/` directory on another host, exclude `.host_id`, `.*.lock`,
   `.*.tmp*`, `archive/`, and `remotes/`, and **never use `--inplace`** (so

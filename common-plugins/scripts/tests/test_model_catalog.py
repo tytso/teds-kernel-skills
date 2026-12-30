@@ -12,8 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-SCRIPTS_DIR = REPO_ROOT / "scripts"
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+SCRIPTS_DIR = REPO_ROOT / "common-plugins" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -215,7 +215,7 @@ class TestCrossPluginModelCatalog(unittest.TestCase):
 
     def test_antigravity_placeholders_and_phases_integrity(self) -> None:
         overlay = json.loads(
-            (REPO_ROOT / "model-catalog/overlays/antigravity.json").read_text(encoding="utf-8")
+            (REPO_ROOT / "common-plugins/model-catalog/overlays/antigravity.json").read_text(encoding="utf-8")
         )
         cat = self.agy.load_pricing_catalog()
 

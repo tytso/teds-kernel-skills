@@ -364,10 +364,10 @@ leaderboard in memory.
   `TOKEN_USAGE_MODEL_CATALOG`, and `TOKEN_USAGE_PRICING_FILE` (explicitly
   excluding `TOKEN_USAGE_APP_HTML`). Use
   `scripts/token_usage_admin.py print-rollup-env` (or monorepo
-  `scripts/sync-rollup-env.sh`, read-only by default, `--apply` for systemd
-  `environment.d` / macOS `launchctl`). When syncing rollups across hosts via
-  `rsync`, exclude `.host_id`, `.*.lock`, `.*.tmp*`, `archive/`, and `remotes/`,
-  and **never pass `--inplace`**.
+  `common-plugins/scripts/sync-rollup-env.sh`, read-only by default, `--apply`
+  for systemd `environment.d` / macOS `launchctl`). When syncing rollups across
+  hosts via `rsync`, exclude `.host_id`, `.*.lock`, `.*.tmp*`, `archive/`, and
+  `remotes/`, and **never pass `--inplace`**.
 
 ## Environment Variables & Overrides
 

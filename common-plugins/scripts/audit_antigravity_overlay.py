@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
-"""Audit model-catalog/overlays/antigravity.json for staleness, drift, and coverage gaps.
+"""Audit common-plugins/model-catalog/overlays/antigravity.json for staleness, drift, and coverage gaps.
 
 Checks performed:
   1. Placeholder integrity: every placeholders.<id>.modelId resolves to a priced model
@@ -23,9 +23,9 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-CANONICAL_PATH = REPO_ROOT / "model-catalog" / "canonical_models.json"
-AGY_OVERLAY_PATH = REPO_ROOT / "model-catalog" / "overlays" / "antigravity.json"
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+CANONICAL_PATH = REPO_ROOT / "common-plugins" / "model-catalog" / "canonical_models.json"
+AGY_OVERLAY_PATH = REPO_ROOT / "common-plugins" / "model-catalog" / "overlays" / "antigravity.json"
 AGY_TOKEN_USAGE_PATH = REPO_ROOT / "agy-plugins" / "token-usage" / "scripts" / "token_usage.py"
 DEFAULT_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 
@@ -137,7 +137,7 @@ def scan_local_transcripts(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Audit model-catalog/overlays/antigravity.json.")
+    parser = argparse.ArgumentParser(description="Audit common-plugins/model-catalog/overlays/antigravity.json.")
     parser.add_argument(
         "--brain-dir",
         type=Path,

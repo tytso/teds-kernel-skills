@@ -41,12 +41,12 @@ jobs:
           if [ "${{ inputs.add_new }}" = "true" ]; then
             EXTRA_ARGS="--add-new"
           fi
-          python3 scripts/update_model_catalog.py --sync --report-file /tmp/catalog-update-report.md $EXTRA_ARGS
+          python3 common-plugins/scripts/update_model_catalog.py --sync --report-file /tmp/catalog-update-report.md $EXTRA_ARGS
 
       - name: Verify sync and run plugin test suites
         run: |
-          python3 scripts/sync_model_catalog.py --check
-          python3 -m unittest discover -s scripts/tests
+          python3 common-plugins/scripts/sync_model_catalog.py --check
+          python3 -m unittest discover -s common-plugins/scripts/tests
           python3 -m unittest discover -s agy-plugins/token-usage/tests
           python3 -m unittest discover -s claude-plugins/token-usage/tests
           if [ -d codex-plugins/token-usage/tests ]; then

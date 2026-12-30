@@ -10,7 +10,7 @@
 # TOKEN_USAGE_REQUIRE_NODE=1 so that tests which honor it fail instead of
 # skipping.
 #
-# Usage: scripts/run_all_tests.sh [--allow-missing-node]
+# Usage: common-plugins/scripts/run_all_tests.sh [--allow-missing-node]
 
 set -u
 
@@ -29,7 +29,7 @@ for arg in "$@"; do
     esac
 done
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root" || exit 1
 
 variants="agy-plugins/token-usage claude-plugins/token-usage codex-plugins/token-usage"
@@ -164,8 +164,8 @@ run_isolated_py() {
         "$@"
 }
 
-run_step "model catalog sync check" run_isolated_py python3 scripts/sync_model_catalog.py --check
-run_step "repository script tests" run_isolated_py python3 -m unittest discover -v -s scripts/tests
+run_step "model catalog sync check" run_isolated_py python3 common-plugins/scripts/sync_model_catalog.py --check
+run_step "repository script tests" run_isolated_py python3 -m unittest discover -v -s common-plugins/scripts/tests
 
 for v in $variants; do
     run_step "$v tests" run_isolated_py sh -c "cd '$v' && python3 -m unittest discover -v -s tests"

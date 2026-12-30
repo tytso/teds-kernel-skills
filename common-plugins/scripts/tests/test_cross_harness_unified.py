@@ -17,11 +17,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 AGY_ROOT = REPO_ROOT / "agy-plugins" / "token-usage"
 CLAUDE_ROOT = REPO_ROOT / "claude-plugins" / "token-usage"
 CODEX_ROOT = REPO_ROOT / "codex-plugins" / "token-usage"
-SYNC_ENV_SCRIPT = REPO_ROOT / "scripts" / "sync-rollup-env.sh"
+SYNC_ENV_SCRIPT = REPO_ROOT / "common-plugins" / "scripts" / "sync-rollup-env.sh"
 
 
 def _iso_utc(dt: datetime) -> str:
@@ -441,7 +441,7 @@ class TestCrossHarnessUnified9Pairs(unittest.TestCase):
 
 
 class TestSyncRollupEnvScript(unittest.TestCase):
-    """Hardening tests for scripts/sync-rollup-env.sh."""
+    """Hardening tests for common-plugins/scripts/sync-rollup-env.sh."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -551,7 +551,7 @@ class TestClaudeUninstallScript(unittest.TestCase):
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }
             r = subprocess.run(
-                ["bash", str(REPO_ROOT / "scripts" / "install-claude-token-usage.sh"), "uninstall"],
+                ["bash", str(REPO_ROOT / "common-plugins" / "scripts" / "install-claude-token-usage.sh"), "uninstall"],
                 env=env, capture_output=True, text=True, timeout=20, check=False,
             )
             self.assertEqual(r.returncode, 0, r.stderr)

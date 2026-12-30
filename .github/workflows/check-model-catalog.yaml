@@ -5,8 +5,8 @@ name: Check Model Catalog & Plugin Tests
 on:
   pull_request:
     paths:
-      - 'model-catalog/**'
-      - 'scripts/*model_catalog*.py'
+      - 'common-plugins/model-catalog/**'
+      - 'common-plugins/scripts/*model_catalog*.py'
       - 'agy-plugins/token-usage/**'
       - 'claude-plugins/token-usage/**'
       - 'codex-plugins/token-usage/**'
@@ -15,8 +15,8 @@ on:
     branches:
       - main
     paths:
-      - 'model-catalog/**'
-      - 'scripts/*model_catalog*.py'
+      - 'common-plugins/model-catalog/**'
+      - 'common-plugins/scripts/*model_catalog*.py'
       - 'agy-plugins/token-usage/**'
       - 'claude-plugins/token-usage/**'
       - 'codex-plugins/token-usage/**'
@@ -34,10 +34,10 @@ jobs:
           python-version: '3.12'
 
       - name: Verify plugin model_catalog.json files are in sync
-        run: python3 scripts/sync_model_catalog.py --check
+        run: python3 common-plugins/scripts/sync_model_catalog.py --check
 
       - name: Run catalog tooling tests
-        run: python3 -m unittest discover -s scripts/tests -v
+        run: python3 -m unittest discover -s common-plugins/scripts/tests -v
 
       - name: Run Antigravity token-usage tests
         run: python3 -m unittest discover -s agy-plugins/token-usage/tests -v

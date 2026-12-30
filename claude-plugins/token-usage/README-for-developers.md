@@ -487,10 +487,10 @@ The directory is created with mode `0700` and the database with mode `0600`.
   is busy.
 - **Sharing `TOKEN_USAGE_ROLLUP_DIR` & V2 `rsync` rules**: Use
   `scripts/token_usage_admin.py print-rollup-env` (or monorepo
-  `scripts/sync-rollup-env.sh`, read-only by default, `--apply` for systemd
-  `environment.d` / macOS `launchctl`). When syncing rollups across hosts via
-  `rsync`, exclude `.host_id`, `.*.lock`, `.*.tmp*`, `archive/`, and `remotes/`,
-  and **never pass `--inplace`**.
+  `common-plugins/scripts/sync-rollup-env.sh`, read-only by default, `--apply`
+  for systemd `environment.d` / macOS `launchctl`). When syncing rollups across
+  hosts via `rsync`, exclude `.host_id`, `.*.lock`, `.*.tmp*`, `archive/`, and
+  `remotes/`, and **never pass `--inplace`**.
 
 ## Environment Variables & Overrides
 
