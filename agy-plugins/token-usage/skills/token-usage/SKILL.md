@@ -73,6 +73,9 @@ the **Artifacts** side pane.
      or token rankings, or combined usage across harnesses/profiles) —
      Call `get_token_usage_leaderboard`, passing:
      - `window`: `"all"` (default), `"30d"`, `"7d"`, `"24h"`, `"5h"`, or `"weekly"`
+     - `quota_bucket`: optional harness quota bucket ID (e.g. `"gemini-5h"`,
+       `"gemini-weekly"`, `"3p-5h"`, `"3p-weekly"`) to filter conversations and
+       usage to that rolling bucket (`scope="harness"` only)
      - `scope`: `"harness"` (default) for this Antigravity profile only, or
        `"unified"` **only** when the user explicitly asks for unified /
        cross-harness / cross-profile totals across opted-in agents (Antigravity,

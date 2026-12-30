@@ -21,7 +21,7 @@ import stat
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 QUOTA_SOURCE = "Codex rollout rate_limits"
 
@@ -1059,12 +1059,14 @@ def resolve_time_window(
             )
 
     hours = max(0.0, (until_dt - since_dt).total_seconds() / 3600.0)
+    max_hours = round(duration.total_seconds() / 3600.0, 2)
     return (
         {
             "spec": parsed["spec"],
             "mode": mode,
             "label": label,
             "hours": round(hours, 2),
+            "max_hours": max_hours,
             "since": _format_utc_iso(since_dt),
             "until": _format_utc_iso(until_dt),
             "reset_time": reset_time,
@@ -1074,6 +1076,299 @@ def resolve_time_window(
         since_dt,
         until_dt,
     )
+
+
+_BUCKET_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _slugify_bucket_part(text: str) -> str:
+    slug = _BUCKET_SLUG_RE.sub("-", (text or "").strip().lower()).strip("-")
+    return slug or "bucket"
+
+
+def _bucket_duration(bucket: Mapping[str, Any]) -> Optional[timedelta]:
+    raw_mins = bucket.get("window_minutes")
+    if isinstance(raw_mins, (int, float)) and not isinstance(raw_mins, bool) and raw_mins > 0:
+        return timedelta(minutes=float(raw_mins))
+    win = str(bucket.get("window") or "").strip().lower()
+    dur = BUCKET_DURATIONS.get(win)
+    if dur is not None:
+        return dur
+    raw_hours = bucket.get("max_hours")
+    if isinstance(raw_hours, (int, float)) and not isinstance(raw_hours, bool) and raw_hours > 0:
+        return timedelta(hours=float(raw_hours))
+    return None
+
+
+def _bucket_max_hours(bucket: Mapping[str, Any]) -> Optional[float]:
+    dur = _bucket_duration(bucket)
+    if dur is not None and dur.total_seconds() > 0:
+        return round(dur.total_seconds() / 3600.0, 2)
+    return None
+
+
+def _short_quota_group_label(group_name: str) -> str:
+    cleaned = re.sub(r"\s+models?$", "", (group_name or "").strip(), flags=re.IGNORECASE).strip()
+    return cleaned or "Codex"
+
+
+def _short_quota_window_label(bucket: Mapping[str, Any]) -> str:
+    win = str(bucket.get("window") or "").strip().lower()
+    if win == "5h":
+        return "5h"
+    if win == "weekly":
+        return "Weekly"
+    return str(bucket.get("window_label") or bucket.get("name") or win or "Quota").strip()
+
+
+def extract_quota_buckets(quota_data: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Return normalized selectable rolling usage buckets from a quota payload."""
+    if not isinstance(quota_data, Mapping) or not quota_data.get("available"):
+        return []
+    groups = [g for g in (quota_data.get("groups") or []) if isinstance(g, Mapping)]
+    multi_group = len(groups) > 1
+    out: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+
+    for group in groups:
+        group_name = str(group.get("name") or "Codex").strip() or "Codex"
+        short_group = _short_quota_group_label(group_name)
+        for bucket in group.get("buckets") or []:
+            if not isinstance(bucket, Mapping):
+                continue
+            max_hours = _bucket_max_hours(bucket)
+            if max_hours is None or max_hours <= 0:
+                continue
+            win = str(bucket.get("window") or "other").strip().lower() or "other"
+            win_label = str(bucket.get("window_label") or _window_label(win, str(bucket.get("name") or ""))).strip()
+            raw_id = bucket.get("id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                base_id = raw_id.strip()
+            else:
+                base_id = f"{_slugify_bucket_part(group_name)}-{_slugify_bucket_part(win if win != 'other' else win_label)}"
+            bid = base_id
+            suffix = 2
+            while bid.lower() in seen_ids:
+                bid = f"{base_id}-{suffix}"
+                suffix += 1
+            seen_ids.add(bid.lower())
+
+            short_win = _short_quota_window_label(bucket)
+            pill_label = f"{short_group} {short_win}" if multi_group else short_win
+            raw_rem = bucket.get("remaining_percent")
+            rem_pct = float(raw_rem) if isinstance(raw_rem, (int, float)) and not isinstance(raw_rem, bool) else None
+            raw_used = bucket.get("used_percent")
+            used_pct = float(raw_used) if isinstance(raw_used, (int, float)) and not isinstance(raw_used, bool) else None
+
+            raw_mins = bucket.get("window_minutes")
+            win_mins = (
+                raw_mins
+                if isinstance(raw_mins, (int, float)) and not isinstance(raw_mins, bool) and raw_mins > 0
+                else None
+            )
+            out.append(
+                {
+                    "id": bid,
+                    "label": pill_label,
+                    "group": group_name,
+                    "window": win,
+                    "window_label": win_label,
+                    "window_minutes": win_mins,
+                    "max_hours": max_hours,
+                    "remaining_percent": rem_pct,
+                    "used_percent": used_pct,
+                    "reset_time": bucket.get("reset_time"),
+                    "last_reset_time": bucket.get("last_reset_time"),
+                    "resets_in": bucket.get("resets_in"),
+                }
+            )
+    return out
+
+
+def _codex_specific_model_filter(group_raw: str) -> Optional[Callable[[str], bool]]:
+    """Return a predicate for a model-specific Codex limit group, or None if unrecognised."""
+    group = (group_raw or "").strip().lower()
+    norm_group = re.sub(r"[^a-z0-9.]+", "-", group).strip("-")
+    if not norm_group or norm_group == "codex":
+        return None
+    if not (
+        norm_group.startswith(("gpt-", "o1-", "o3-", "o4-"))
+        or "spark" in norm_group
+    ):
+        return None
+
+    def _matches(model_name: str) -> bool:
+        norm_model = re.sub(r"[^a-z0-9.]+", "-", str(model_name or "").strip().lower()).strip("-")
+        if not norm_model:
+            return False
+        return norm_group in norm_model
+
+    return _matches
+
+
+def build_quota_bucket_model_filter(
+    bucket: Mapping[str, Any],
+    pricing_catalog: Optional[Mapping[str, Any]] = None,
+    all_buckets: Optional[Iterable[Mapping[str, Any]]] = None,
+) -> Optional[Callable[[str], bool]]:
+    """Return a model predicate for a Codex quota bucket, or None if it covers all models."""
+    del pricing_catalog
+    group = str(bucket.get("group") or "").strip().lower()
+    if not group or group in ("codex", "all", "all models", "quota"):
+        # Exclude models owned by model-specific sibling limit groups (e.g. Spark).
+        sibling_preds: List[Callable[[str], bool]] = []
+        seen_groups: Set[str] = set()
+        for other in all_buckets or ():
+            if not isinstance(other, Mapping):
+                continue
+            og = str(other.get("group") or "").strip()
+            og_low = og.lower()
+            if not og_low or og_low in ("codex", "all", "all models", "quota") or og_low in seen_groups:
+                continue
+            seen_groups.add(og_low)
+            pred = _codex_specific_model_filter(og)
+            if pred is not None:
+                sibling_preds.append(pred)
+        if not sibling_preds:
+            return None
+
+        def _not_sibling(model_name: str) -> bool:
+            return not any(p(model_name) for p in sibling_preds)
+
+        return _not_sibling
+
+    specific = _codex_specific_model_filter(group)
+    if specific is None:
+        raise ValueError(
+            f"Unrecognised Codex quota bucket group {bucket.get('group')!r}; cannot determine which models consume it."
+        )
+    return specific
+
+
+def quota_has_expired_reset(
+    quota_data: Optional[Mapping[str, Any]],
+    now: Optional[datetime] = None,
+) -> bool:
+    """Return True if any bucket in an available quota payload has a reset_time <= now."""
+    if not isinstance(quota_data, Mapping) or not quota_data.get("available"):
+        return False
+    ts = _utc_now(now)
+    for group in quota_data.get("groups") or []:
+        if not isinstance(group, Mapping):
+            continue
+        for bucket in group.get("buckets") or []:
+            if not isinstance(bucket, Mapping):
+                continue
+            reset_dt = _parse_iso_timestamp(bucket.get("reset_time"))
+            if reset_dt is not None and reset_dt <= ts:
+                return True
+    return False
+
+
+def resolve_quota_bucket_window(
+    bucket_id: str,
+    quota_data: Optional[Mapping[str, Any]],
+    now: Optional[datetime] = None,
+) -> Tuple[Dict[str, Any], datetime, datetime, Dict[str, Any]]:
+    """Resolve a specific quota bucket ID into window metadata, UTC bounds, and bucket info."""
+    if not isinstance(bucket_id, str) or not bucket_id.strip():
+        raise ValueError("quota_bucket must be a non-empty string.")
+    wanted = bucket_id.strip()
+    until_dt = _utc_now(now)
+
+    if quota_data is None or not quota_data.get("available"):
+        err = (quota_data.get("error") if isinstance(quota_data, Mapping) else None) or "quota unavailable"
+        raise ValueError(f"Cannot filter by quota bucket {wanted!r}: {err}.")
+
+    buckets = extract_quota_buckets(quota_data)
+    chosen: Optional[Dict[str, Any]] = None
+    wanted_lower = wanted.lower()
+    for b in buckets:
+        if b["id"].lower() == wanted_lower:
+            chosen = b
+            break
+    if chosen is None:
+        avail = ", ".join(b["id"] for b in buckets)
+        if avail:
+            raise ValueError(
+                f"Unknown quota bucket {wanted!r}. Available buckets: {avail}."
+            )
+        raise ValueError(f"Unknown quota bucket {wanted!r}: no rolling quota buckets reported.")
+
+    max_hours = float(chosen["max_hours"])
+    duration = _bucket_duration(chosen) or timedelta(hours=max_hours)
+    reset_dt = _parse_iso_timestamp(chosen.get("reset_time"))
+    last_reset_dt = _parse_iso_timestamp(chosen.get("last_reset_time"))
+    fallback_reason: Optional[str] = None
+    if reset_dt is not None and reset_dt > until_dt:
+        since_dt = min(reset_dt - duration, until_dt)
+        reset_time: Optional[str] = _format_utc_iso(reset_dt)
+        resets_in = _format_resets_in((reset_dt - until_dt).total_seconds())
+    elif reset_dt is not None:
+        since_dt = max(reset_dt, until_dt - duration)
+        reset_time = None
+        resets_in = None
+        fallback_reason = (
+            f"quota data is stale for {chosen['label']} "
+            f"(reset at {_format_utc_iso(reset_dt)} has passed); "
+            "showing elapsed usage since reset"
+        )
+    elif last_reset_dt is not None and last_reset_dt <= until_dt:
+        since_dt = max(last_reset_dt, until_dt - duration)
+        reset_time = None
+        resets_in = None
+    elif chosen.get("used_percent") == 0.0:
+        since_dt = until_dt
+        reset_time = None
+        resets_in = None
+        fallback_reason = (
+            f"reset time unavailable for {chosen['label']} (0% used); showing empty window"
+        )
+    else:
+        since_dt = until_dt - duration
+        reset_time = None
+        resets_in = None
+        fallback_reason = (
+            f"reset time unavailable for {chosen['label']}; using trailing {max_hours:g}h"
+        )
+
+    hours = max(0.0, (until_dt - since_dt).total_seconds() / 3600.0)
+    public_bucket = {
+        "id": chosen["id"],
+        "label": chosen["label"],
+        "group": chosen["group"],
+        "window": chosen["window"],
+        "window_label": chosen["window_label"],
+        "max_hours": max_hours,
+        "remaining_percent": chosen["remaining_percent"],
+        "used_percent": chosen["used_percent"],
+        "reset_time": reset_time,
+        "resets_in": resets_in,
+    }
+    label = f"{chosen['group']} · {chosen['window_label']} Rolling Bucket"
+    window_info: Dict[str, Any] = {
+        "spec": chosen["id"],
+        "mode": "quota_bucket",
+        "label": label,
+        "hours": round(hours, 2),
+        "max_hours": max_hours,
+        "since": _format_utc_iso(since_dt),
+        "until": _format_utc_iso(until_dt),
+        "reset_time": reset_time,
+        "bucket_groups": [
+            {
+                "group": chosen["group"],
+                "window": chosen["window"],
+                "remaining_percent": chosen["remaining_percent"],
+                "since": _format_utc_iso(since_dt),
+                "reset_time": reset_time,
+                "resets_in": resets_in,
+            }
+        ],
+        "quota_bucket": public_bucket,
+        "fallback_reason": fallback_reason,
+    }
+    return window_info, since_dt, until_dt, chosen
 
 
 def _window_sort_key(window: str, idx: int) -> Tuple[int, int]:
@@ -1162,11 +1457,14 @@ def _quota_bucket(
         except (OverflowError, OSError, ValueError):
             reset_dt = None
     description = f"{label} window: {used_percent:.1f}% used"
+    last_reset_dt: Optional[datetime] = None
     if reset_dt is not None and reset_dt <= now:
         # The window has reset since Codex last reported it; nothing that
-        # Codex saw since has been charged against the new window.
+        # Codex saw since has been charged against the new window. Keep the
+        # reset timestamp so quota-bucket filtering starts at the reset.
         used_percent = 0.0
         description += " (reset since last reported)"
+        last_reset_dt = reset_dt
         reset_dt = None
     remaining_percent = round(max(0.0, 100.0 - min(100.0, used_percent)), 1)
     return (
@@ -1182,6 +1480,7 @@ def _quota_bucket(
             "remaining_percent": remaining_percent,
             "used_percent": round(used_percent, 1),
             "reset_time": _format_utc_iso(reset_dt) if reset_dt else None,
+            "last_reset_time": _format_utc_iso(last_reset_dt) if last_reset_dt else None,
             "resets_in": (
                 _format_resets_in((reset_dt - now).total_seconds()) if reset_dt else None
             ),
@@ -5487,6 +5786,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="With --leaderboard, combine opted-in local profiles and harnesses (read-only).",
     )
     parser.add_argument(
+        "--quota-bucket",
+        metavar="BUCKET_ID",
+        default=None,
+        help="Filter --leaderboard to usage consuming a specific harness quota bucket (incompatible with --unified).",
+    )
+    parser.add_argument(
         "--show-prefs",
         action="store_true",
         help="Show plugin preferences and whether the status line is installed.",
@@ -5729,6 +6034,12 @@ def _run_leaderboard(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.quota_bucket is not None and args.unified:
+        print("Error: --quota-bucket cannot be combined with --unified.", file=sys.stderr)
+        return 2
+    if args.quota_bucket is not None and args.no_quota:
+        print("Error: --quota-bucket cannot be combined with --no-quota.", file=sys.stderr)
+        return 2
     window_spec = args.hours if args.hours is not None else args.all
     if window_spec is None or window_spec == _ALL_DEFAULT_SENTINEL:
         window_spec = "all"
@@ -5745,6 +6056,7 @@ def _run_leaderboard(args: argparse.Namespace) -> int:
             use_cache=not args.no_cache,
             scope="unified" if args.unified else "harness",
             allow_export=False,
+            quota_bucket=args.quota_bucket,
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -5850,6 +6162,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.unified and not args.leaderboard:
         print("Error: --unified requires --leaderboard.", file=sys.stderr)
+        return 2
+    if args.quota_bucket is not None and not args.leaderboard:
+        print("Error: --quota-bucket requires --leaderboard.", file=sys.stderr)
         return 2
 
     if args.leaderboard:

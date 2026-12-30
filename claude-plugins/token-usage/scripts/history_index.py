@@ -930,8 +930,11 @@ def _select_heatmap_granularity(
     if mode == "all":
         return "1d"
     span_hours: Optional[float] = None
+    raw_max_hours = window_info.get("max_hours")
     raw_hours = window_info.get("hours")
-    if isinstance(raw_hours, (int, float)) and not isinstance(raw_hours, bool) and raw_hours > 0:
+    if isinstance(raw_max_hours, (int, float)) and not isinstance(raw_max_hours, bool) and raw_max_hours > 0:
+        span_hours = float(raw_max_hours)
+    elif isinstance(raw_hours, (int, float)) and not isinstance(raw_hours, bool) and raw_hours > 0:
         span_hours = float(raw_hours)
     elif since_dt is not None and until_dt is not None:
         diff = (until_dt - since_dt).total_seconds() / 3600.0
@@ -1420,6 +1423,7 @@ def analyze_leaderboard(
     allow_export: bool = False,
     peer_cache: Optional[Dict[str, Dict[str, Any]]] = None,
     meta_cache: Optional[Dict[str, Tuple[Tuple[int, int, int], Dict[str, Any]]]] = None,
+    quota_bucket: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Rank local sessions (and optional Unified rollup) in a time window using the incremental index."""
     del allow_export  # export_rollup() is the sole rollup publication path.
@@ -1443,7 +1447,17 @@ def analyze_leaderboard(
     unified_enabled = bool(prefs.get("unified_rollup"))
     unified_disabled_by_env = bool(prefs.get("unified_rollup_disabled_by_env"))
 
+    norm_quota_bucket: Optional[str] = None
+    if quota_bucket is not None:
+        if not isinstance(quota_bucket, str) or not quota_bucket.strip():
+            raise ValueError("quota_bucket must be a non-empty string.")
+        norm_quota_bucket = quota_bucket.strip()
+
     if norm_scope == "unified":
+        if norm_quota_bucket is not None:
+            raise ValueError(
+                "quota_bucket cannot be used with scope='unified' because each coding harness has its own quota buckets."
+            )
         if unified_disabled_by_env:
             raise ValueError("Unified rollup is disabled by TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP.")
         if not unified_enabled:
@@ -1460,22 +1474,42 @@ def analyze_leaderboard(
             raise ValueError("scope='unified' cannot be combined with include_subagents=false.")
 
     effective_spec = window_spec if window_spec is not None else "all"
-    tu.parse_time_window_spec(effective_spec)
+    if norm_quota_bucket is None:
+        tu.parse_time_window_spec(effective_spec)
     pricing_catalog = tu.load_pricing_catalog(pricing_file=pricing_file, env=environ)
     pricing_fp = _pricing_fingerprint(pricing_catalog, pricing_file=pricing_file, env=environ)
 
+    need_quota = bool(include_quota or norm_quota_bucket is not None)
     if quota_data is not None:
         resolved_quota: Optional[Dict[str, Any]] = quota_data
-    elif include_quota:
+    elif need_quota:
         resolved_quota = tu.fetch_quota_usage(claude_bin=claude_bin, env=environ, now=now_dt)
     else:
         resolved_quota = None
-    window_info, since_dt, until_dt = tu.resolve_time_window(
-        effective_spec,
-        quota_data=resolved_quota,
-        now=now_dt,
-        no_quota=(not include_quota and quota_data is None),
-    )
+    model_filter = None
+    if norm_quota_bucket is not None:
+        window_info, since_dt, until_dt, chosen_bucket = tu.resolve_quota_bucket_window(
+            norm_quota_bucket,
+            quota_data=resolved_quota,
+            now=now_dt,
+        )
+        model_filter = tu.build_quota_bucket_model_filter(
+            chosen_bucket, pricing_catalog=pricing_catalog
+        )
+    else:
+        window_info, since_dt, until_dt = tu.resolve_time_window(
+            effective_spec,
+            quota_data=resolved_quota,
+            now=now_dt,
+            no_quota=(not include_quota and quota_data is None),
+        )
+    quota_buckets_public: Optional[List[Dict[str, Any]]]
+    if norm_scope != "harness":
+        quota_buckets_public = []
+    elif resolved_quota is None:
+        quota_buckets_public = None
+    else:
+        quota_buckets_public = tu.extract_quota_buckets(resolved_quota)
     window_mode = str(window_info.get("mode") or "all").strip().lower()
     is_bounded = window_mode != "all"
     since_iso = _iso_second(since_dt) if is_bounded and since_dt is not None else ""
@@ -1558,6 +1592,19 @@ def analyze_leaderboard(
             f"SUM(CASE WHEN r.priced = 1 THEN r.{f} ELSE 0.0 END)" for f in _COST_FIELDS
         )
         frm = "FROM records r JOIN sessions s ON s.session_id = r.session_id"
+
+        if model_filter is not None:
+            matched_models = [
+                row[0]
+                for row in con.execute(f"SELECT DISTINCT r.model {frm} WHERE {where}", base_params)
+                if model_filter(str(row[0] or ""))
+            ]
+            if matched_models:
+                where = f"{where} AND r.model IN ({', '.join('?' for _ in matched_models)})"
+                base_params = (*base_params, *matched_models)
+            else:
+                where = "0"
+                base_params = ()
 
         per_session: Dict[str, List[Tuple[Any, ...]]] = {}
         for row in con.execute(
@@ -1781,4 +1828,5 @@ def analyze_leaderboard(
         "leaderboard": top,
         "unified": unified_block,
         "quota": resolved_quota,
+        "quota_buckets": quota_buckets_public,
     }

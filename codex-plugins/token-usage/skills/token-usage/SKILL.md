@@ -132,6 +132,9 @@ harnesses / profiles:
 1. Call `get_token_usage_leaderboard` with:
    - `window`: `"all"` (default), `"30d"`, `"7d"`, a number of hours, `"5h"`, or
      `"weekly"`
+   - `quota_bucket`: optional harness quota bucket ID (e.g. `"codex-5h"`,
+     `"codex-weekly"`) to filter threads and usage to that rolling bucket
+     (`scope="harness"` only)
    - `scope`: `"harness"` (default) for this Codex profile only, or `"unified"`
      **only** when the user explicitly asks for unified / cross-harness /
      cross-profile totals across opted-in agents (Antigravity, Claude Code,

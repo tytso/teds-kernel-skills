@@ -3857,5 +3857,728 @@ class TestInvalidProfileAgy(unittest.TestCase):
         self.assertEqual(settings.read_bytes(), before[1])
 
 
+class TestQuotaBucketLeaderboard(unittest.TestCase):
+    def _sample_quota(self, now: datetime) -> dict:
+        return token_usage.parse_agy_usage_json(
+            {
+                "status": "SUCCESS",
+                "command": {
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "description": "Models within this group: Gemini Neon, Gemini Carbon",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-5h",
+                                        "name": "Five Hour Limit Remaining",
+                                        "window": "5h",
+                                        "remaining_fraction": 0.90,
+                                        "reset_time": (now + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    },
+                                    {
+                                        "id": "gemini-weekly",
+                                        "name": "Weekly Limit Remaining",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.98,
+                                        # Reset in 6d 22h -> only 2 hours elapsed in the current weekly bucket!
+                                        "reset_time": (now + timedelta(days=6, hours=22)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    },
+                                ],
+                            },
+                            {
+                                "name": "Claude and GPT models",
+                                "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                                "buckets": [
+                                    {
+                                        "id": "3p-5h",
+                                        "name": "Five Hour Limit Remaining",
+                                        "window": "5h",
+                                        "remaining_fraction": 0.85,
+                                        "reset_time": (now + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    },
+                                    {
+                                        "id": "3p-weekly",
+                                        "name": "Weekly Limit Remaining",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.95,
+                                        "reset_time": (now + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    },
+                                ],
+                            },
+                        ]
+                    }
+                },
+            },
+            now=now,
+        )
+
+    def _write_transcript(self, app_dir: Path, cid: str, steps: list) -> None:
+        tx = app_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        tx.parent.mkdir(parents=True, exist_ok=True)
+        tx.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+
+    def _step(self, model: str, ts: datetime, inp: int = 1000, out: int = 200) -> dict:
+        return {
+            "created_at": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "model": model,
+            "input_tokens": inp,
+            "output_tokens": out,
+        }
+
+    def test_extract_and_granularity_uses_max_hours(self) -> None:
+        now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+        quota = self._sample_quota(now)
+        buckets = token_usage.extract_quota_buckets(quota)
+        self.assertEqual([b["id"] for b in buckets], ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"])
+        self.assertEqual([b["label"] for b in buckets], ["Gemini 5h", "Gemini Weekly", "Claude/GPT 5h", "Claude/GPT Weekly"])
+        self.assertEqual([b["max_hours"] for b in buckets], [5.0, 168.0, 5.0, 168.0])
+
+        # gemini-weekly has only 2h elapsed, yet its max_hours is 168 -> granularity must be '1h', not '15m'.
+        w_info, since_dt, until_dt, _ = token_usage.resolve_quota_bucket_window("gemini-weekly", quota, now=now)
+        self.assertAlmostEqual(w_info["hours"], 2.0, delta=0.05)
+        self.assertEqual(w_info["max_hours"], 168.0)
+        self.assertEqual(history_index._select_heatmap_granularity(w_info, since_dt=since_dt, until_dt=until_dt), "1h")
+
+        w_5h, s5, u5, _ = token_usage.resolve_quota_bucket_window("gemini-5h", quota, now=now)
+        self.assertEqual(w_5h["max_hours"], 5.0)
+        self.assertEqual(history_index._select_heatmap_granularity(w_5h, since_dt=s5, until_dt=u5), "15m")
+
+    def test_leaderboard_filters_by_quota_bucket_and_rejects_unified(self) -> None:
+        now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+        quota = self._sample_quota(now)
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "antigravity"
+            # Conv 1: Gemini only, 1h ago (inside gemini-5h & gemini-weekly)
+            self._write_transcript(app_dir, "11111111-1111-4111-8111-111111111111", [
+                self._step("gemini-neon-medium", now - timedelta(hours=1), inp=2000, out=500),
+            ])
+            # Conv 2: Claude only, 30m ago (inside 3p-5h, outside gemini-5h)
+            self._write_transcript(app_dir, "22222222-2222-4222-8222-222222222222", [
+                self._step("claude-opus-5-5", now - timedelta(minutes=30), inp=3000, out=600),
+            ])
+            # Conv 3: Mixed Gemini + Claude, plus an older Gemini call 4h ago (outside gemini-5h which started 2h ago)
+            self._write_transcript(app_dir, "33333333-3333-4333-8333-333333333333", [
+                self._step("gemini-neon-medium", now - timedelta(hours=4), inp=9000, out=1000),
+                self._step("gemini-neon-medium", now - timedelta(minutes=45), inp=1000, out=100),
+                self._step("claude-sonnet-5-5", now - timedelta(minutes=20), inp=4000, out=400),
+            ])
+
+            rep_gem = token_usage.analyze_leaderboard(
+                app_data_dir=str(app_dir),
+                quota_data=quota,
+                quota_bucket="gemini-5h",
+                now=now,
+                use_cache=False,
+            )
+            self.assertEqual(rep_gem["window"]["mode"], "quota_bucket")
+            self.assertEqual(rep_gem["window"]["quota_bucket"]["id"], "gemini-5h")
+            self.assertEqual(rep_gem["activity"]["granularity"], "15m")
+            self.assertEqual(len(rep_gem["quota_buckets"]), 4)
+            cids = [e["conversation_id"] for e in rep_gem["leaderboard"]]
+            self.assertEqual(set(cids), {"11111111-1111-4111-8111-111111111111", "33333333-3333-4333-8333-333333333333"})
+            # Conv 3 must only count its in-window Gemini step (1100 tokens), not its Claude or 4h-old step.
+            c3 = next(e for e in rep_gem["leaderboard"] if e["conversation_id"].startswith("33333333"))
+            self.assertEqual(c3["combined_totals"]["total_tokens"], 1100)
+
+            rep_3p = token_usage.analyze_leaderboard(
+                app_data_dir=str(app_dir),
+                quota_data=quota,
+                quota_bucket="3p-5h",
+                now=now,
+                use_cache=False,
+            )
+            self.assertEqual(
+                {e["conversation_id"] for e in rep_3p["leaderboard"]},
+                {"22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"},
+            )
+
+            # Weekly bucket with only 2h elapsed still gets '1h' granularity.
+            rep_wk = token_usage.analyze_leaderboard(
+                app_data_dir=str(app_dir),
+                quota_data=quota,
+                quota_bucket="gemini-weekly",
+                now=now,
+                use_cache=False,
+            )
+            self.assertEqual(rep_wk["activity"]["granularity"], "1h")
+
+            # Unknown bucket raises ValueError listing available IDs.
+            with self.assertRaises(ValueError) as ctx:
+                token_usage.analyze_leaderboard(
+                    app_data_dir=str(app_dir),
+                    quota_data=quota,
+                    quota_bucket="nonexistent",
+                    now=now,
+                    use_cache=False,
+                )
+            self.assertIn("gemini-5h", str(ctx.exception))
+
+            # Unified scope rejects quota_bucket in both analyze_leaderboard and MCP handler.
+            with self.assertRaises(ValueError):
+                token_usage.analyze_leaderboard(
+                    scope="unified",
+                    quota_data=quota,
+                    quota_bucket="gemini-5h",
+                    now=now,
+                    use_cache=False,
+                )
+            mcp_err = mcp_server._handle_leaderboard_tool({"scope": "unified", "quota_bucket": "gemini-5h"})
+            self.assertTrue(mcp_err["isError"])
+            self.assertIn("scope='unified'", mcp_err["content"][0]["text"])
+
+            # Unrecognised group raises ValueError instead of silently counting all models.
+            unknown_quota = token_usage.parse_agy_usage_json(
+                {
+                    "status": "SUCCESS",
+                    "command": {
+                        "data": {
+                            "groups": [
+                                {
+                                    "name": "Mystery Tier",
+                                    "buckets": [
+                                        {
+                                            "id": "mystery-5h",
+                                            "window": "5h",
+                                            "remaining_fraction": 0.9,
+                                            "reset_time": (now + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    },
+                },
+                now=now,
+            )
+            with self.assertRaises(ValueError):
+                token_usage.analyze_leaderboard(
+                    app_data_dir=str(app_dir),
+                    quota_data=unknown_quota,
+                    quota_bucket="mystery-5h",
+                    now=now,
+                    use_cache=False,
+                )
+
+            # 0% used with no reset time produces an empty window rather than trailing history.
+            reset_quota = token_usage.parse_agy_usage_json(
+                {
+                    "status": "SUCCESS",
+                    "command": {
+                        "data": {
+                            "groups": [
+                                {
+                                    "name": "Gemini Models",
+                                    "buckets": [
+                                        {
+                                            "id": "gemini-5h",
+                                            "window": "5h",
+                                            "remaining_fraction": 1.0,
+                                            "reset_time": None,
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    },
+                },
+                now=now,
+            )
+            rep_empty = token_usage.analyze_leaderboard(
+                app_data_dir=str(app_dir),
+                quota_data=reset_quota,
+                quota_bucket="gemini-5h",
+                now=now,
+                use_cache=False,
+            )
+            self.assertEqual(rep_empty["total_sessions"], 0)
+            self.assertEqual(rep_empty["window"]["hours"], 0.0)
+
+            # When quota is not requested in harness mode, quota_buckets is None (not []).
+            rep_noq = token_usage.analyze_leaderboard(
+                app_data_dir=str(app_dir),
+                include_quota=False,
+                now=now,
+                use_cache=False,
+            )
+            self.assertIsNone(rep_noq["quota_buckets"])
+
+    def test_ui_quota_bucket_pills_and_unified_hiding(self) -> None:
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            if os.environ.get("TOKEN_USAGE_REQUIRE_NODE") == "1":
+                self.fail("node is required when TOKEN_USAGE_REQUIRE_NODE=1")
+            self.skipTest("node is not installed")
+        app_html = Path(__file__).resolve().parent.parent / "ui" / "app.html"
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const js = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]).join('\n');
+function mkEl(tag) {
+  return {
+    tagName: String(tag || 'DIV').toUpperCase(), className: '', textContent: '', value: '', checked: false,
+    disabled: false, hidden: false, readOnly: false, style: { setProperty() {} }, attrs: {}, children: [], listeners: {}, parentElement: null,
+    classList: { _s: new Set(), toggle(c, f) { if (f === undefined) { this._s.has(c) ? this._s.delete(c) : this._s.add(c); } else if (f) this._s.add(c); else this._s.delete(c); }, contains(c) { return this._s.has(c); } },
+    appendChild(ch) { if (ch && typeof ch === 'object') ch.parentElement = this; this.children.push(ch); return ch; },
+    removeChild(ch) { const i = this.children.indexOf(ch); if (i >= 0) this.children.splice(i, 1); },
+    get firstChild() { return this.children[0] || null; },
+    setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; },
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+    click() { if (this.disabled) return; (this.listeners.click || []).forEach(fn => fn({ stopPropagation() {}, preventDefault() {} })); },
+    dispatch(ev) { (this.listeners[ev] || []).forEach(fn => fn()); },
+    focus() {}, select() {},
+    getBoundingClientRect() { return { width: 800, height: 600 }; }
+  };
+}
+const ids = ['tab-session','tab-breakdown','tab-leaderboard','conv-chip','subagents-toggle','live-btn','refresh-btn','settings-btn','settings-panel','notice','banner','content','updated-at'];
+const byId = {};
+ids.forEach(id => { byId[id] = mkEl(id === 'subagents-toggle' ? 'INPUT' : 'DIV'); });
+const sent = []; let onMsg = null;
+const win = {
+  innerWidth: 900,
+  addEventListener(ev, fn) { if (ev === 'message') onMsg = fn; },
+  parent: { postMessage(msg) { sent.push(msg); } },
+  requestAnimationFrame(fn) { fn(); return 1; },
+  setTimeout, clearTimeout, setInterval, clearInterval,
+};
+const doc = {
+  documentElement: mkEl('HTML'),
+  body: mkEl('BODY'),
+  hidden: false,
+  visibilityState: 'visible',
+  getElementById(id) { return byId[id] || null; },
+  createElement(tag) { return mkEl(tag); },
+  addEventListener() {},
+};
+vm.runInNewContext(js, { window: win, document: doc, navigator: {}, console, Date, Math, Number, String, Array, Object, Boolean, JSON, Map, Set, Promise, RegExp, isNaN, isFinite, setTimeout, clearTimeout, setInterval, clearInterval });
+const flush = () => new Promise(r => setImmediate(r));
+const findAll = (n, pred, out = []) => { if (!n) return out; if (pred(n)) out.push(n); (n.children || []).forEach(c => findAll(c, pred, out)); return out; };
+const buckets = [
+  { id: 'gemini-5h', label: 'Gemini 5h', group: 'Gemini Models', window: '5h', window_label: '5-Hour', max_hours: 5.0, remaining_percent: 90.0, used_percent: 10.0, resets_in: '3h' },
+  { id: 'gemini-weekly', label: 'Gemini Weekly', group: 'Gemini Models', window: 'weekly', window_label: 'Weekly', max_hours: 168.0, remaining_percent: 80.0, used_percent: 20.0, resets_in: '6d 22h' },
+];
+(async () => {
+  const initReq = sent.find(m => m.method === 'ui/initialize');
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: initReq.id, result: { hostCapabilities: { serverTools: {} }, hostContext: {} } } });
+  await flush();
+  // Chat-opened leaderboard has quota_buckets: null -> panel hydrates once with include_quota: true.
+  sent.length = 0;
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 2, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 1000, calls: 2, cache_hit_rate: 0, cost_usd: 0.05, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [{ date: '2026-12-30', tokens: 1000, sessions: 2, cost_usd: 0.05 }], granularity: '1d', bucket_series: [] },
+      leaderboard: [], quota_buckets: null
+    }
+  } } });
+  await flush();
+  const hydrateReq = sent.find(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard');
+  assert(hydrateReq && hydrateReq.params.arguments.include_quota === true, 'expected one-time bucket hydrate');
+  // Clicking a time pill (30d) while the automatic hydrate is still in flight must forward include_quota: true to the queued request.
+  const btn30dEarly = findAll(byId.content, n => n.tagName === 'BUTTON' && n.textContent === '30d')[0];
+  sent.length = 0;
+  btn30dEarly.click();
+  await flush();
+  assert.strictEqual(sent.length, 0, '30d click should queue behind in-flight hydrate');
+  // Answering the superseded hydrate request drains the queued 30d request with include_quota: true!
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: hydrateReq.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 2, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 1000, calls: 2, cache_hit_rate: 0, cost_usd: 0.05, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] },
+      leaderboard: [], quota_buckets: buckets
+    }
+  } } });
+  await flush();
+  const queued30d = sent.find(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard');
+  assert(queued30d && queued30d.params.arguments.window === '30d' && queued30d.params.arguments.include_quota === true, 'queued 30d after superseded hydrate must still request quota');
+
+  // Switching to Unified while that quota request is still in flight, then back to This harness, must still request quota.
+  const unifiedEarly = findAll(byId.content, n => n.tagName === 'BUTTON' && n.textContent === 'Unified')[0];
+  sent.length = 0;
+  unifiedEarly.click();
+  await flush();
+  // Complete superseded queued30d -> drains Unified (include_quota: false).
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: queued30d.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', window: { spec: '30d', mode: 'hours', hours: 720, label: 'Last 30 days', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 2, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 1000, calls: 2, cache_hit_rate: 0, cost_usd: 0.05, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] },
+      leaderboard: [], quota_buckets: buckets
+    }
+  } } });
+  await flush();
+  const reqUEarly = sent.find(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard');
+  assert(reqUEarly && reqUEarly.params.arguments.scope === 'unified' && reqUEarly.params.arguments.include_quota === false);
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: reqUEarly.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'unified', window: { spec: '30d', mode: 'hours', hours: 720, label: 'Last 30 days', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 2, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 1000, calls: 2, cache_hit_rate: 0, cost_usd: 0.05, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] },
+      leaderboard: [], quota_buckets: [],
+      unified: { sources: [], coverage: { active_sources: 0 }, combined_totals: { total_tokens: 1000, calls: 2, sessions: 2, cost_usd: 0.05, unpriced_calls: 0 }, activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] }, weekly_series: [] }
+    }
+  } } });
+  await flush();
+  const harnessBack = findAll(byId.content, n => n.tagName === 'BUTTON' && n.textContent === 'This harness')[0];
+  sent.length = 0;
+  harnessBack.click();
+  await flush();
+  const reqBack = sent.find(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard');
+  assert(reqBack && reqBack.params.arguments.scope === 'harness' && reqBack.params.arguments.include_quota === true, 'returning from Unified after superseding hydrate must request quota');
+
+  // Answering that request with quota_buckets: null (e.g. quota disabled) must NOT trigger another automatic request.
+  sent.length = 0;
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: reqBack.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', window: { spec: '30d', mode: 'hours', hours: 720, label: 'Last 30 days', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 2, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 1000, calls: 2, cache_hit_rate: 0, cost_usd: 0.05, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [{ date: '2026-12-30', tokens: 1000, sessions: 2, cost_usd: 0.05 }], granularity: '1d', bucket_series: [] },
+      leaderboard: [], quota_buckets: null
+    }
+  } } });
+  await flush();
+  assert.strictEqual(sent.filter(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard').length, 0, 'null quota_buckets must not loop');
+
+  // Clicking Refresh forces a fresh quota fetch; a transient failure (quota.available=false) leaves pills recoverable.
+  sent.length = 0;
+  byId['refresh-btn'].click();
+  await flush();
+  const refFail = sent.find(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard');
+  assert(refFail && refFail.params.arguments.include_quota === true && refFail.params.arguments.force_refresh_quota === true);
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: refFail.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 2, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 1000, calls: 2, cache_hit_rate: 0, cost_usd: 0.05, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [{ date: '2026-12-30', tokens: 1000, sessions: 2, cost_usd: 0.05 }], granularity: '1d', bucket_series: [] },
+      leaderboard: [], quota: { available: false, error: 'offline' }, quota_buckets: []
+    }
+  } } });
+  await flush();
+  assert.strictEqual(findAll(byId.content, n => String(n.className || '').includes('bucket-filter-bar')).length, 0);
+
+  // Clicking Refresh again after quota recovers loads the bucket pills.
+  sent.length = 0;
+  byId['refresh-btn'].click();
+  await flush();
+  const refOk = sent.find(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard');
+  assert(refOk && refOk.params.arguments.include_quota === true && refOk.params.arguments.force_refresh_quota === true);
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: refOk.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 2, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 1000, calls: 2, cache_hit_rate: 0, cost_usd: 0.05, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [{ date: '2026-12-30', tokens: 1000, sessions: 2, cost_usd: 0.05 }], granularity: '1d', bucket_series: [] },
+      leaderboard: [], quota: { available: true }, quota_buckets: buckets
+    }
+  } } });
+  await flush();
+  const bucketBar = findAll(byId.content, n => String(n.className || '').includes('bucket-filter-bar'));
+  assert.strictEqual(bucketBar.length, 1, 'expected bucket-filter-bar in harness mode');
+  const bBtns = findAll(bucketBar[0], n => n.tagName === 'BUTTON');
+  assert.deepStrictEqual(bBtns.map(b => b.textContent), ['Gemini 5h', 'Gemini Weekly']);
+
+  // A subsequent failed refresh (quota.available=false) must NOT briefly hide the already-loaded pills.
+  sent.length = 0;
+  byId['refresh-btn'].click();
+  await flush();
+  const refTransientFail = sent.find(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard');
+  assert(refTransientFail && refTransientFail.params.arguments.include_quota === true);
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: refTransientFail.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 2, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 1000, calls: 2, cache_hit_rate: 0, cost_usd: 0.05, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [{ date: '2026-12-30', tokens: 1000, sessions: 2, cost_usd: 0.05 }], granularity: '1d', bucket_series: [] },
+      leaderboard: [], quota: { available: false, error: 'timeout' }, quota_buckets: []
+    }
+  } } });
+  await flush();
+  assert.strictEqual(findAll(byId.content, n => String(n.className || '').includes('bucket-filter-bar')).length, 1, 'already-loaded pills must remain visible when a refresh quota check fails');
+
+  // Clicking 7d after buckets are loaded must NOT re-request quota (include_quota: false).
+  const btn7d = findAll(byId.content, n => n.tagName === 'BUTTON' && n.textContent === '7d')[0];
+  sent.length = 0;
+  btn7d.click();
+  await flush();
+  const req7d = sent.find(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard');
+  assert(req7d && req7d.params.arguments.window === '7d' && req7d.params.arguments.include_quota === false, '7d click must reuse cached buckets');
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: req7d.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', window: { spec: '7d', mode: 'hours', hours: 168, label: 'Last 7 days', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 2, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 1000, calls: 2, cache_hit_rate: 0, cost_usd: 0.05, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [], granularity: '1h', bucket_series: [] },
+      leaderboard: [], quota_buckets: null
+    }
+  } } });
+  await flush();
+
+  // Click Gemini Weekly -> requests quota_bucket='gemini-weekly' & include_quota=true.
+  const bBtns2 = findAll(byId.content, n => n.tagName === 'BUTTON' && n.attrs && n.attrs['data-quota-bucket']);
+  sent.length = 0;
+  bBtns2[1].click();
+  await flush();
+  const req1 = sent.find(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard');
+  assert(req1, 'expected leaderboard call');
+  assert.strictEqual(req1.params.arguments.quota_bucket, 'gemini-weekly');
+  assert.strictEqual(req1.params.arguments.include_quota, true);
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: req1.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness',
+      window: { spec: 'gemini-weekly', mode: 'quota_bucket', label: 'Gemini Models · Weekly Rolling Bucket', hours: 2.0, max_hours: 168.0, since: '2026-12-30T10:00:00Z', until: '2026-12-30T12:00:00Z', quota_bucket: buckets[1] },
+      sort_by: 'tokens', total_sessions: 1, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 500, calls: 1, cache_hit_rate: 0, cost_usd: 0.02, unpriced_calls: 0 },
+      combined_models: [],
+      activity: { active_days: 1, daily_series: [{ date: '2026-12-30', tokens: 500, sessions: 1, cost_usd: 0.02 }], granularity: '1h', bucket_series: [{ start: '2026-12-30T11:00:00Z', tokens: 500, calls: 1, sessions: 1, cost_usd: 0.02 }] },
+      leaderboard: [], quota_buckets: buckets
+    }
+  } } });
+  await flush();
+  const activePills = findAll(byId.content, n => n.tagName === 'BUTTON' && String(n.className || '').includes('pill') && String(n.className).includes('active'));
+  assert.deepStrictEqual(activePills.map(b => b.textContent), ['Gemini Weekly']);
+  const heatTitle = findAll(byId.content, n => n.className === 'card-title').map(n => n.textContent).find(t => t.includes('Activity Heatmap'));
+  assert(heatTitle && heatTitle.includes('Gemini Weekly') && heatTitle.includes('hourly'), heatTitle);
+
+  // Clicking the active bucket pill again toggles it off back to '7d' with include_quota: false.
+  sent.length = 0;
+  activePills[0].click();
+  await flush();
+  const req2 = sent.find(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard');
+  assert(req2 && req2.params.arguments.quota_bucket === undefined && req2.params.arguments.window === '7d' && req2.params.arguments.include_quota === false);
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: req2.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', window: { spec: '7d', mode: 'hours', hours: 168, label: 'Last 7 days', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 2, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 1000, calls: 2, cache_hit_rate: 0, cost_usd: 0.05, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] },
+      leaderboard: [], quota_buckets: null
+    }
+  } } });
+  await flush();
+
+  // Switch to Unified -> hides bucket-filter-bar and sends include_quota=false without quota_bucket.
+  const unifiedBtn = findAll(byId.content, n => n.tagName === 'BUTTON' && n.textContent === 'Unified')[0];
+  sent.length = 0;
+  unifiedBtn.click();
+  await flush();
+  const reqU = sent.find(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard');
+  assert(reqU && reqU.params.arguments.scope === 'unified' && reqU.params.arguments.include_quota === false && reqU.params.arguments.quota_bucket === undefined);
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: reqU.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'unified', window: { spec: '7d', mode: 'hours', hours: 168, label: 'Last 7 days', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 2, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 1000, calls: 2, cache_hit_rate: 0, cost_usd: 0.05, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] },
+      leaderboard: [], quota_buckets: [],
+      unified: { sources: [], coverage: { active_sources: 0 }, combined_totals: { total_tokens: 1000, calls: 2, sessions: 2, cost_usd: 0.05, unpriced_calls: 0 }, activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] }, weekly_series: [] }
+    }
+  } } });
+  await flush();
+  assert.strictEqual(findAll(byId.content, n => String(n.className || '').includes('bucket-filter-bar')).length, 0, 'bucket-filter-bar must be hidden in unified mode');
+  console.log('AGY_QUOTA_BUCKET_UI_OK');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-e", script, str(app_html)], capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        self.assertIn("AGY_QUOTA_BUCKET_UI_OK", proc.stdout)
+
+    def test_quota_bucket_cached_reset_boundary(self) -> None:
+        import time
+        reset_iso = "2026-12-30T12:00:10Z"
+        cached_quota = {
+            "available": True,
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {
+                            "id": "gemini-5h",
+                            "window": "5h",
+                            "window_label": "5-Hour",
+                            "remaining_percent": 75.0,
+                            "used_percent": 25.0,
+                            "reset_time": reset_iso,
+                        }
+                    ],
+                }
+            ],
+        }
+        before = datetime(2026, 12, 30, 12, 0, 5, tzinfo=timezone.utc)
+        at_reset = datetime(2026, 12, 30, 12, 0, 10, tzinfo=timezone.utc)
+        after = datetime(2026, 12, 30, 12, 0, 20, tzinfo=timezone.utc)
+
+        self.assertFalse(token_usage.quota_has_expired_reset(cached_quota, now=before))
+        self.assertTrue(token_usage.quota_has_expired_reset(cached_quota, now=at_reset))
+        self.assertTrue(token_usage.quota_has_expired_reset(cached_quota, now=after))
+
+        w_before, s_before, u_before, _ = token_usage.resolve_quota_bucket_window("gemini-5h", cached_quota, now=before)
+        self.assertEqual(s_before, datetime(2026, 12, 30, 7, 0, 10, tzinfo=timezone.utc))
+        self.assertEqual(u_before, before)
+        self.assertIsNone(w_before["fallback_reason"])
+
+        w_at, s_at, u_at, _ = token_usage.resolve_quota_bucket_window("gemini-5h", cached_quota, now=at_reset)
+        self.assertEqual(s_at, at_reset)
+        self.assertEqual(u_at, at_reset)
+        self.assertIsNone(w_at["reset_time"])
+        self.assertIn("stale", (w_at["fallback_reason"] or "").lower())
+
+        w_after, s_after, u_after, _ = token_usage.resolve_quota_bucket_window("gemini-5h", cached_quota, now=after)
+        self.assertEqual(s_after, at_reset)
+        self.assertEqual(u_after, after)
+        self.assertIsNone(w_after["reset_time"])
+        self.assertIn("stale", (w_after["fallback_reason"] or "").lower())
+
+        # MCP cache expires once reset_time has passed, and falls back to stale data if refresh fails.
+        past_quota = {
+            "available": True,
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"id": "gemini-5h", "window": "5h", "reset_time": "2020-01-01T00:00:00Z", "used_percent": 10.0}
+                    ],
+                }
+            ],
+        }
+        mcp_server._quota_cache.clear()
+        mcp_server._quota_cache["__default__"] = (time.monotonic(), past_quota)
+        with mock.patch.object(mcp_server.preferences, "is_quota_disabled", return_value=False), \
+             mock.patch.object(mcp_server.preferences, "host_config_env", return_value={}), \
+             mock.patch.object(token_usage, "fetch_quota_usage", return_value={"available": False, "error": "offline"}) as mf:
+            got = mcp_server._get_quota_cached()
+            self.assertEqual(mf.call_count, 1)
+            self.assertEqual(got, past_quota)
+        mcp_server._quota_cache.clear()
+
+    def test_quota_bucket_hydrate_preserves_scope_in_node(self) -> None:
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            if os.environ.get("TOKEN_USAGE_REQUIRE_NODE") == "1":
+                self.fail("node is required when TOKEN_USAGE_REQUIRE_NODE=1")
+            self.skipTest("node is not installed")
+        app_html = Path(mcp_server.__file__).resolve().parent.parent / "ui" / "app.html"
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const js = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]).join('\n');
+function boot() {
+  function mkEl(tag) {
+    return {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      className: '', textContent: '', value: '', checked: true, disabled: false, hidden: false, readOnly: false,
+      style: { setProperty() {} }, attrs: {}, children: [], listeners: {}, parentElement: null,
+      classList: { _s: new Set(), toggle(c, f) { if (f === undefined) { this._s.has(c) ? this._s.delete(c) : this._s.add(c); } else if (f) this._s.add(c); else this._s.delete(c); }, contains(c) { return this._s.has(c); } },
+      appendChild(ch) { if (ch && typeof ch === 'object') ch.parentElement = this; this.children.push(ch); return ch; },
+      removeChild(ch) { const i = this.children.indexOf(ch); if (i >= 0) this.children.splice(i, 1); },
+      get firstChild() { return this.children[0] || null; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k]; },
+      addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+      click() { (this.listeners.click || []).forEach(fn => fn()); },
+      focus() {}, select() {}, getBoundingClientRect() { return { width: 800, height: 600 }; }
+    };
+  }
+  const ids = ['tab-session','tab-breakdown','tab-leaderboard','conv-chip','subagents-toggle','live-btn','refresh-btn','settings-btn','settings-panel','notice','banner','content','updated-at'];
+  const byId = {}; ids.forEach(id => { byId[id] = mkEl(id === 'subagents-toggle' ? 'INPUT' : 'DIV'); });
+  const sent = []; let onMsg = null;
+  const win = { innerWidth: 800, parent: { postMessage(msg) { sent.push(msg); } }, addEventListener(ev, fn) { if (ev === 'message') onMsg = fn; }, requestAnimationFrame(fn) { fn(); return 1; } };
+  const doc = { documentElement: mkEl('HTML'), body: mkEl('BODY'), hidden: false, visibilityState: 'visible', getElementById(id) { return byId[id] || null; }, createElement(t) { return mkEl(t); }, createElementNS(_ns, t) { return mkEl(t); }, createTextNode(t) { return { textContent: String(t), children: [] }; }, addEventListener() {} };
+  vm.runInNewContext(js, { window: win, document: doc, navigator: {}, console, Date, Math, Number, String, Array, Object, Boolean, JSON, Map, Set, Promise, RegExp, isNaN, isFinite, setTimeout, clearTimeout, setInterval, clearInterval });
+  const initReq = sent.find(m => m.method === 'ui/initialize');
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: initReq.id, result: { hostCapabilities: { serverTools: {} }, hostContext: {} } } });
+  return { win, byId, sent, onMsg };
+}
+const flush = () => new Promise(r => setImmediate(r));
+const findAll = (n, pred, out = []) => { if (!n) return out; if (pred(n)) out.push(n); (n.children || []).forEach(c => findAll(c, pred, out)); return out; };
+const buckets = [{ id: 'gemini-5h', label: 'Gemini 5h', group: 'Gemini Models', window: '5h', window_label: '5-Hour', max_hours: 5.0, remaining_percent: 90.0, used_percent: 10.0, resets_in: '3h' }];
+(async () => {
+  // 1) Initial host result with limit=3, include_subagents=false, use_cache=false hydrates buckets while keeping scope and rows fixed.
+  const p = boot();
+  await flush();
+  p.sent.length = 0;
+  p.onMsg({ source: p.win.parent, origin: 'https://host', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-input', params: { arguments: { limit: 3, include_subagents: false, use_cache: false } } } });
+  p.onMsg({ source: p.win.parent, origin: 'https://host', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', limit: 3, include_subagents: false,
+      window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 3, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 333, calls: 3, cache_hit_rate: 0, cost_usd: 0.03, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] },
+      leaderboard: [
+        { conversation_id: 'c1', name: 'One', total_tokens: 150, cost_usd: 0.015, calls: 1 },
+        { conversation_id: 'c2', name: 'Two', total_tokens: 100, cost_usd: 0.01, calls: 1 },
+        { conversation_id: 'c3', name: 'Three', total_tokens: 83, cost_usd: 0.005, calls: 1 }
+      ],
+      quota_buckets: null
+    }
+  } } });
+  await flush();
+  const hReq = p.sent.find(m => m.method === 'tools/call' && m.params.name === 'get_token_usage_leaderboard');
+  assert(hReq, 'expected hydrate request');
+  assert.strictEqual(hReq.params.arguments.limit, 3);
+  assert.strictEqual(hReq.params.arguments.include_subagents, false);
+  assert.strictEqual(hReq.params.arguments.use_cache, false);
+  assert.strictEqual(hReq.params.arguments.include_quota, true);
+  // Even if the hydration reply carries different rows/totals, only quota_buckets is merged.
+  p.onMsg({ source: p.win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: hReq.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', limit: 10, include_subagents: true,
+      window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 9, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 9999, calls: 9, cache_hit_rate: 0, cost_usd: 0.99, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] },
+      leaderboard: [{ conversation_id: 'c9', name: 'Other', total_tokens: 9999, cost_usd: 0.99, calls: 9 }],
+      quota: { available: true }, quota_buckets: buckets
+    }
+  } } });
+  await flush();
+  const st = p.win.__TOKEN_USAGE_APP__.getState();
+  assert.strictEqual(st.lastLeaderboardReport.total_sessions, 3);
+  assert.strictEqual(st.lastLeaderboardReport.combined_totals.total_tokens, 333);
+  assert.strictEqual(st.lastLeaderboardReport.leaderboard.length, 3);
+  assert.strictEqual(st.userIncludeSubagents, false);
+  assert.strictEqual(findAll(p.byId.content, n => String(n.className || '').includes('bucket-filter-bar')).length, 1);
+
+  // 2) Explicit include_quota: false opt-out suppresses automatic hydration.
+  const p2 = boot();
+  await flush();
+  p2.sent.length = 0;
+  p2.onMsg({ source: p2.win.parent, origin: 'https://host', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-input', params: { arguments: { limit: 3, include_subagents: false, include_quota: false } } } });
+  p2.onMsg({ source: p2.win.parent, origin: 'https://host', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', limit: 3, include_subagents: false,
+      window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 3, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 333, calls: 3, cache_hit_rate: 0, cost_usd: 0.03, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] },
+      leaderboard: [], quota_buckets: null
+    }
+  } } });
+  await flush();
+  assert.strictEqual(p2.sent.filter(m => m.method === 'tools/call').length, 0, 'explicit include_quota: false must not auto-hydrate');
+  console.log('AGY_HYDRATE_SCOPE_OK');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-e", script, str(app_html)], capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        self.assertIn("AGY_HYDRATE_SCOPE_OK", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

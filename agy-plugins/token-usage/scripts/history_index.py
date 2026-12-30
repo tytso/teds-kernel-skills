@@ -22,7 +22,7 @@ import sys
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -64,8 +64,11 @@ def _select_heatmap_granularity(
     if mode == "all":
         return "1d"
     span_hours: Optional[float] = None
+    raw_max_hours = window_info.get("max_hours")
     raw_hours = window_info.get("hours")
-    if isinstance(raw_hours, (int, float)) and not isinstance(raw_hours, bool) and raw_hours > 0:
+    if isinstance(raw_max_hours, (int, float)) and not isinstance(raw_max_hours, bool) and raw_max_hours > 0:
+        span_hours = float(raw_max_hours)
+    elif isinstance(raw_hours, (int, float)) and not isinstance(raw_hours, bool) and raw_hours > 0:
         span_hours = float(raw_hours)
     elif since_dt is not None and until_dt is not None:
         diff = (until_dt - since_dt).total_seconds() / 3600.0
@@ -357,6 +360,7 @@ def _summarize_steps_for_cache(
     now: Optional[datetime] = None,
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
+    model_filter: Optional[Callable[[str], bool]] = None,
 ) -> Dict[str, Any]:
     """Single-pass parse of a transcript into model, daily, hourly, and 15-min rollups.
 
@@ -383,6 +387,8 @@ def _summarize_steps_for_cache(
     for step in steps:
         rec = token_usage_mod._extract_usage_record(step)
         if rec is None:
+            continue
+        if model_filter is not None and not model_filter(rec["model"]):
             continue
         step_dt = token_usage_mod._parse_iso_timestamp(rec["created_at"])
         if step_dt is None and not fallback_mtime_loaded:
@@ -1322,6 +1328,7 @@ def analyze_leaderboard(
     allow_export: bool = False,
     peer_cache: Optional[Dict[str, Dict[str, Any]]] = None,
     meta_cache: Optional[Dict[str, Tuple[Tuple[int, int, int], Dict[str, Any]]]] = None,
+    quota_bucket: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compute a historical cross-session leaderboard (and optional Unified rollup) using the SQLite index."""
     del allow_export  # export_rollup() is the sole rollup publication path.
@@ -1345,7 +1352,17 @@ def analyze_leaderboard(
     unified_enabled = bool(prefs.get("unified_rollup"))
     unified_disabled_by_env = bool(prefs.get("unified_rollup_disabled_by_env"))
 
+    norm_quota_bucket: Optional[str] = None
+    if quota_bucket is not None:
+        if not isinstance(quota_bucket, str) or not quota_bucket.strip():
+            raise ValueError("quota_bucket must be a non-empty string.")
+        norm_quota_bucket = quota_bucket.strip()
+
     if norm_scope == "unified":
+        if norm_quota_bucket is not None:
+            raise ValueError(
+                "quota_bucket cannot be used with scope='unified' because each coding harness has its own quota buckets."
+            )
         if unified_disabled_by_env:
             raise ValueError("Unified rollup is disabled by TOKEN_USAGE_DISABLE_UNIFIED_ROLLUP.")
         if not unified_enabled:
@@ -1362,23 +1379,47 @@ def analyze_leaderboard(
             raise ValueError("Unified scope requires include_subagents=true.")
 
     effective_spec = window_spec if window_spec is not None else "all"
-    token_usage_mod.parse_time_window_spec(effective_spec)
+    if norm_quota_bucket is None:
+        token_usage_mod.parse_time_window_spec(effective_spec)
     pricing_catalog = token_usage_mod.load_pricing_catalog(pricing_file=pricing_file, env=environ)
     pricing_fp = _pricing_fingerprint(pricing_catalog, pricing_file=pricing_file, env=environ)
 
+    need_quota = bool(include_quota or norm_quota_bucket is not None)
     if quota_data is not None:
         resolved_quota: Optional[Dict[str, Any]] = quota_data
-    elif include_quota and not preferences.is_quota_disabled(env=environ):
+    elif need_quota and not preferences.is_quota_disabled(env=environ):
         resolved_quota = token_usage_mod.fetch_quota_usage(agy_bin=agy_bin, env=environ, now=now_dt)
     else:
         resolved_quota = None
 
-    window_info, since_dt, until_dt = token_usage_mod.resolve_time_window(
-        effective_spec,
-        quota_data=resolved_quota,
-        now=now_dt,
-        no_quota=(not include_quota and quota_data is None),
-    )
+    model_filter: Optional[Callable[[str], bool]] = None
+    if norm_quota_bucket is not None:
+        window_info, since_dt, until_dt, chosen_bucket = token_usage_mod.resolve_quota_bucket_window(
+            norm_quota_bucket,
+            quota_data=resolved_quota,
+            now=now_dt,
+        )
+        model_filter = token_usage_mod.build_quota_bucket_model_filter(
+            chosen_bucket, pricing_catalog=pricing_catalog
+        )
+    else:
+        window_info, since_dt, until_dt = token_usage_mod.resolve_time_window(
+            effective_spec,
+            quota_data=resolved_quota,
+            now=now_dt,
+            no_quota=(not include_quota and quota_data is None),
+        )
+    quota_buckets_public: Optional[List[Dict[str, Any]]]
+    if norm_scope != "harness":
+        quota_buckets_public = []
+    elif resolved_quota is None:
+        # Distinguish "quota not requested" (None) from "quota requested but disabled" ([]).
+        quota_buckets_public = [] if need_quota else None
+    else:
+        quota_buckets_public = [
+            {k: v for k, v in b.items() if k != "group_description"}
+            for b in token_usage_mod.extract_quota_buckets(resolved_quota)
+        ]
     is_unbounded = window_info.get("mode") == "all"
     since_iso = None if is_unbounded else token_usage_mod._format_utc_iso(since_dt)
     until_iso = token_usage_mod._format_utc_iso(until_dt)
@@ -1489,23 +1530,34 @@ def analyze_leaderboard(
 
                 full_summaries[cid_key] = full_summary
 
-                # Apply window filter (with <= until_dt upper-bound clamping on bounded windows).
-                if is_unbounded:
+                # Apply window and optional quota-bucket model filter.
+                if is_unbounded and model_filter is None:
                     window_summaries[cid_key] = full_summary
                 else:
                     last_act = full_summary.get("last_activity")
                     first_act = full_summary.get("first_activity")
-                    if last_act is not None and since_iso is not None and last_act < since_iso:
-                        continue
-                    if first_act is not None and first_act > until_iso:
-                        continue
-                    if (
+                    if not is_unbounded:
+                        if last_act is not None and since_iso is not None and last_act < since_iso:
+                            continue
+                        if first_act is not None and first_act > until_iso:
+                            continue
+                    all_models_match = True
+                    if model_filter is not None:
+                        cached_models = [str(m.get("model") or "") for m in (full_summary.get("models") or [])]
+                        if not cached_models:
+                            continue
+                        matched_flags = [model_filter(m) for m in cached_models]
+                        if not any(matched_flags):
+                            continue
+                        all_models_match = all(matched_flags)
+                    within_time = is_unbounded or (
                         first_act is not None
                         and last_act is not None
                         and since_iso is not None
                         and first_act >= since_iso
                         and last_act <= until_iso
-                    ):
+                    )
+                    if within_time and all_models_match:
                         window_summaries[cid_key] = full_summary
                     else:
                         try:
@@ -1516,8 +1568,9 @@ def analyze_leaderboard(
                                 pricing_catalog=pricing_catalog,
                                 env=environ,
                                 now=now_dt,
-                                since=since_dt,
-                                until=until_dt,
+                                since=None if is_unbounded else since_dt,
+                                until=None if is_unbounded else until_dt,
+                                model_filter=model_filter,
                             )
                         except (OSError, ValueError):
                             continue
@@ -1708,6 +1761,7 @@ def analyze_leaderboard(
         "activity": activity,
         "leaderboard": top_entries,
         "quota": resolved_quota,
+        "quota_buckets": quota_buckets_public,
     }
 
     if norm_scope == "unified":

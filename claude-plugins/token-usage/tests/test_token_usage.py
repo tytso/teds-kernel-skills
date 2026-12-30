@@ -3416,5 +3416,340 @@ class TestInvalidProfileClaude(unittest.TestCase):
             self.assertNotIn("--app-data-dir", cmd)
 
 
+class TestQuotaBucketLeaderboard(unittest.TestCase):
+    def _sample_quota(self, now: datetime) -> dict:
+        # Weekly reset in 6d 22h -> only 2h elapsed; Sonnet weekly reset in 3d.
+        t5 = (now + timedelta(hours=3)).strftime("%b %d, %Y, %I:%M%p (UTC)").replace("AM", "am").replace("PM", "pm")
+        tw = (now + timedelta(days=6, hours=22)).strftime("%b %d, %Y, %I:%M%p (UTC)").replace("AM", "am").replace("PM", "pm")
+        ts = (now + timedelta(days=3)).strftime("%b %d, %Y, %I:%M%p (UTC)").replace("AM", "am").replace("PM", "pm")
+        text = (
+            f"Current session: 12% used (resets {t5})\n"
+            f"Current week (all models): 5% used (resets {tw})\n"
+            f"Current week (Sonnet only): 20% used (resets {ts})\n"
+        )
+        return token_usage.parse_claude_usage_text(text, now=now)
+
+    def _write_session(self, config_dir: Path, sid: str, entries: list) -> None:
+        tx = config_dir / "projects" / "proj-a" / f"{sid}.jsonl"
+        tx.parent.mkdir(parents=True, exist_ok=True)
+        tx.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+    def _msg(self, mid: str, model: str, ts: datetime, inp: int = 1000, out: int = 200) -> dict:
+        return {
+            "type": "assistant",
+            "timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "message": {
+                "id": mid,
+                "model": model,
+                "usage": {
+                    "input_tokens": inp,
+                    "output_tokens": out,
+                },
+            },
+        }
+
+    def test_extract_filter_granularity_and_unified_rejection(self) -> None:
+        now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+        quota = self._sample_quota(now)
+        buckets = token_usage.extract_quota_buckets(quota)
+        self.assertEqual([b["id"] for b in buckets], ["all-models-5h", "all-models-weekly", "sonnet-only-weekly"])
+        self.assertEqual([b["max_hours"] for b in buckets], [5.0, 168.0, 168.0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / ".claude"
+            self._write_session(cfg, "11111111-1111-4111-8111-111111111111", [
+                self._msg("m1", "claude-opus-4-6", now - timedelta(hours=1), inp=5000, out=500),
+            ])
+            self._write_session(cfg, "22222222-2222-4222-8222-222222222222", [
+                self._msg("m2", "claude-sonnet-4-6", now - timedelta(hours=1), inp=2000, out=300),
+            ])
+            self._write_session(cfg, "33333333-3333-4333-8333-333333333333", [
+                self._msg("m3", "claude-opus-4-6", now - timedelta(minutes=30), inp=4000, out=400),
+                self._msg("m4", "claude-sonnet-4-6", now - timedelta(minutes=20), inp=1000, out=100),
+            ])
+
+            # Sonnet-only weekly bucket filters out Opus-only session & Opus calls in mixed session.
+            rep_sonnet = history_index.analyze_leaderboard(
+                token_usage,
+                app_data_dir=str(cfg),
+                quota_data=quota,
+                quota_bucket="sonnet-only-weekly",
+                now=now,
+                use_cache=False,
+            )
+            self.assertEqual(rep_sonnet["window"]["mode"], "quota_bucket")
+            self.assertEqual(rep_sonnet["activity"]["granularity"], "1h")
+            self.assertEqual(
+                {e["conversation_id"] for e in rep_sonnet["leaderboard"]},
+                {"22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"},
+            )
+            c3 = next(e for e in rep_sonnet["leaderboard"] if e["conversation_id"].startswith("33333333"))
+            self.assertEqual(c3["combined_totals"]["total_tokens"], 1100)
+
+            # All-models weekly bucket has only 2h elapsed, yet max_hours=168 -> '1h' granularity.
+            rep_wk = history_index.analyze_leaderboard(
+                token_usage,
+                app_data_dir=str(cfg),
+                quota_data=quota,
+                quota_bucket="all-models-weekly",
+                now=now,
+                use_cache=False,
+            )
+            self.assertEqual(rep_wk["activity"]["granularity"], "1h")
+            self.assertEqual(rep_wk["total_sessions"], 3)
+
+            # Unified scope rejects quota_bucket.
+            with self.assertRaises(ValueError):
+                history_index.analyze_leaderboard(
+                    token_usage,
+                    scope="unified",
+                    quota_data=quota,
+                    quota_bucket="all-models-5h",
+                    now=now,
+                    use_cache=False,
+                )
+            mcp_err = mcp_server._handle_leaderboard_tool({}, {"scope": "unified", "quota_bucket": "all-models-5h"})
+            self.assertTrue(mcp_err["isError"])
+            self.assertIn("scope='unified'", mcp_err["content"][0]["text"])
+
+            # New cataloged model group (e.g. "Current week (Fable)") filters to Fable models rather than all models.
+            fable_quota = token_usage.parse_claude_usage_text(
+                f"Current week (Fable): 10% used (resets {(now + timedelta(days=3)).strftime('%b %d, %Y, %I:%M%p (UTC)').replace('AM', 'am').replace('PM', 'pm')})\n",
+                now=now,
+            )
+            rep_fable = history_index.analyze_leaderboard(
+                token_usage,
+                app_data_dir=str(cfg),
+                quota_data=fable_quota,
+                quota_bucket="fable-weekly",
+                now=now,
+                use_cache=False,
+            )
+            self.assertEqual(rep_fable["total_sessions"], 0)
+
+            # Unrecognised group matching no catalog model raises ValueError.
+            mystery_quota = token_usage.parse_claude_usage_text(
+                f"Current week (Mystery tier): 10% used (resets {(now + timedelta(days=3)).strftime('%b %d, %Y, %I:%M%p (UTC)').replace('AM', 'am').replace('PM', 'pm')})\n",
+                now=now,
+            )
+            with self.assertRaises(ValueError):
+                history_index.analyze_leaderboard(
+                    token_usage,
+                    app_data_dir=str(cfg),
+                    quota_data=mystery_quota,
+                    quota_bucket="mystery-tier-weekly",
+                    now=now,
+                    use_cache=False,
+                )
+
+            # 0% used with no reset time produces an empty window rather than trailing history.
+            reset_quota = token_usage.parse_claude_usage_text("Current session: 0% used\n", now=now)
+            rep_empty = history_index.analyze_leaderboard(
+                token_usage,
+                app_data_dir=str(cfg),
+                quota_data=reset_quota,
+                quota_bucket="all-models-5h",
+                now=now,
+                use_cache=False,
+            )
+            self.assertEqual(rep_empty["total_sessions"], 0)
+            self.assertEqual(rep_empty["window"]["hours"], 0.0)
+
+            # When quota is not requested in harness mode, quota_buckets is None.
+            rep_noq = history_index.analyze_leaderboard(
+                token_usage,
+                app_data_dir=str(cfg),
+                include_quota=False,
+                now=now,
+                use_cache=False,
+            )
+            self.assertIsNone(rep_noq["quota_buckets"])
+
+    def test_quota_bucket_cached_reset_boundary(self) -> None:
+        reset_iso = "2026-12-30T12:00:10Z"
+        cached_quota = {
+            "available": True,
+            "groups": [
+                {
+                    "name": "All models",
+                    "buckets": [
+                        {
+                            "id": "all-models-5h",
+                            "window": "5h",
+                            "window_label": "5-Hour",
+                            "remaining_percent": 75.0,
+                            "used_percent": 25.0,
+                            "reset_time": reset_iso,
+                        }
+                    ],
+                }
+            ],
+        }
+        before = datetime(2026, 12, 30, 12, 0, 5, tzinfo=timezone.utc)
+        at_reset = datetime(2026, 12, 30, 12, 0, 10, tzinfo=timezone.utc)
+        after = datetime(2026, 12, 30, 12, 0, 20, tzinfo=timezone.utc)
+
+        self.assertFalse(token_usage.quota_has_expired_reset(cached_quota, now=before))
+        self.assertTrue(token_usage.quota_has_expired_reset(cached_quota, now=at_reset))
+        self.assertTrue(token_usage.quota_has_expired_reset(cached_quota, now=after))
+
+        w_before, s_before, u_before, _ = token_usage.resolve_quota_bucket_window("all-models-5h", cached_quota, now=before)
+        self.assertEqual(s_before, datetime(2026, 12, 30, 7, 0, 10, tzinfo=timezone.utc))
+        self.assertEqual(u_before, before)
+        self.assertIsNone(w_before["fallback_reason"])
+
+        w_at, s_at, u_at, _ = token_usage.resolve_quota_bucket_window("all-models-5h", cached_quota, now=at_reset)
+        self.assertEqual(s_at, at_reset)
+        self.assertEqual(u_at, at_reset)
+        self.assertIsNone(w_at["reset_time"])
+        self.assertIn("stale", (w_at["fallback_reason"] or "").lower())
+
+        w_after, s_after, u_after, _ = token_usage.resolve_quota_bucket_window("all-models-5h", cached_quota, now=after)
+        self.assertEqual(s_after, at_reset)
+        self.assertEqual(u_after, after)
+        self.assertIsNone(w_after["reset_time"])
+        self.assertIn("stale", (w_after["fallback_reason"] or "").lower())
+
+        past_quota = {
+            "available": True,
+            "groups": [
+                {
+                    "name": "All models",
+                    "buckets": [
+                        {"id": "all-models-5h", "window": "5h", "reset_time": "2020-01-01T00:00:00Z", "used_percent": 10.0}
+                    ],
+                }
+            ],
+        }
+        mcp_server._quota_cache.clear()
+        mcp_server._quota_cache["__default__"] = (time.monotonic(), past_quota)
+        with mock.patch.object(mcp_server.preferences, "host_config_env", return_value={}), \
+             mock.patch.object(token_usage, "fetch_quota_usage", return_value={"available": False, "error": "offline"}) as mf:
+            got = mcp_server._get_quota_cached()
+            self.assertEqual(mf.call_count, 1)
+            self.assertEqual(got, past_quota)
+        mcp_server._quota_cache.clear()
+
+    def test_quota_bucket_hydrate_preserves_scope_in_node(self) -> None:
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            if os.environ.get("TOKEN_USAGE_REQUIRE_NODE"):
+                self.fail("node is required when TOKEN_USAGE_REQUIRE_NODE is set")
+            self.skipTest("node not available")
+        app_html = Path(__file__).resolve().parents[1] / "ui" / "app.html"
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const m = html.match(/<script>([\s\S]*?)<\/script>/);
+assert(m);
+function boot() {
+  const byId = {};
+  function makeNode(tag, id) {
+    const n = {
+      tagName: tag.toUpperCase(), id: id || '', className: '', textContent: '', value: '', checked: true,
+      disabled: false, hidden: false, readOnly: false, style: {}, attrs: {}, children: [], listeners: {},
+      classList: {
+        add(c) { if (!n.className.split(/\s+/).includes(c)) n.className = (n.className + ' ' + c).trim(); },
+        remove(c) { n.className = n.className.split(/\s+/).filter(x => x && x !== c).join(' '); },
+        toggle(c, on) { if (on) this.add(c); else this.remove(c); }
+      },
+      appendChild(c) { n.children.push(c); c.parentNode = n; return c; },
+      removeChild(c) { n.children = n.children.filter(x => x !== c); return c; },
+      get firstChild() { return n.children[0] || null; },
+      get childNodes() { return n.children; },
+      setAttribute(k, v) { n.attrs[k] = String(v); },
+      getAttribute(k) { return n.attrs[k] || null; },
+      addEventListener(ev, fn) { (n.listeners[ev] = n.listeners[ev] || []).push(fn); },
+      click() { (n.listeners.click || []).forEach(fn => fn({ preventDefault() {} })); },
+      focus() {}, select() {}
+    };
+    if (id) byId[id] = n;
+    return n;
+  }
+  ['app','view-tabs','tab-session','tab-breakdown','tab-leaderboard','conv-chip','subagents-label','subagents-toggle',
+   'live-btn','expand-btn','refresh-btn','settings-btn','settings-panel','banner','notice','content','footer-note','updated-at'
+  ].forEach(id => makeNode(id === 'subagents-toggle' ? 'input' : 'div', id));
+  const sent = []; let onMsg = null;
+  const win = { innerWidth: 900, parent: { postMessage(p) { sent.push(p); } }, addEventListener(ev, fn) { if (ev === 'message') onMsg = fn; }, matchMedia() { return { matches: false }; }, requestAnimationFrame(fn) { fn(); return 1; } };
+  const doc = { documentElement: makeNode('html'), body: makeNode('body'), getElementById(id) { return byId[id] || null; }, createElement(t) { return makeNode(t); }, createElementNS(_ns, t) { return makeNode(t); }, createTextNode(t) { return { nodeType: 3, textContent: String(t), children: [] }; }, addEventListener() {}, execCommand() { return true; } };
+  vm.runInNewContext(m[1], { window: win, document: doc, navigator: {}, console, setTimeout, clearTimeout, setInterval, clearInterval, Date, Math, Map, Set, WeakMap, Promise, JSON, Number, String, Boolean, Array, Object, RegExp, Error, isNaN, isFinite });
+  const initReq = sent.find(x => x.method === 'ui/initialize');
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: initReq.id, result: { hostCapabilities: { serverTools: {} }, hostContext: {} } } });
+  return { byId, sent, win, onMsg };
+}
+const flush = () => new Promise(r => setImmediate(r));
+const findAll = (n, pred, acc = []) => { if (!n) return acc; if (pred(n)) acc.push(n); (n.children || []).forEach(c => findAll(c, pred, acc)); return acc; };
+const buckets = [{ id: 'all-models-5h', label: '5h', group: 'All models', window: '5h', window_label: '5-Hour', max_hours: 5.0, remaining_percent: 80.0, used_percent: 20.0, resets_in: '3h' }];
+(async () => {
+  const p = boot();
+  await flush();
+  p.sent.length = 0;
+  p.onMsg({ source: p.win.parent, origin: 'https://host', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-input', params: { arguments: { limit: 3, include_subagents: false, use_cache: false } } } });
+  p.onMsg({ source: p.win.parent, origin: 'https://host', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', limit: 3, include_subagents: false,
+      window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 3, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 333, calls: 3, cache_hit_rate: 0, cost_usd: 0.03, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] },
+      leaderboard: [
+        { conversation_id: 'c1', name: 'One', total_tokens: 150, cost_usd: 0.015, calls: 1 },
+        { conversation_id: 'c2', name: 'Two', total_tokens: 100, cost_usd: 0.01, calls: 1 },
+        { conversation_id: 'c3', name: 'Three', total_tokens: 83, cost_usd: 0.005, calls: 1 }
+      ],
+      quota_buckets: null
+    }
+  } } });
+  await flush();
+  const hReq = p.sent.find(x => x.method === 'tools/call' && x.params.name === 'get_token_usage_leaderboard');
+  assert(hReq, 'expected hydrate request');
+  assert.strictEqual(hReq.params.arguments.limit, 3);
+  assert.strictEqual(hReq.params.arguments.include_subagents, false);
+  assert.strictEqual(hReq.params.arguments.use_cache, false);
+  assert.strictEqual(hReq.params.arguments.include_quota, true);
+  p.onMsg({ source: p.win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: hReq.id, result: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', limit: 25, include_subagents: true,
+      window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 9, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 9999, calls: 9, cache_hit_rate: 0, cost_usd: 0.99, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] },
+      leaderboard: [{ conversation_id: 'c9', name: 'Other', total_tokens: 9999, cost_usd: 0.99, calls: 9 }],
+      quota: { available: true }, quota_buckets: buckets
+    }
+  } } });
+  await flush();
+  const kpiVals = findAll(p.byId.content, n => n.className === 'kpi-value').map(n => n.textContent);
+  assert.strictEqual(kpiVals[0], '333', 'displayed total tokens must stay fixed after hydration');
+  assert.strictEqual(findAll(p.byId.content, n => String(n.className || '').includes('bucket-filter-bar')).length, 1);
+
+  const p2 = boot();
+  await flush();
+  p2.sent.length = 0;
+  p2.onMsg({ source: p2.win.parent, origin: 'https://host', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-input', params: { arguments: { limit: 3, include_subagents: false, include_quota: false } } } });
+  p2.onMsg({ source: p2.win.parent, origin: 'https://host', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: {
+    structuredContent: {
+      mode: 'leaderboard', scope: 'harness', limit: 3, include_subagents: false,
+      window: { spec: 'all', mode: 'all', label: 'All Time', until: '2026-12-30T12:00:00Z' },
+      sort_by: 'tokens', total_sessions: 3, unified_rollup_enabled: true,
+      combined_totals: { total_tokens: 333, calls: 3, cache_hit_rate: 0, cost_usd: 0.03, unpriced_calls: 0 },
+      combined_models: [], activity: { active_days: 1, daily_series: [], granularity: '1d', bucket_series: [] },
+      leaderboard: [], quota_buckets: null
+    }
+  } } });
+  await flush();
+  assert.strictEqual(p2.sent.filter(x => x.method === 'tools/call').length, 0, 'explicit include_quota: false must not auto-hydrate');
+  console.log('CLAUDE_HYDRATE_SCOPE_OK');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-e", script, str(app_html)], capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        self.assertIn("CLAUDE_HYDRATE_SCOPE_OK", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

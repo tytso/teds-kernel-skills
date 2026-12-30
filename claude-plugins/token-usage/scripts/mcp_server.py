@@ -110,11 +110,17 @@ def _get_quota_cached(
     hc_env = preferences.host_config_env()
     cache_key = claude_bin or hc_env.get("TOKEN_USAGE_CLAUDE_BIN") or "__default__"
     now_mono = time.monotonic()
+    stale_fallback: Optional[Dict[str, Any]] = None
     if not force_refresh:
         cached = _quota_cache.get(cache_key)
         if cached is not None and (now_mono - cached[0]) < QUOTA_CACHE_TTL_SECONDS:
-            return cached[1]
+            if not token_usage.quota_has_expired_reset(cached[1]):
+                return cached[1]
+            if isinstance(cached[1], Mapping) and cached[1].get("available"):
+                stale_fallback = cached[1]
     fresh = token_usage.fetch_quota_usage(claude_bin=claude_bin, env=hc_env)
+    if (not isinstance(fresh, Mapping) or not fresh.get("available")) and stale_fallback is not None:
+        return stale_fallback
     _quota_cache[cache_key] = (now_mono, fresh)
     return fresh
 
@@ -496,9 +502,17 @@ LEADERBOARD_TOOL_DEFINITION: Dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "'all' (default), '<N>d' such as '7d' or '30d', a number of hours "
-                    "or '<N>h', '5h' (current 5-hour quota bucket), or 'weekly'."
+                    "or '<N>h', '5h' (current 5-hour quota bucket), or 'weekly'. Ignored when quota_bucket is set."
                 ),
                 "default": "all",
+            },
+            "quota_bucket": {
+                "type": "string",
+                "description": (
+                    "Optional harness quota bucket ID (e.g. 'all-models-5h', 'all-models-weekly', "
+                    "'sonnet-only-weekly') to filter sessions and usage to that rolling bucket. "
+                    "Only valid with scope='harness'."
+                ),
             },
             "scope": {
                 "type": "string",
@@ -1151,6 +1165,7 @@ def _handle_leaderboard_tool(params: Mapping[str, Any], arguments: Mapping[str, 
         return _tool_error(disabled)
     allowed_keys = {
         "window",
+        "quota_bucket",
         "scope",
         "sort_by",
         "limit",
@@ -1165,6 +1180,7 @@ def _handle_leaderboard_tool(params: Mapping[str, Any], arguments: Mapping[str, 
     if unknown:
         return _tool_error(f"Unknown argument(s): {', '.join(unknown)}")
     window = arguments.get("window", "all")
+    quota_bucket = arguments.get("quota_bucket")
     scope = arguments.get("scope", "harness")
     sort_by = arguments.get("sort_by", "tokens")
     limit = arguments.get("limit", history_index.DEFAULT_LEADERBOARD_LIMIT)
@@ -1172,6 +1188,8 @@ def _handle_leaderboard_tool(params: Mapping[str, Any], arguments: Mapping[str, 
     fmt = arguments.get("format", "markdown")
     if not isinstance(window, str) or not window.strip():
         return _tool_error("window must be a non-empty string.")
+    if quota_bucket is not None and (not isinstance(quota_bucket, str) or not quota_bucket.strip()):
+        return _tool_error("quota_bucket must be a non-empty string.")
     if not isinstance(scope, str) or scope not in ("harness", "unified"):
         return _tool_error("scope must be 'harness' or 'unified'.")
     if not isinstance(sort_by, str):
@@ -1196,6 +1214,10 @@ def _handle_leaderboard_tool(params: Mapping[str, Any], arguments: Mapping[str, 
 
     # Validate scope='unified' preconditions BEFORE invoking quota subprocess.
     if scope == "unified":
+        if quota_bucket is not None:
+            return _tool_error(
+                "quota_bucket cannot be used with scope='unified' because each coding harness has its own quota buckets."
+            )
         if app_data_dir is not None:
             return _tool_error("scope='unified' cannot be combined with an explicit app_data_dir override.")
         if not flags["include_subagents"]:
@@ -1216,13 +1238,15 @@ def _handle_leaderboard_tool(params: Mapping[str, Any], arguments: Mapping[str, 
             if (app_data_dir is not None and app_data_dir)
             else None
         )
-        token_usage.parse_time_window_spec(window)
+        if quota_bucket is None:
+            token_usage.parse_time_window_spec(window)
     except ValueError as exc:
         return _tool_error(str(exc))
 
+    need_quota = bool(flags["include_quota"] or quota_bucket is not None)
     quota_data = (
         _get_quota_cached(force_refresh=flags["force_refresh_quota"])
-        if flags["include_quota"]
+        if need_quota
         else None
     )
     try:
@@ -1240,6 +1264,7 @@ def _handle_leaderboard_tool(params: Mapping[str, Any], arguments: Mapping[str, 
             allow_export=False,
             peer_cache=_peer_cache,
             meta_cache=_own_meta_cache,
+            quota_bucket=quota_bucket,
         )
     except (ValueError, OSError, sqlite3.Error) as exc:
         return _tool_error(str(exc))

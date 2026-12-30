@@ -661,6 +661,19 @@
       justify-content: space-between;
       gap: 8px;
     }
+    .bucket-filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-top: -2px;
+    }
+    .bucket-filter-label {
+      font-size: 11px;
+      font-weight: 550;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
     .pill-group {
       display: inline-flex;
       flex-wrap: wrap;
@@ -948,10 +961,16 @@
         lbScope: "harness",
         lbSelectedSourceKey: null,
         lbWindow: "all",
+        lbQuotaBucket: null,
+        lbQuotaBuckets: [],
+        lbQuotaBucketsLoaded: false,
+        lbQuotaBucketsHydrateAttempted: false,
+        inFlightLeaderboardWantedQuota: false,
         lbSort: "tokens",
         lbLimit: 25,
         displayedLbScope: "harness",
         displayedLbWindow: "all",
+        displayedLbQuotaBucket: null,
         displayedLbSort: "tokens",
         drilldownAppDataDir: "",
         drilldownAllSubagents: false,
@@ -2614,19 +2633,22 @@
         var startDate = win && win.since ? new Date(win.since) : null;
         if (startDate && isNaN(startDate.getTime())) startDate = null;
         var winSpec = win && win.spec ? String(win.spec) : "";
+        var winTitleSpec = (win && win.quota_bucket && win.quota_bucket.label) ? String(win.quota_bucket.label) : winSpec;
         var winHours = win && isFiniteNum(win.hours) && Number(win.hours) > 0 ? Number(win.hours) : 0;
         if (!winHours && startDate && endDate.getTime() > startDate.getTime()) {
           winHours = (endDate.getTime() - startDate.getTime()) / 3600000;
         }
+        var winMaxHours = win && isFiniteNum(win.max_hours) && Number(win.max_hours) > 0 ? Number(win.max_hours) : 0;
+        var effWinHours = winMaxHours > 0 ? winMaxHours : winHours;
 
         // <= 24h: 4 quarter-hour rows x N local-hour columns (DST offset-disambiguated).
         if (gran === "15m" && (bucketSeries.length > 0 || forceEmpty)) {
           var endHourMs = floorLocalHourMs(endDate);
-          var spanHours = Math.max(1, Math.min(26, winHours > 0 ? Math.ceil(winHours) + (startDate ? 1 : 0) : 24));
+          var spanHours = Math.max(1, Math.min(26, effWinHours > 0 ? Math.ceil(effWinHours) + (startDate && !winMaxHours ? 1 : 0) : 24));
           if (startDate) {
             var startHourMs = floorLocalHourMs(startDate);
             var actualH = Math.round((endHourMs - startHourMs) / 3600000) + 1;
-            if (actualH >= 1 && actualH <= 26) spanHours = actualH;
+            if (actualH > spanHours && actualH <= 26) spanHours = actualH;
           }
           var g15 = groupBuckets(bucketSeries, function (dt) {
             return fmtLocalDayKey(dt) + "T" + pad2(dt.getHours()) + ":" + pad2(Math.floor(dt.getMinutes() / 15) * 15) + "@" + dt.getTimezoneOffset();
@@ -2657,7 +2679,7 @@
           });
           var pk15 = g15.peak;
           return heatCard(
-            "Activity (" + (winSpec || spanHours + "h") + " \u00b7 15 min)" + titleSuffix,
+            "Activity (" + (winTitleSpec || spanHours + "h") + " \u00b7 15 min)" + titleSuffix,
             fmtInt(g15.active) + " active 15-min " + (g15.active === 1 ? "slot" : "slots"),
             m15,
             "Tokens per 15 minutes over the last " + spanHours + " hours",
@@ -2669,11 +2691,11 @@
         // <= 7d: N local-day rows x 24 local-hour columns (omit sessions in unified 1h since 15m buckets merge).
         if (gran === "1h" && (bucketSeries.length > 0 || forceEmpty)) {
           var endDay = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
-          var spanDays = Math.max(1, Math.min(14, winHours > 0 ? Math.ceil(winHours / 24) : 7));
+          var spanDays = Math.max(1, Math.min(14, effWinHours > 0 ? Math.ceil(effWinHours / 24) : 7));
           if (startDate) {
             var startDay = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate());
             var actualD = Math.round((endDay.getTime() - startDay.getTime()) / 86400000) + 1;
-            if (actualD >= 1 && actualD <= 14) spanDays = actualD;
+            if (actualD > spanDays && actualD <= 14) spanDays = actualD;
           }
           var g1h = groupBuckets(bucketSeries, function (dt) {
             return fmtLocalDayKey(dt) + "T" + pad2(dt.getHours());
@@ -2698,7 +2720,7 @@
           }
           var pk1h = g1h.peak;
           return heatCard(
-            "Activity (" + (winSpec || spanDays + "d") + " \u00b7 hourly)" + titleSuffix,
+            "Activity (" + (winTitleSpec || spanDays + "d") + " \u00b7 hourly)" + titleSuffix,
             fmtInt(g1h.active) + " active " + (g1h.active === 1 ? "hour" : "hours") + " \u00b7 " +
               fmtInt(activity.active_days || 0) + " active days",
             m1h,
@@ -2711,11 +2733,11 @@
         // <= 35d: 4 local 6-hour rows x N local-day columns.
         if (gran === "6h" && (bucketSeries.length > 0 || forceEmpty)) {
           var endDay30 = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
-          var spanDays30 = Math.max(7, Math.min(36, winHours > 0 ? Math.ceil(winHours / 24) : 30));
+          var spanDays30 = Math.max(7, Math.min(36, effWinHours > 0 ? Math.ceil(effWinHours / 24) : 30));
           if (startDate) {
             var startDay30 = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate());
             var actualD30 = Math.round((endDay30.getTime() - startDay30.getTime()) / 86400000) + 1;
-            if (actualD30 >= 7 && actualD30 <= 36) spanDays30 = actualD30;
+            if (actualD30 > spanDays30 && actualD30 <= 36) spanDays30 = actualD30;
           }
           var g6h = groupBuckets(bucketSeries, function (dt) {
             return fmtLocalDayKey(dt) + "#" + Math.floor(dt.getHours() / 6);
@@ -2747,7 +2769,7 @@
           var pk6h = g6h.peak;
           var pkBlk = pk6h ? Math.floor(pk6h.dt.getHours() / 6) : 0;
           return heatCard(
-            "Activity (" + (winSpec || spanDays30 + "d") + " \u00b7 6 hours)" + titleSuffix,
+            "Activity (" + (winTitleSpec || spanDays30 + "d") + " \u00b7 6 hours)" + titleSuffix,
             note30.join(" \u00b7 "),
             m6h,
             "Tokens per 6-hour block over the last " + spanDays30 + " days",
@@ -3026,7 +3048,8 @@
             btn.addEventListener("click", function () {
               if (state.lbScope === sc[0]) return;
               state.lbScope = sc[0];
-              if (sc[0] !== "unified") state.lbSelectedSourceKey = null;
+              if (sc[0] === "unified") state.lbQuotaBucket = null;
+              else state.lbSelectedSourceKey = null;
               if (can) triggerLeaderboardRefresh();
               else renderActiveView();
             });
@@ -3037,10 +3060,12 @@
         if (can) {
           var pills = makeEl("div", "pill-group");
           [["24h", "24h"], ["7d", "7d"], ["30d", "30d"], ["all", "All Time"]].forEach(function (w) {
-            var pill = makeEl("button", "pill" + (state.lbWindow === w[0] ? " active" : ""), w[1]);
+            var isWinActive = !state.lbQuotaBucket && state.lbWindow === w[0];
+            var pill = makeEl("button", "pill" + (isWinActive ? " active" : ""), w[1]);
             pill.type = "button";
-            pill.setAttribute("aria-pressed", state.lbWindow === w[0] ? "true" : "false");
+            pill.setAttribute("aria-pressed", isWinActive ? "true" : "false");
             pill.addEventListener("click", function () {
+              state.lbQuotaBucket = null;
               state.lbWindow = w[0];
               triggerLeaderboardRefresh();
             });
@@ -3051,11 +3076,46 @@
         return bar;
       }
 
+      function renderLeaderboardBucketFilters(report, can) {
+        if (!can || state.lbScope === "unified") return null;
+        var reportHasFreshBuckets = Boolean(report && Array.isArray(report.quota_buckets) && (!report.quota || report.quota.available));
+        var quotaBuckets = reportHasFreshBuckets
+          ? report.quota_buckets
+          : (state.lbQuotaBuckets || []);
+        if (!quotaBuckets.length) return null;
+        var bar = makeEl("div", "bucket-filter-bar");
+        bar.appendChild(makeEl("span", "bucket-filter-label", "Quota buckets"));
+        var pills = makeEl("div", "pill-group");
+        quotaBuckets.forEach(function (b) {
+          if (!b || !b.id) return;
+          var isBActive = state.lbQuotaBucket === b.id;
+          var pill = makeEl("button", "pill" + (isBActive ? " active" : ""), b.label || b.id);
+          pill.type = "button";
+          pill.setAttribute("aria-pressed", isBActive ? "true" : "false");
+          pill.setAttribute("data-quota-bucket", b.id);
+          var tipParts = [];
+          if (b.group) tipParts.push(b.group);
+          if (b.window_label) tipParts.push(b.window_label);
+          if (isFiniteNum(b.remaining_percent)) tipParts.push(fmtPct(b.remaining_percent) + " remaining");
+          if (b.resets_in) tipParts.push("resets in " + b.resets_in);
+          if (tipParts.length > 0) pill.setAttribute("title", tipParts.join(" \u00b7 "));
+          pill.addEventListener("click", function () {
+            state.lbQuotaBucket = (state.lbQuotaBucket === b.id) ? null : b.id;
+            triggerLeaderboardRefresh();
+          });
+          pills.appendChild(pill);
+        });
+        bar.appendChild(pills);
+        return bar;
+      }
+
       function renderLeaderboardView(report) {
         elConvChip.hidden = true;
         var can = canCallTools();
         var filterBar = renderLeaderboardFilters(report, can);
         if (filterBar.childNodes.length > 0) elContent.appendChild(filterBar);
+        var bucketBar = renderLeaderboardBucketFilters(report, can);
+        if (bucketBar) elContent.appendChild(bucketBar);
         if (!report) {
           elContent.appendChild(makeEl("div", "empty-state", "Loading leaderboard..."));
           return;
@@ -3684,6 +3744,20 @@
           showNotice(report.notices.join("\n"));
         }
         if (report.mode === "leaderboard") {
+          if (opts && opts.hydrateOnly && state.lastLeaderboardReport) {
+            var currentScope = state.lastLeaderboardReport.unified ? "unified" : "harness";
+            if (currentScope !== "unified" && Array.isArray(report.quota_buckets)) {
+              if (!report.quota || report.quota.available) {
+                state.lbQuotaBuckets = report.quota_buckets;
+                state.lbQuotaBucketsLoaded = true;
+                state.lastLeaderboardReport = Object.assign({}, state.lastLeaderboardReport, {
+                  quota_buckets: report.quota_buckets
+                });
+              }
+            }
+            renderActiveView();
+            return;
+          }
           if (state.unifiedDisabledInSession && (report.scope === "unified" || report.unified)) {
             if (fromHost) state.pendingToolInputArgs = null;
             if (!fromHost) return;
@@ -3696,10 +3770,44 @@
           var resolvedScope = report.unified ? "unified" : "harness";
           state.lbScope = resolvedScope;
           state.displayedLbScope = resolvedScope;
-          if (resolvedScope !== "unified") state.lbSelectedSourceKey = null;
-          if (report.window && typeof report.window.spec === "string") {
-            state.lbWindow = report.window.spec;
-            state.displayedLbWindow = report.window.spec;
+          if (typeof report.limit === "number" && isFinite(report.limit) && report.limit >= 1) {
+            state.lbLimit = Math.floor(report.limit);
+          } else if (fromHost && state.lbToolArgs && typeof state.lbToolArgs.limit === "number" && isFinite(state.lbToolArgs.limit) && state.lbToolArgs.limit >= 1) {
+            state.lbLimit = Math.floor(state.lbToolArgs.limit);
+          }
+          if (fromHost && resolvedScope !== "unified") {
+            if (typeof report.include_subagents === "boolean") {
+              state.userIncludeSubagents = report.include_subagents;
+            } else if (state.lbToolArgs && typeof state.lbToolArgs.include_subagents === "boolean") {
+              state.userIncludeSubagents = state.lbToolArgs.include_subagents;
+            }
+          }
+          var explicitQuotaOptOut = Boolean(fromHost && state.lbToolArgs && state.lbToolArgs.include_quota === false);
+          if (explicitQuotaOptOut) {
+            state.lbQuotaBucketsHydrateAttempted = true;
+          }
+          var needBucketHydrate = false;
+          if (resolvedScope !== "unified") {
+            state.lbSelectedSourceKey = null;
+            if (Array.isArray(report.quota_buckets)) {
+              if (!report.quota || report.quota.available) {
+                state.lbQuotaBuckets = report.quota_buckets;
+                state.lbQuotaBucketsLoaded = true;
+              }
+            } else if (report.quota_buckets === null && !explicitQuotaOptOut && !state.lbQuotaBucketsLoaded && !state.lbQuotaBucketsHydrateAttempted) {
+              needBucketHydrate = true;
+            }
+          }
+          if (resolvedScope !== "unified" && report.window && report.window.mode === "quota_bucket" && report.window.quota_bucket && report.window.quota_bucket.id) {
+            state.lbQuotaBucket = report.window.quota_bucket.id;
+            state.displayedLbQuotaBucket = report.window.quota_bucket.id;
+          } else {
+            state.lbQuotaBucket = null;
+            state.displayedLbQuotaBucket = null;
+            if (report.window && typeof report.window.spec === "string") {
+              state.lbWindow = report.window.spec;
+              state.displayedLbWindow = report.window.spec;
+            }
           }
           if (typeof report.sort_by === "string") {
             state.lbSort = report.sort_by;
@@ -3713,6 +3821,10 @@
             if (state.liveEnabled) stopLiveWatch("");
           }
           renderActiveView();
+          if (needBucketHydrate && canCallTools() && !state.inFlightRpc) {
+            state.lbQuotaBucketsHydrateAttempted = true;
+            triggerLeaderboardRefresh({ forceQuota: true, hydrateOnly: true });
+          }
           return;
         }
         if (fromHost && state.pendingToolInputArgs) {
@@ -3769,8 +3881,9 @@
         if (next.view === "leaderboard") {
           if (next.lbScope !== undefined) state.lbScope = next.lbScope;
           if (next.lbWindow !== undefined) state.lbWindow = next.lbWindow;
+          if (next.lbQuotaBucket !== undefined) state.lbQuotaBucket = next.lbQuotaBucket;
           if (next.lbSort !== undefined) state.lbSort = next.lbSort;
-          triggerLeaderboardRefresh();
+          triggerLeaderboardRefresh(next.opts);
         }
         else if (next.view === "breakdown") triggerBreakdownRefresh(next.opts);
         else triggerRefresh(next.forceQuota, next.includeQuota, next.overrideCid, next.opts);
@@ -3824,6 +3937,7 @@
           if (!fromHost && opts && opts.isLeaderboard && opts.selGen === state.selectionGen && opts.reqGen === state.requestGen) {
             state.lbScope = state.displayedLbScope;
             state.lbWindow = state.displayedLbWindow;
+            state.lbQuotaBucket = state.displayedLbQuotaBucket;
             state.lbSort = state.displayedLbSort;
             if (state.activeView === "leaderboard") renderActiveView();
           }
@@ -3848,7 +3962,7 @@
           }
         }
         if (report && typeof report === "object") {
-          renderReport(report, { fromHost: fromHost });
+          renderReport(report, { fromHost: fromHost, hydrateOnly: Boolean(opts && opts.hydrateOnly) });
         } else {
           showBanner("The token usage server returned no report.");
         }
@@ -3996,15 +4110,31 @@
         triggerRefresh(false, false, cid);
       }
 
-      function triggerLeaderboardRefresh() {
+      function triggerLeaderboardRefresh(opts) {
         if (!canCallTools()) return Promise.resolve();
         if (state.inFlightRpc) {
           state.selectionGen += 1;
+          var prevQueuedOpts = (state.pendingNavigationRefresh && state.pendingNavigationRefresh.view === "leaderboard")
+            ? state.pendingNavigationRefresh.opts
+            : null;
+          if (!state.lbQuotaBucketsLoaded && (state.inFlightLeaderboardWantedQuota || (prevQueuedOpts && prevQueuedOpts.forceQuota))) {
+            state.lbQuotaBucketsHydrateAttempted = false;
+          }
+          var carryQuota = Boolean(
+            (opts && opts.forceQuota) ||
+            (!state.lbQuotaBucketsLoaded && (state.inFlightLeaderboardWantedQuota || (prevQueuedOpts && prevQueuedOpts.forceQuota)))
+          );
+          var carryRefresh = Boolean((opts && opts.refreshQuota) || (prevQueuedOpts && prevQueuedOpts.refreshQuota));
+          var queuedOpts = (carryQuota || carryRefresh)
+            ? { forceQuota: carryQuota, refreshQuota: carryRefresh }
+            : opts;
           state.pendingNavigationRefresh = {
             view: "leaderboard",
             lbScope: state.lbScope,
             lbWindow: state.lbWindow,
-            lbSort: state.lbSort
+            lbQuotaBucket: state.lbQuotaBucket,
+            lbSort: state.lbSort,
+            opts: queuedOpts
           };
           if (state.activeView === "leaderboard") renderActiveView();
           return Promise.resolve();
@@ -4015,34 +4145,55 @@
         var reqGen = state.requestGen;
         var selGen = state.selectionGen;
         showBanner("");
+        var hydrateOnly = Boolean(opts && opts.hydrateOnly);
         // The desktop host takes a second or two to relay the call: show the
         // chosen pill and sort now, with the old rows dimmed until the reply.
-        if (state.activeView === "leaderboard" && state.lastLeaderboardReport) renderActiveView();
+        if (!hydrateOnly && state.activeView === "leaderboard" && state.lastLeaderboardReport) renderActiveView();
         else updateRefreshControl();
+        var forceQuota = Boolean(opts && opts.forceQuota);
+        var wantQuota = state.lbScope !== "unified" && (
+          forceQuota ||
+          Boolean(state.lbQuotaBucket) ||
+          (!state.lbQuotaBucketsLoaded && !state.lbQuotaBucketsHydrateAttempted)
+        );
+        if (wantQuota) state.lbQuotaBucketsHydrateAttempted = true;
+        state.inFlightLeaderboardWantedQuota = wantQuota;
         var args = {
           window: state.lbWindow,
           scope: state.lbScope,
           sort_by: state.lbSort,
           limit: state.lbLimit,
           include_subagents: includeSubagents(),
-          include_quota: false,
+          include_quota: wantQuota,
           // JSON in the text content: some hosts drop structuredContent
           // and _meta from calls the panel makes, so the report has to travel as text.
           format: "json"
         };
+        if (wantQuota && opts && opts.refreshQuota) {
+          args.force_refresh_quota = true;
+        }
+        if (state.lbScope !== "unified" && state.lbQuotaBucket) {
+          args.quota_bucket = state.lbQuotaBucket;
+        }
         if (state.lbScope !== "unified" && typeof state.lbToolArgs.app_data_dir === "string" && state.lbToolArgs.app_data_dir) {
           args.app_data_dir = state.lbToolArgs.app_data_dir;
         }
+        if (state.lbToolArgs && typeof state.lbToolArgs.use_cache === "boolean") {
+          args.use_cache = state.lbToolArgs.use_cache;
+        }
         return sendRequest("tools/call", { name: TOOL_LEADERBOARD, arguments: args }, REPORT_REQUEST_TIMEOUT_MS).then(function (result) {
           state.inFlightRpc = false;
-          handleToolResult(result, { fromHost: false, fromLive: false, isLeaderboard: true, selGen: selGen, reqGen: reqGen });
+          state.inFlightLeaderboardWantedQuota = false;
+          handleToolResult(result, { fromHost: false, fromLive: false, isLeaderboard: true, selGen: selGen, reqGen: reqGen, hydrateOnly: hydrateOnly });
           drainPendingNavigationRefresh();
         }).catch(function (err) {
           state.inFlightRpc = false;
+          state.inFlightLeaderboardWantedQuota = false;
           state.loading = false;
           if (selGen === state.selectionGen && reqGen === state.requestGen) {
             state.lbScope = state.displayedLbScope;
             state.lbWindow = state.displayedLbWindow;
+            state.lbQuotaBucket = state.displayedLbQuotaBucket;
             state.lbSort = state.displayedLbSort;
             if (state.activeView === "leaderboard") renderActiveView();
             else updateRefreshControl();
@@ -4170,7 +4321,7 @@
       window.addEventListener("message", handleMessage);
 
       elRefreshBtn.addEventListener("click", function () {
-        if (state.activeView === "leaderboard") triggerLeaderboardRefresh();
+        if (state.activeView === "leaderboard") triggerLeaderboardRefresh({ forceQuota: true, refreshQuota: true });
         else if (state.activeView === "breakdown") triggerBreakdownRefresh();
         else triggerRefresh(true, !state.isDrilldown);
       });
