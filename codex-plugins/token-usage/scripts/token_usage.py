@@ -3639,6 +3639,14 @@ def _append_markdown_model_table(
         )
 
 
+def _index_status_note(report: Mapping[str, Any]) -> str:
+    """Say why a leaderboard with index_refresh_pending shows a cached snapshot."""
+    error = report.get("index_refresh_error")
+    if error:
+        return f"local index could not be updated ({_strip_control_chars(error)})"
+    return "local index refresh in progress"
+
+
 def _escape_markdown_cell(text: Any) -> str:
     """Keep free-form strings from breaking tables, injecting Markdown, or triggering KaTeX."""
     return _MD_ESCAPE_RE.sub(r"\\\1", _strip_control_chars(text))
@@ -4657,7 +4665,7 @@ def _unified_coverage_notes(report: Mapping[str, Any], unified: Mapping[str, Any
     elif cov.get("has_archived_history") and cov.get("archived_before_min"):
         notes.append(f"includes archived history before {cov['archived_before_min']}")
     if report.get("index_refresh_pending"):
-        notes.append("local index refresh in progress")
+        notes.append(_index_status_note(report))
     exp = unified.get("export") or {}
     if exp.get("error"):
         notes.append(f"export error: {_strip_control_chars(exp['error'])}")
@@ -4762,7 +4770,7 @@ def format_leaderboard_markdown(report: Mapping[str, Any]) -> str:
         f"- **Total Model Calls**: {totals['calls']:,} ({totals['cache_hit_rate']:.1f}% cache hit)",
     ]
     if report.get("index_refresh_pending"):
-        lines.append("- **Index Status**: local index refresh in progress (serving cached snapshot)")
+        lines.append(f"- **Index Status**: {_escape_markdown_cell(_index_status_note(report))} (serving cached snapshot)")
     act_line = _format_activity_line(report.get("activity") or {}, markdown=True)
     if act_line:
         lines.append(f"- **Activity**: {act_line}")
@@ -4858,7 +4866,7 @@ def format_leaderboard_artifact(report: Mapping[str, Any]) -> str:
         f"| **Total Model Calls** | {totals['calls']:,} ({totals['cache_hit_rate']:.1f}% cache hit) |",
     ]
     if report.get("index_refresh_pending"):
-        lines.append("| **Index Status** | Local index refresh in progress (cached snapshot) |")
+        lines.append(f"| **Index Status** | {_escape_markdown_cell(_index_status_note(report))} (cached snapshot) |")
     act_line = _format_activity_line(report.get("activity") or {}, markdown=True)
     if act_line:
         lines.append(f"| **Activity** | {act_line} |")
@@ -4940,7 +4948,7 @@ def format_leaderboard_text(report: Mapping[str, Any]) -> str:
             f"Estimated Cost  : {_format_cost_summary(totals, markdown=False)}",
         ])
         if report.get("index_refresh_pending"):
-            lines.append("Index Status    : local index refresh in progress (serving cached snapshot)")
+            lines.append(f"Index Status    : {_index_status_note(report)} (serving cached snapshot)")
         act_line = _format_activity_line(report.get("activity") or {}, markdown=False)
         if act_line:
             lines.append(f"Activity        : {act_line}")

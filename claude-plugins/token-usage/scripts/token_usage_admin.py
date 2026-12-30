@@ -1013,6 +1013,8 @@ def _cmd_set_label(label: str, fmt: str, env: Dict[str, str]) -> int:
             print("Profile label cleared.")
         if exp is not None:
             print(f"Rollup export: {exp.get('status')}")
+            if exp.get("warning"):
+                print(f"Warning      : {exp['warning']}", file=sys.stderr)
             if exp.get("error"):
                 print(f"Export error : {exp['error']}", file=sys.stderr)
     return 1 if exp_failed else 0

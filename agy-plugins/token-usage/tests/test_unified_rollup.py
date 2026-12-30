@@ -668,6 +668,64 @@ class TestFreshnessArchivalConcurrencyAndBenchmark(unittest.TestCase):
             got = ur.read_rollups(env=env, now=now)["sources"][0]
             self.assertEqual(got["active_totals"]["total_tokens"], 999)
 
+    def test_unreadable_active_file_blocks_export_and_keeps_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rollup_dir = Path(tmp) / "rollups"
+            env = {"HOME": tmp, "TOKEN_USAGE_ROLLUP_DIR": str(rollup_dir)}
+            now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+            rows = [
+                ((now - timedelta(days=d)).strftime("%Y-%m-%dT10:00"), f"s{d}", 1000, 100, 1, 1, 0.01)
+                for d in list(range(300, 280, -1)) + list(range(20, 0, -1))
+            ]
+
+            def export(watermark: str) -> Dict[str, Any]:
+                return ur.write_rollup(
+                    harness="codex", canonical_root="/arch", plugin_version="1.2.0",
+                    pricing_catalog_version="2026-12-01", pricing_fingerprint="fp",
+                    source_watermark=_wm(watermark), rows=rows, env=env, now=now,
+                )
+
+            with mock.patch.object(ur, "MAX_ACTIVE_ROWS", 25), mock.patch.object(ur, "ARCHIVE_TARGET_ROWS", 20):
+                first = export("a")
+                self.assertIsNotNone(first["archived_file"])
+                sid = first["own_source_id"]
+                active = rollup_dir / f"codex.{sid}.sqlite3"
+                archives = sorted((rollup_dir / "archive").glob("*.sqlite3"))
+                self.assertEqual(len(archives), 1)
+                good = active.read_bytes()
+                self.assertIsNone(ur.own_rollup_blocked_warning("codex", sid, env=env))
+
+                # Damaged (all platforms), then merely readable by others (POSIX).
+                damage = [lambda: active.write_bytes(b"x" * 4096)]
+                if os.name != "nt":
+                    damage.append(lambda: (active.write_bytes(good), os.chmod(active, 0o644)))
+                for spoil in damage:
+                    spoil()
+                    before = active.read_bytes()
+                    res = export("b")
+                    self.assertEqual(res["status"], "blocked_unreadable_rollup")
+                    self.assertIn("chmod 600", res["warning"])
+                    self.assertIn(f"delete-rollup --harness codex {sid}", res["warning"])
+                    self.assertEqual(ur.own_rollup_blocked_warning("codex", sid, env=env), res["warning"])
+                    self.assertEqual(active.read_bytes(), before)
+                    self.assertEqual(sorted((rollup_dir / "archive").glob("*.sqlite3")), archives)
+                    self.assertEqual([p.name for p in rollup_dir.glob(".*.tmp*")], [])
+
+                # Following the advice restores publishing with the archived totals intact.
+                active.write_bytes(good)
+                os.chmod(active, 0o600)
+                self.assertEqual(export("b")["status"], "exported")
+                meta = ur.read_own_rollup_meta("codex", "/arch", env=env)
+                self.assertGreater(meta["archive"]["archived_total_tokens"], 0)
+
+                # Archives whose active file is gone are orphans; one without archives is just rebuilt.
+                active.unlink()
+                self.assertEqual(export("c")["status"], "exported")
+                for p in (rollup_dir / "archive").glob("*.sqlite3"):
+                    p.unlink()
+                active.write_bytes(b"x" * 4096)
+                self.assertEqual(export("d")["status"], "exported")
+
     def test_sticky_cold_archive_rollover_and_delete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rollup_dir = Path(tmp) / "rollups"

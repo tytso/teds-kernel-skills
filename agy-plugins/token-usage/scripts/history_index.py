@@ -133,10 +133,10 @@ def _try_index_refresh_lock(
     blocking: bool = False,
     timeout: float = 10.0,
     env: Optional[Mapping[str, str]] = None,
-) -> Iterator[bool]:
+) -> Iterator[unified_rollup.LockResult]:
     """Acquire the per-state-dir .index_refresh.lock (non-blocking by default)."""
     if fcntl is None and msvcrt is None:
-        yield True
+        yield unified_rollup.LockResult.ACQUIRED
         return
     lock_path = db_path.parent / REFRESH_LOCK_FILENAME
     try:
@@ -146,11 +146,11 @@ def _try_index_refresh_lock(
         if os.path.lexists(str(lock_path)):
             lst = os.lstat(str(lock_path))
             if unified_rollup._is_reparse_or_symlink(lst):
-                yield False
+                yield unified_rollup.LockResult.UNAVAILABLE
                 return
         fd = unified_rollup.open_lock_file(lock_path)
     except OSError:
-        yield False
+        yield unified_rollup.LockResult.UNAVAILABLE
         return
 
     acquired = False
@@ -170,7 +170,7 @@ def _try_index_refresh_lock(
                     acquired = False
                     break
                 time.sleep(0.05)
-        yield acquired
+        yield unified_rollup.LockResult.ACQUIRED if acquired else unified_rollup.LockResult.BUSY
     finally:
         if acquired:
             try:
@@ -1127,6 +1127,10 @@ def export_rollup(
 
     rows_eager: Optional[List[Tuple[str, str, int, int, int, int, float]]] = None
     with _try_index_refresh_lock(db_path, blocking=blocking_lock, env=environ) as got_lock:
+        if got_lock is unified_rollup.LockResult.UNAVAILABLE:
+            base_res["status"] = "error"
+            base_res["error"] = "state_dir_not_writable"
+            return base_res
         if not got_lock:
             base_res["status"] = "busy"
             return base_res
@@ -1248,7 +1252,8 @@ def export_rollup(
             return rows_eager
         ro_con = _open_index_db(db_path, read_only=True, env=environ)
         if ro_con is None:
-            return []
+            # An empty list would publish an empty rollup over a good one.
+            raise sqlite3.OperationalError("history index is unavailable")
         try:
             qh_map = _load_cached_qh_only(ro_con, pricing_fp)
         finally:
@@ -1418,7 +1423,9 @@ def analyze_leaderboard(
                     con = _open_index_db(db_path, read_only=True, env=environ)
                     index_refresh_pending = True
             else:
-                index_refresh_pending = True
+                # Without a usable lock file there is no refresh to wait for: every
+                # transcript missing from the cache is parsed again below.
+                index_refresh_pending = got_lock is unified_rollup.LockResult.BUSY
                 if db_path.is_file():
                     con = _open_index_db(db_path, read_only=True, env=environ)
 
@@ -1754,7 +1761,12 @@ def analyze_leaderboard(
         export_status = {
             "status": "read_only",
             "error": peers_res.get("dir_error"),
-            "warning": peers_res.get("warning"),
+            "warning": peers_res.get("warning")
+            or (
+                unified_rollup.own_rollup_blocked_warning("agy", own_source_id, env=environ)
+                if own_meta is None
+                else None
+            ),
             "rollup_dir": peers_res.get("rollup_dir"),
             "own_source_id": own_source_id,
             "xdg_data_home_active": peers_res.get("xdg_data_home_active", False),

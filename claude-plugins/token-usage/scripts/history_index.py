@@ -34,7 +34,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 try:
     import fcntl
@@ -131,8 +131,43 @@ def _is_sqlite_busy_error(exc: BaseException) -> bool:
     return "locked" in msg or "busy" in msg
 
 
+def _is_sqlite_corrupt_error(exc: BaseException) -> bool:
+    """Return whether SQLite reported a damaged database file, as opposed to an I/O or space error."""
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)  # Python 3.11+
+    if isinstance(code, int):
+        return (code & 0xFF) in (11, 26)  # SQLITE_CORRUPT, SQLITE_NOTADB
+    msg = str(exc).lower()
+    return (
+        "database disk image is malformed" in msg
+        or "file is not a database" in msg
+        or "malformed database schema" in msg
+    )
+
+
+def _index_may_hold_history(db_path: Path) -> bool:
+    """Return whether an index file exists that may hold rows, even if it can't be opened.
+
+    A symlink doesn't count: the plugin refuses to open one, so it never wrote there.
+    """
+    try:
+        st = os.lstat(str(db_path))
+        return st.st_size > 0 and not unified_rollup._is_reparse_or_symlink(st)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
 def _quarantine_corrupt_index_db(db_path: Path) -> bool:
-    """Move aside a corrupt on-disk SQLite index so it can be cleanly rebuilt."""
+    """Move aside a corrupt on-disk SQLite index so it can be cleanly rebuilt.
+
+    Call this only for _is_sqlite_corrupt_error(). The index is the only record
+    of sessions whose transcripts have been deleted, so a full disk, an I/O
+    error or a read-only file system must never cost the user the file. For the
+    same reason, a file that can't be renamed is left alone, never deleted.
+    """
     try:
         if not os.path.lexists(str(db_path)):
             return False
@@ -151,13 +186,12 @@ def _quarantine_corrupt_index_db(db_path: Path) -> bool:
             if unified_rollup._is_reparse_or_symlink(st):
                 continue
             corrupt_dst = p.with_name(f"{p.name}.corrupt.{stamp}")
-            try:
-                os.replace(str(p), str(corrupt_dst))
-            except OSError:
-                os.unlink(str(p))
+            os.replace(str(p), str(corrupt_dst))
             if p == db_path:
                 moved = True
         except OSError:
+            if p == db_path:
+                return False
             continue
     return moved
 
@@ -170,10 +204,10 @@ def _try_index_refresh_lock(
     wait_seconds: float = 0.0,
     timeout: float = 10.0,
     env: Optional[Mapping[str, str]] = None,
-) -> Iterator[bool]:
-    """Acquire `.index_refresh.lock` alongside db_path; yields True if acquired."""
+) -> Iterator[unified_rollup.LockResult]:
+    """Acquire `.index_refresh.lock` alongside db_path; yields the unified_rollup.LockResult."""
     if db_path is None:
-        yield True
+        yield unified_rollup.LockResult.ACQUIRED
         return
     lock_path = db_path.parent / INDEX_LOCK_FILENAME
     try:
@@ -183,17 +217,17 @@ def _try_index_refresh_lock(
         if os.path.lexists(str(lock_path)):
             lst = os.lstat(str(lock_path))
             if unified_rollup._is_reparse_or_symlink(lst):
-                yield False
+                yield unified_rollup.LockResult.UNAVAILABLE
                 return
     except OSError:
-        yield False
+        yield unified_rollup.LockResult.UNAVAILABLE
         return
 
     fd: Optional[int] = None
     try:
         fd = unified_rollup.open_lock_file(lock_path)
     except OSError:
-        yield False
+        yield unified_rollup.LockResult.UNAVAILABLE
         return
 
     locked = False
@@ -223,7 +257,7 @@ def _try_index_refresh_lock(
             else:
                 locked = True
                 break
-        yield locked
+        yield unified_rollup.LockResult.ACQUIRED if locked else unified_rollup.LockResult.BUSY
     finally:
         if locked:
             try:
@@ -387,17 +421,19 @@ def _open_index_db_rw(
     *,
     env: Optional[Mapping[str, str]] = None,
     allow_quarantine: bool = False,
-) -> Tuple[Optional[sqlite3.Connection], bool]:
-    """Open or create the persistent on-disk index RW. Returns (con, busy)."""
+) -> Tuple[Optional[sqlite3.Connection], Optional[Exception]]:
+    """Open or create the persistent on-disk index RW. Returns (con, error); one of them is None."""
+    symlink_error = PermissionError("the index file or its directory is a symbolic link")
+    last_error: Optional[Exception] = None
     for attempt in range(2 if allow_quarantine else 1):
         con: Optional[sqlite3.Connection] = None
         try:
             if os.path.lexists(str(db_path)):
                 if unified_rollup._is_reparse_or_symlink(os.lstat(str(db_path))):
-                    return None, False
+                    return None, symlink_error
             if os.path.lexists(str(db_path.parent)):
                 if unified_rollup._is_reparse_or_symlink(os.lstat(str(db_path.parent))):
-                    return None, False
+                    return None, symlink_error
             parent_existed = db_path.parent.exists()
             db_path.parent.mkdir(parents=True, exist_ok=True)
             _maybe_chmod_private_dir(db_path.parent, existed_before=parent_existed, env=env)
@@ -412,38 +448,26 @@ def _open_index_db_rw(
                 except OSError:
                     pass
             _create_schema(con)
-            return con, False
+            return con, None
         except sqlite3.Error as exc:
+            last_error = exc
             if con is not None:
                 try:
                     con.close()
                 except sqlite3.Error:
                     pass
-            if _is_sqlite_busy_error(exc):
-                return None, True
-            if allow_quarantine and attempt == 0 and isinstance(exc, sqlite3.DatabaseError):
+            if allow_quarantine and attempt == 0 and _is_sqlite_corrupt_error(exc):
                 if _quarantine_corrupt_index_db(db_path):
                     continue
-            return None, False
-        except OSError:
+            return None, exc
+        except OSError as exc:
             if con is not None:
                 try:
                     con.close()
                 except sqlite3.Error:
                     pass
-            return None, False
-    return None, False
-
-
-def _open_index_db(db_path: Optional[Path]) -> Tuple[sqlite3.Connection, bool]:
-    """Open (or create) the on-disk index; fall back to an in-memory one when db_path is None."""
-    if db_path is not None:
-        con, _busy = _open_index_db_rw(db_path)
-        if con is not None:
-            return con, True
-    con = sqlite3.connect(":memory:")
-    _create_schema(con)
-    return con, False
+            return None, exc
+    return None, last_error
 
 
 def _pricing_fingerprint(
@@ -1183,6 +1207,34 @@ def _compute_source_watermark(
     return h.hexdigest()
 
 
+def _refresh_persistent_index(
+    db_path: Path,
+    refresh: Callable[[sqlite3.Connection], Dict[str, Any]],
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[sqlite3.Connection], Dict[str, Any], Optional[Exception]]:
+    """Open the on-disk index and refresh it, rebuilding it once if it is corrupt.
+
+    Returns (con, stats, None), or (None, {}, error) with the index left in place.
+    The caller holds the refresh lock.
+    """
+    error: Optional[Exception] = None
+    for may_rebuild in (True, False):
+        con, error = _open_index_db_rw(db_path, env=env, allow_quarantine=may_rebuild)
+        if con is None:
+            break
+        try:
+            return con, refresh(con), None
+        except sqlite3.Error as exc:
+            error = exc
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+            if not (may_rebuild and _is_sqlite_corrupt_error(exc) and _quarantine_corrupt_index_db(db_path)):
+                break
+    return None, {}, error
+
+
 def export_rollup(
     tu: Any,
     *,
@@ -1239,6 +1291,10 @@ def export_rollup(
     rows_eager: Optional[List[Tuple[str, str, int, int, int, int, float]]] = None
     roots: List[str] = []
     with _try_index_refresh_lock(db_path, blocking=blocking_lock, env=environ) as got_lock:
+        if got_lock is unified_rollup.LockResult.UNAVAILABLE:
+            base_res["status"] = "error"
+            base_res["error"] = "state_dir_not_writable"
+            return base_res
         if not got_lock:
             base_res["status"] = "busy"
             return base_res
@@ -1250,8 +1306,9 @@ def export_rollup(
 
         pricing_catalog = tu.load_pricing_catalog(pricing_file=None, env=environ)
         pricing_fp = _pricing_fingerprint(pricing_catalog, pricing_file=None, env=environ)
-        con, busy = _open_index_db_rw(db_path, env=environ, allow_quarantine=True)
+        con, open_error = _open_index_db_rw(db_path, env=environ, allow_quarantine=True)
         if con is None:
+            busy = open_error is not None and _is_sqlite_busy_error(open_error)
             base_res["status"] = "busy" if busy else "error"
             if not busy:
                 base_res["error"] = "index_db_unavailable"
@@ -1298,7 +1355,8 @@ def export_rollup(
             return rows_eager
         ro_con = _open_index_db_readonly(db_path)
         if ro_con is None:
-            return []
+            # An empty list would publish an empty rollup over a good one.
+            raise sqlite3.OperationalError("history index is unavailable")
         try:
             return collect_rollup_rows(ro_con, roots, pricing_fp)
         finally:
@@ -1429,94 +1487,46 @@ def analyze_leaderboard(
     db_path = get_index_db_path(env=environ) if use_persistent else None
 
     index_refresh_pending = False
+    index_refresh_error: Optional[str] = None
     stats: Dict[str, Any] = {"hits": 0, "misses": 0}
     persistent = False
     con: Optional[sqlite3.Connection] = None
-    was_busy = False
+
+    def _refresh(target: sqlite3.Connection) -> Dict[str, Any]:
+        return refresh_index(target, tu, config_dirs, pricing_catalog, pricing_fp, env=environ, now=now_dt)
 
     if db_path is not None:
-        db_populated = _db_has_populated_sessions(db_path)
-        wait_s = 0.0 if db_populated else 2.5
+        refresh_exc: Optional[Exception] = None
+        wait_s = 0.0 if _db_has_populated_sessions(db_path) else 2.5
         with _try_index_refresh_lock(db_path, blocking=False, wait_seconds=wait_s, env=environ) as got_lock:
             if got_lock:
-                rw_con, busy = _open_index_db_rw(db_path, env=environ, allow_quarantine=True)
-                if rw_con is not None:
-                    try:
-                        stats = refresh_index(
-                            rw_con, tu, config_dirs, pricing_catalog, pricing_fp, env=environ, now=now_dt
-                        )
-                        con = rw_con
-                        persistent = True
-                    except sqlite3.OperationalError as exc:
-                        try:
-                            rw_con.close()
-                        except sqlite3.Error:
-                            pass
-                        if _is_sqlite_busy_error(exc):
-                            was_busy = True
-                        elif _quarantine_corrupt_index_db(db_path):
-                            rw2, busy2 = _open_index_db_rw(db_path, env=environ, allow_quarantine=False)
-                            if rw2 is not None:
-                                try:
-                                    stats = refresh_index(
-                                        rw2, tu, config_dirs, pricing_catalog, pricing_fp, env=environ, now=now_dt
-                                    )
-                                    con = rw2
-                                    persistent = True
-                                except sqlite3.Error:
-                                    try:
-                                        rw2.close()
-                                    except sqlite3.Error:
-                                        pass
-                            elif busy2:
-                                was_busy = True
-                    except sqlite3.DatabaseError:
-                        try:
-                            rw_con.close()
-                        except sqlite3.Error:
-                            pass
-                        if _quarantine_corrupt_index_db(db_path):
-                            rw2, busy2 = _open_index_db_rw(db_path, env=environ, allow_quarantine=False)
-                            if rw2 is not None:
-                                try:
-                                    stats = refresh_index(
-                                        rw2, tu, config_dirs, pricing_catalog, pricing_fp, env=environ, now=now_dt
-                                    )
-                                    con = rw2
-                                    persistent = True
-                                except sqlite3.Error:
-                                    try:
-                                        rw2.close()
-                                    except sqlite3.Error:
-                                        pass
-                            elif busy2:
-                                was_busy = True
-                elif busy:
-                    was_busy = True
-            else:
-                was_busy = True
-
-        if con is None:
-            if was_busy:
-                ro_con = _open_index_db_readonly(db_path)
-                if ro_con is not None:
-                    con = ro_con
+                con, fresh_stats, refresh_exc = _refresh_persistent_index(db_path, _refresh, env=environ)
+                if con is not None:
+                    stats = fresh_stats
                     persistent = True
-                    index_refresh_pending = True
-                else:
+        busy = got_lock is unified_rollup.LockResult.BUSY or (
+            refresh_exc is not None and _is_sqlite_busy_error(refresh_exc)
+        )
+        if con is None and (busy or _index_may_hold_history(db_path)):
+            # Serve the last committed snapshot. Never rebuild in memory here: that
+            # would silently leave out sessions whose transcripts have been deleted.
+            if not busy:
+                index_refresh_error = str(refresh_exc) if refresh_exc else "its directory is not writable"
+            con = _open_index_db_readonly(db_path)
+            if con is None:
+                if busy:
                     raise sqlite3.OperationalError("History index is temporarily locked; retry shortly.")
-            else:
-                con = sqlite3.connect(":memory:")
-                _create_schema(con)
-                stats = refresh_index(
-                    con, tu, config_dirs, pricing_catalog, pricing_fp, env=environ, now=now_dt
+                raise sqlite3.OperationalError(
+                    f"History index {db_path} can't be opened or updated: {index_refresh_error}"
                 )
-    else:
+            persistent = True
+            index_refresh_pending = True
+
+    if con is None:
+        # No index on disk to be inconsistent with (or caching was not requested).
         con = sqlite3.connect(":memory:")
         _create_schema(con)
-        stats = refresh_index(
-            con, tu, config_dirs, pricing_catalog, pricing_fp, env=environ, now=now_dt
-        )
+        stats = _refresh(con)
 
     own_rollup_rows: List[Tuple[str, str, int, int, int, int, float]] = []
     all_hist_first: Optional[str] = None
@@ -1707,7 +1717,12 @@ def analyze_leaderboard(
         export_info: Dict[str, Any] = {
             "status": "read_only",
             "error": peer_res.get("dir_error"),
-            "warning": peer_res.get("warning"),
+            "warning": peer_res.get("warning")
+            or (
+                unified_rollup.own_rollup_blocked_warning("claude", own_source_id, env=environ)
+                if own_meta is None
+                else None
+            ),
             "rollup_dir": peer_res.get("rollup_dir"),
             "own_source_id": own_source_id,
             "xdg_data_home_active": bool(peer_res.get("xdg_data_home_active", rinfo["xdg_data_home_active"])),
@@ -1740,6 +1755,7 @@ def analyze_leaderboard(
         "unified_rollup_disabled_by_env": unified_disabled_by_env,
         "multi_profile_hint": multi_profile_hint,
         "index_refresh_pending": index_refresh_pending,
+        "index_refresh_error": index_refresh_error,
         "cache_stats": {
             "enabled": persistent,
             "hits": stats["hits"],

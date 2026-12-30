@@ -2950,7 +2950,9 @@
           return;
         }
         if (report.index_refresh_pending) {
-          elContent.appendChild(makeEl("div", "muted-notice", "Local index refresh in progress \u2014 showing cached snapshot."));
+          elContent.appendChild(makeEl("div", "muted-notice", (report.index_refresh_error
+            ? "The local index could not be updated (" + report.index_refresh_error + ")"
+            : "Local index refresh in progress") + " \u2014 showing cached snapshot."));
         }
         var unifiedMode = state.lbScope === "unified" && Boolean(report && report.unified);
         var unified = unifiedMode ? report.unified : null;

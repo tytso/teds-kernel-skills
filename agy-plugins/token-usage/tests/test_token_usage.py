@@ -2933,6 +2933,17 @@ class TestUnifiedRollupAdminAndProfileIsolationAgy(unittest.TestCase):
             self.assertTrue(rep_busy["index_refresh_pending"])
             self.assertEqual(rep_busy["total_sessions"], 1)
 
+            # An unusable state directory is not "busy": totals are complete and nothing is pending.
+            blocker = Path(tmp) / "a-file"
+            blocker.write_text("")
+            missing = blocker / "state" / "index.sqlite3"
+            with mock.patch.object(history_index, "get_index_db_path", return_value=missing):
+                rep_ro = token_usage.analyze_leaderboard(window_spec="all", env=env)
+                exp_ro = history_index.export_rollup(token_usage, env=env)
+            self.assertFalse(rep_ro["index_refresh_pending"])
+            self.assertEqual(rep_ro["total_sessions"], 1)
+            self.assertIn(exp_ro["status"], ("error", "disabled"))
+
     def test_panel_unified_flows_in_node(self) -> None:
         import shutil
         import subprocess

@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import enum
 import hashlib
 import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -825,6 +827,22 @@ def _open_in_dir(
         if _is_reparse_or_symlink(st):
             raise PermissionError(f"Symlink/reparse rejected: {full}")
     return os.open(full, flags | bin_flag, mode)
+
+
+class LockResult(enum.Enum):
+    """Outcome of trying to take a state-directory lock; true only when acquired.
+
+    BUSY means another process holds the lock, so retrying helps. UNAVAILABLE
+    means the lock file can't be opened at all (for example, on a read-only
+    file system), so it does not.
+    """
+
+    ACQUIRED = "acquired"
+    BUSY = "busy"
+    UNAVAILABLE = "unavailable"
+
+    def __bool__(self) -> bool:
+        return self is LockResult.ACQUIRED
 
 
 def _open_or_create_lock(open_fn: Callable[[int], int]) -> int:
@@ -2353,6 +2371,68 @@ def _cleanup_source_archives_locked(
     return removed
 
 
+def _source_may_have_archives(rollup_dir: Path, harness: str, source_id: str) -> bool:
+    """Return whether (harness, source_id) has archive slices, or True if that can't be determined."""
+    arch_dir = os.path.join(os.path.abspath(str(rollup_dir)), "archive")
+    try:
+        names = os.listdir(arch_dir)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    for name in names:
+        m = ARCHIVE_FILENAME_RE.fullmatch(name)
+        if m and m.group(1) == harness and m.group(2) == source_id:
+            return True
+    return False
+
+
+def _unreadable_rollup_warning(rollup_dir: Path, harness: str, source_id: str) -> Optional[str]:
+    """Explain why publishing is blocked, or return None if it isn't.
+
+    Call only after _read_own_valid_meta() rejected the active file. Only that
+    file records the totals of the archived history, so replacing it would lose
+    them for good; a wrong file mode (say, after a restore from backup) is
+    enough for it to be rejected. With no archives there is nothing to lose,
+    because the active rows are rebuilt from the local index.
+    """
+    target = os.path.join(os.path.abspath(str(rollup_dir)), f"{harness}.{source_id}.sqlite3")
+    if not os.path.lexists(target) or not _source_may_have_archives(rollup_dir, harness, source_id):
+        return None
+    return (
+        "Publishing is paused because this profile's rollup file can't be read, and replacing it "
+        f"would lose its archived history. Check that you own the file and run: chmod 600 {shlex.quote(target)} "
+        "- If the file is damaged, give up the archived history with: "
+        f"token_usage_admin.py delete-rollup --harness {harness} {source_id}"
+    )
+
+
+def own_rollup_blocked_warning(
+    harness: str,
+    source_id: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Return the warning to show when write_rollup() refuses to replace our own rollup file."""
+    validate_harness(harness)
+    info = resolve_rollup_dir_info(env=env)
+    rollup_dir: Optional[Path] = info["path"]
+    if rollup_dir is None or not source_id:
+        return None
+    warning = _unreadable_rollup_warning(rollup_dir, harness, source_id)
+    if warning is None:
+        return None
+    dir_fd: Optional[int] = None
+    try:
+        dir_fd, _ = _open_verified_dir(rollup_dir, check_managed_parent=bool(info["is_default"]))
+        name = f"{harness}.{source_id}.sqlite3"
+        return warning if _read_own_valid_meta(dir_fd, rollup_dir, name, harness, source_id) is None else None
+    except OSError:
+        return None  # The directory itself is unusable, which read_rollups() reports.
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
 def write_rollup(
     *,
     harness: str,
@@ -2656,9 +2736,15 @@ def write_rollup(
             if cur_archive != prev_archive:
                 base_res["status"] = "superseded"
                 return base_res
-            # When rebuilding from an active DB with no archive state, remove any
-            # orphaned archive slices from an earlier deleted/corrupted active DB.
-            if prev_archive is None:
+            if cur_meta is None:
+                blocked = _unreadable_rollup_warning(rollup_dir, harness, source_id)
+                if blocked is not None:
+                    base_res["status"] = "blocked_unreadable_rollup"
+                    base_res["error"] = "active_rollup_unreadable"
+                    base_res["warning"] = blocked
+                    return base_res
+            # Archive slices are orphans only when their active file is gone.
+            if not os.path.lexists(os.path.join(os.path.abspath(str(rollup_dir)), target_name)):
                 try:
                     _cleanup_source_archives_locked(
                         rollup_dir, harness, source_id, clean_tmps=False, exclude_tmp=arch_tmp_name

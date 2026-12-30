@@ -1688,6 +1688,127 @@ class TestCliReportsFileErrors(unittest.TestCase):
         self.assertIn("No space left on device", err.getvalue())
 
 
+class TestIndexSurvivesDiskErrors(unittest.TestCase):
+    """The index is the only record of deleted transcripts, so only corruption may replace it."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp_path = Path(tmp.name)
+        codex_home = self.tmp_path / ".codex"
+        self.env = {
+            "HOME": str(self.tmp_path),
+            "CODEX_HOME": str(codex_home),
+            "TOKEN_USAGE_ROLLUP_DIR": str(self.tmp_path / "rollups"),
+        }
+        start = datetime.now(timezone.utc) - timedelta(hours=2)
+        Rollout(PARENT, start).prompt("a").response("r1", 1000, 0, 100).write(codex_home)
+        doomed = Rollout(CHILD, start).prompt("b").response("r2", 7000, 0, 700).write(codex_home)
+        self.db = history_index.get_index_db_path(env=self.env)
+        self.full_total = self._board()["combined_totals"]["total_tokens"]
+        self.assertGreater(self.full_total, 0)
+        doomed.unlink()
+        self.assertEqual(self._board()["combined_totals"]["total_tokens"], self.full_total)
+
+    def _board(self):
+        return history_index.analyze_leaderboard(token_usage, env=self.env, include_quota=False)
+
+    def _quarantined(self):
+        return sorted(p.name for p in self.db.parent.glob("*.corrupt.*"))
+
+    def _fail_once(self, message: str):
+        """Make the next index refresh fail the way SQLite would."""
+        real = history_index.refresh_index
+        calls = []
+
+        def fake(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise sqlite3.OperationalError(message)
+            return real(*args, **kwargs)
+
+        return mock.patch.object(history_index, "refresh_index", side_effect=fake)
+
+    def test_disk_errors_keep_history_of_deleted_transcripts(self) -> None:
+        for message in ("database or disk is full", "disk I/O error", "attempt to write a readonly database"):
+            with self.subTest(message=message):
+                with self._fail_once(message):
+                    board = self._board()
+                self.assertEqual(board["combined_totals"]["total_tokens"], self.full_total)
+                self.assertTrue(board["index_refresh_pending"])
+                self.assertEqual(board["index_refresh_error"], message)
+                note = token_usage.format_leaderboard_markdown(board)
+                self.assertIn(token_usage._escape_markdown_cell(message), note.replace("**", ""))
+                after = self._board()
+                self.assertEqual(after["combined_totals"]["total_tokens"], self.full_total)
+                self.assertFalse(after["index_refresh_pending"])
+                self.assertEqual(self._quarantined(), [])
+
+    def test_unopenable_index_is_an_error_not_a_partial_total(self) -> None:
+        full = sqlite3.OperationalError("database or disk is full")
+        with mock.patch.object(history_index, "_create_schema", side_effect=full), \
+             mock.patch.object(history_index, "_open_index_db_readonly", return_value=None):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "disk is full"):
+                self._board()
+        self.assertTrue(self.db.is_file())
+        self.assertEqual(self._quarantined(), [])
+
+    def test_only_corruption_quarantines_and_never_deletes(self) -> None:
+        is_corrupt = history_index._is_sqlite_corrupt_error
+        self.assertTrue(is_corrupt(sqlite3.DatabaseError("database disk image is malformed")))
+        self.assertTrue(is_corrupt(sqlite3.DatabaseError("file is not a database")))
+        self.assertFalse(is_corrupt(sqlite3.OperationalError("disk I/O error")))
+        extended = sqlite3.DatabaseError("x")
+        extended.sqlite_errorcode = 11 | (3 << 8)  # SQLITE_CORRUPT_INDEX
+        self.assertTrue(is_corrupt(extended))
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.db}{suffix}").write_bytes(b"")
+        with mock.patch.object(history_index.os, "replace", side_effect=OSError(28, "full")):
+            self.assertFalse(history_index._quarantine_corrupt_index_db(self.db))
+        self.assertTrue(self.db.is_file())
+        self.assertTrue(Path(f"{self.db}-wal").is_file())
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.db}{suffix}").unlink()
+        self.db.write_bytes(b"not a database" * 500)
+        self.assertEqual(self._board()["total_sessions"], 1)
+        self.assertEqual(len(self._quarantined()), 1)
+
+    def test_unavailable_lock_is_not_busy(self) -> None:
+        # No index can be created: report from memory instead of "retry shortly".
+        blocker = self.tmp_path / "a-file"
+        blocker.write_text("")
+        missing = blocker / "state" / "history_index.sqlite3"
+        with history_index._try_index_refresh_lock(missing) as got:
+            self.assertIs(got, unified_rollup.LockResult.UNAVAILABLE)
+            self.assertFalse(got)
+        with mock.patch.object(history_index, "get_index_db_path", return_value=missing):
+            board = self._board()
+        self.assertEqual(board["total_sessions"], 1)
+        self.assertFalse(board["index_refresh_pending"])
+        self.assertFalse(board["cache_stats"]["enabled"])
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions")
+    def test_read_only_directory_never_drops_history(self) -> None:
+        frozen = self.tmp_path / "frozen"
+        frozen.mkdir()
+        db = frozen / "history_index.sqlite3"
+        db.write_bytes(self.db.read_bytes())
+        os.chmod(frozen, 0o500)
+        try:
+            with mock.patch.object(history_index, "get_index_db_path", return_value=db):
+                # Whether SQLite can read a WAL database here depends on its version.
+                try:
+                    board = self._board()
+                except sqlite3.OperationalError as exc:
+                    self.assertIn("not writable", str(exc))
+                    self.assertNotIn("retry", str(exc))
+                else:
+                    self.assertEqual(board["combined_totals"]["total_tokens"], self.full_total)
+                    self.assertIn("not writable", board["index_refresh_error"])
+        finally:
+            os.chmod(frozen, 0o700)
+
+
 class TestUnifiedRollupAdminAndProfileIsolationCodex(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
