@@ -29,7 +29,47 @@ for arg in "$@"; do
     esac
 done
 
-root=$(cd "$(dirname "$0")/../.." && pwd)
+resolve_script_dir() {
+    local src="$1" dir target hops=0
+    while [ -L "$src" ] && [ "$hops" -lt 40 ]; do
+        hops=$((hops + 1))
+        dir="$(CDPATH= cd -P -- "$(dirname -- "$src")" >/dev/null 2>&1 && pwd -P)" || return 1
+        target="$(readlink -- "$src")" || return 1
+        case "$target" in
+            /*) src="$target" ;;
+            *)  src="$dir/$target" ;;
+        esac
+    done
+    CDPATH= cd -P -- "$(dirname -- "$src")" >/dev/null 2>&1 && pwd -P
+}
+
+is_repo_root() {
+    [ -d "$1/common-plugins/scripts" ] &&
+        [ -d "$1/agy-plugins/token-usage" ] &&
+        [ -d "$1/claude-plugins/token-usage" ] &&
+        [ -d "$1/codex-plugins/token-usage" ]
+}
+
+find_repo_root() {
+    local candidate script_dir
+    if candidate="$(git rev-parse --show-toplevel 2>/dev/null)" && is_repo_root "$candidate"; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    if script_dir="$(resolve_script_dir "$0")" &&
+        candidate="$(CDPATH= cd -P -- "$script_dir/../.." >/dev/null 2>&1 && pwd -P)" &&
+        is_repo_root "$candidate"; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    return 1
+}
+
+unset CDPATH
+if ! root="$(find_repo_root)"; then
+    echo "error: could not locate teds-kernel-skills repository root." >&2
+    exit 1
+fi
 cd "$root" || exit 1
 
 variants="agy-plugins/token-usage claude-plugins/token-usage codex-plugins/token-usage"
