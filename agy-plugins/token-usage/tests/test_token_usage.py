@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -4965,6 +4966,48 @@ assert(html.includes('Pinned production signatures'), 'panel confirm copy must n
 """
         proc = subprocess.run([node, "-e", script, str(app_html)], capture_output=True, text=True, timeout=20)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
+class TestHostCliBinValidation(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "getuid") and hasattr(os, "statvfs") and hasattr(os, "ST_RDONLY"), "POSIX statvfs only")
+    def test_readonly_system_owned_cli_bin_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "ro_cli"
+            cli.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(cli, 0o555)
+            real_stat = os.stat
+            ro_vfs = mock.MagicMock(f_flag=os.ST_RDONLY)
+            rw_vfs = mock.MagicMock(f_flag=0)
+            cli_real = os.path.realpath(str(cli))
+            dir_real = os.path.dirname(cli_real)
+
+            def _fake_stat(uid: int, file_mode: int = stat.S_IFREG | 0o555, dir_mode: int | None = None):
+                def _inner(path, *args, **kwargs):
+                    rp = os.path.realpath(str(path))
+                    if rp == cli_real:
+                        return mock.MagicMock(st_mode=file_mode, st_uid=uid, st_gid=65534)
+                    if dir_mode is not None and rp == dir_real:
+                        return mock.MagicMock(st_mode=dir_mode, st_uid=uid, st_gid=65534)
+                    return real_stat(path, *args, **kwargs)
+                return _inner
+
+            with mock.patch.object(preferences.unified_rollup.os, "getuid", return_value=2000), \
+                 mock.patch.object(preferences.unified_rollup.sys, "platform", "linux"), \
+                 mock.patch.object(preferences.unified_rollup.Path, "read_text", return_value="         0          0 4294967295\n"):
+                with mock.patch.object(preferences.os, "stat", side_effect=_fake_stat(113)), \
+                     mock.patch.object(preferences.unified_rollup.os, "statvfs", return_value=ro_vfs):
+                    self.assertEqual(preferences._validate_cli_bin_value(str(cli)), str(cli))
+                with mock.patch.object(preferences.os, "stat", side_effect=_fake_stat(113, stat.S_IFREG | 0o555, stat.S_IFDIR | 0o555)), \
+                     mock.patch.object(preferences.unified_rollup.os, "statvfs", return_value=rw_vfs):
+                    self.assertEqual(preferences._validate_cli_bin_value(str(cli)), str(cli))
+                with mock.patch.object(preferences.os, "stat", side_effect=_fake_stat(113)), \
+                     mock.patch.object(preferences.unified_rollup.os, "statvfs", return_value=rw_vfs):
+                    with self.assertRaisesRegex(ValueError, "untrusted owner"):
+                        preferences._validate_cli_bin_value(str(cli))
+                with mock.patch.object(preferences.os, "stat", side_effect=_fake_stat(1000, stat.S_IFREG | 0o555, stat.S_IFDIR | 0o555)), \
+                     mock.patch.object(preferences.unified_rollup.os, "statvfs", return_value=ro_vfs):
+                    with self.assertRaisesRegex(ValueError, "untrusted owner"):
+                        preferences._validate_cli_bin_value(str(cli))
 
 
 if __name__ == "__main__":

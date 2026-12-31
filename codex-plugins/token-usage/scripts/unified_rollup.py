@@ -643,6 +643,44 @@ def _trusted_system_uids() -> Set[int]:
     return uids
 
 
+def is_trusted_binary_owner(resolved_path: str, st: os.stat_result) -> bool:
+    """Return True when a CLI binary's owner is trusted on POSIX.
+
+    Trusts the current user, root (and Linux userns overflowuid when host root
+    is unmapped), plus non-interactive system UIDs (< 500 on macOS, < 1000 on
+    other POSIX systems) when the target is read-only — either because it sits
+    on a read-only mount (ST_RDONLY) or because both the binary and its parent
+    directory have no write bits set and the parent is owned by a trusted or
+    system UID (such as immutable FUSE or network tool mounts).
+    """
+    if not hasattr(os, "getuid"):
+        return True
+    trusted = _trusted_system_uids()
+    if st.st_uid in trusted:
+        return True
+    sys_uid_limit = 500 if sys.platform == "darwin" else 1000
+    if not (0 <= st.st_uid < sys_uid_limit):
+        return False
+    if hasattr(os, "statvfs") and hasattr(os, "ST_RDONLY"):
+        try:
+            if bool(os.statvfs(resolved_path).f_flag & os.ST_RDONLY):
+                return True
+        except OSError:
+            pass
+    if (st.st_mode & 0o222) == 0:
+        parent = os.path.dirname(resolved_path)
+        if parent:
+            try:
+                pst = os.stat(parent)
+            except OSError:
+                return False
+            if (pst.st_mode & 0o222) == 0 and (
+                pst.st_uid in trusted or 0 <= pst.st_uid < sys_uid_limit
+            ):
+                return True
+    return False
+
+
 def _verify_ancestors(target_abs: str) -> None:
     """Verify every existing ancestor directory of target_abs is safe."""
     ancestors: List[str] = []

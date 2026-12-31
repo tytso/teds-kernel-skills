@@ -494,7 +494,7 @@ def _validate_cli_bin_value(raw: Any) -> str:
     if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
         raise ValueError(f"cli_bin must be a regular executable file: {val}")
     if hasattr(os, "getuid"):
-        if st.st_uid not in unified_rollup._trusted_system_uids():
+        if not unified_rollup.is_trusted_binary_owner(resolved, st):
             raise ValueError(f"cli_bin has untrusted owner: {val}")
         if not unified_rollup.is_safe_posix_mode(st, allow_mac_admin=True):
             raise ValueError(f"cli_bin must not be group/world-writable: {val}")

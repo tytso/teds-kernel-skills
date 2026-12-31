@@ -450,13 +450,53 @@ def _trusted_binary_uids() -> set:
     return uids
 
 
+def _is_trusted_binary_owner(resolved_path: str, st: os.stat_result) -> bool:
+    """Return True when a CLI binary's owner is trusted on POSIX.
+
+    Trusts the current user, root (and Linux userns overflowuid when host root
+    is unmapped), plus non-interactive system UIDs (< 500 on macOS, < 1000 on
+    other POSIX systems) when the target is read-only — either because it sits
+    on a read-only mount (ST_RDONLY) or because both the binary and its parent
+    directory have no write bits set and the parent is owned by a trusted or
+    system UID (such as immutable FUSE or network tool mounts).
+    """
+    if not hasattr(os, "getuid"):
+        return True
+    trusted = _trusted_binary_uids()
+    if st.st_uid in trusted:
+        return True
+    sys_uid_limit = 500 if sys.platform == "darwin" else 1000
+    if not (0 <= st.st_uid < sys_uid_limit):
+        return False
+    if hasattr(os, "statvfs") and hasattr(os, "ST_RDONLY"):
+        try:
+            if bool(os.statvfs(resolved_path).f_flag & os.ST_RDONLY):
+                return True
+        except OSError:
+            pass
+    if (st.st_mode & 0o222) == 0:
+        parent = os.path.dirname(resolved_path)
+        if parent:
+            try:
+                pst = os.stat(parent)
+            except OSError:
+                return False
+            if (pst.st_mode & 0o222) == 0 and (
+                pst.st_uid in trusted or 0 <= pst.st_uid < sys_uid_limit
+            ):
+                return True
+    return False
+
+
 def _validate_cli_binary_with_reason(raw: str) -> Tuple[Optional[str], Optional[str]]:
     """Validate that a CLI binary path is an absolute, safe, regular executable.
 
     Preserves `raw` (so multi-call shims like Volta/asdf/mise keep argv[0]),
-    allows user/root symlinks and Windows AppExecLink/Scoop shims, and permits
-    Linux UPG 0775 and macOS Homebrew admin/wheel binaries while rejecting
-    UNC paths, world-writable targets/parents, and untrusted owners.
+    allows user/root symlinks and Windows AppExecLink/Scoop shims, permits
+    Linux UPG 0775, macOS Homebrew admin/wheel binaries, and read-only
+    system-owned binaries (on ST_RDONLY mounts or 0555 inside a 0555
+    system/trusted directory), while rejecting UNC paths, world-writable
+    targets/parents, and untrusted owners.
     """
     if not isinstance(raw, str) or not raw or len(raw) > 1024:
         return None, "invalid path"
@@ -474,7 +514,7 @@ def _validate_cli_binary_with_reason(raw: str) -> Tuple[Optional[str], Optional[
     if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
         return None, "not an executable regular file"
     if hasattr(os, "getuid"):
-        if st.st_uid not in _trusted_binary_uids():
+        if not _is_trusted_binary_owner(resolved, st):
             return None, "owned by an untrusted user"
         if not _is_safe_cli_mode(st):
             return None, "unsafe permissions (group- or world-writable)"

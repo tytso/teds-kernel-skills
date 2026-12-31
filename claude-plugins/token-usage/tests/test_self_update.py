@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -493,6 +494,73 @@ class TestCheckForUpdate(SelfUpdateTestBase):
                 self.assertIn(65534, self_update._trusted_binary_uids())
             with mock.patch.object(self_update.Path, "read_text", return_value="         0          0 4294967295\n"):
                 self.assertNotIn(65534, self_update._trusted_binary_uids())
+
+        # Read-only system-owned executables (ST_RDONLY mount or 0555 inside 0555 system dir) are trusted.
+        if hasattr(os, "statvfs") and hasattr(os, "ST_RDONLY"):
+            ro_vfs = mock.MagicMock(f_flag=os.ST_RDONLY)
+            rw_vfs = mock.MagicMock(f_flag=0)
+            ro_bin = Path(self.tmp.name) / "ro_system_cli"
+            ro_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(ro_bin, 0o555)
+            real_stat = os.stat
+            ro_bin_real = os.path.realpath(str(ro_bin))
+            ro_dir_real = os.path.dirname(ro_bin_real)
+
+            def _fake_stat(uid: int, mode: int = stat.S_IFREG | 0o555, dir_mode: Optional[int] = None, dir_uid: Optional[int] = None):
+                def _inner(path, *args, **kwargs):
+                    rp = os.path.realpath(str(path))
+                    if rp == ro_bin_real:
+                        return mock.MagicMock(st_mode=mode, st_uid=uid, st_gid=65534)
+                    if dir_mode is not None and rp == ro_dir_real:
+                        return mock.MagicMock(st_mode=dir_mode, st_uid=uid if dir_uid is None else dir_uid, st_gid=65534)
+                    return real_stat(path, *args, **kwargs)
+                return _inner
+
+            with mock.patch.object(self_update.os, "getuid", return_value=2000), \
+                 mock.patch.object(self_update.Path, "read_text", return_value="         0          0 4294967295\n"):
+                with mock.patch.object(self_update.sys, "platform", "linux"):
+                    with mock.patch.object(self_update.os, "stat", side_effect=_fake_stat(113)), \
+                         mock.patch.object(self_update.os, "statvfs", return_value=ro_vfs):
+                        res, reason = self_update._validate_cli_binary_with_reason(str(ro_bin))
+                        self.assertEqual(res, str(ro_bin), reason)
+                        self.assertIsNone(reason)
+                    # Immutable 0555 binary in 0555 system-owned dir on a rw mount is accepted.
+                    with mock.patch.object(self_update.os, "stat", side_effect=_fake_stat(113, stat.S_IFREG | 0o555, stat.S_IFDIR | 0o555)), \
+                         mock.patch.object(self_update.os, "statvfs", return_value=rw_vfs):
+                        res, reason = self_update._validate_cli_binary_with_reason(str(ro_bin))
+                        self.assertEqual(res, str(ro_bin), reason)
+                    # Writable parent dir (0700 tmp dir) on a rw mount is rejected.
+                    with mock.patch.object(self_update.os, "stat", side_effect=_fake_stat(113)), \
+                         mock.patch.object(self_update.os, "statvfs", return_value=rw_vfs):
+                        res, reason = self_update._validate_cli_binary_with_reason(str(ro_bin))
+                        self.assertIsNone(res)
+                        self.assertIn("untrusted", reason or "")
+                    # Writable binary (0755) inside 0555 dir on a rw mount is rejected.
+                    with mock.patch.object(self_update.os, "stat", side_effect=_fake_stat(113, stat.S_IFREG | 0o755, stat.S_IFDIR | 0o555)), \
+                         mock.patch.object(self_update.os, "statvfs", return_value=rw_vfs):
+                        res, reason = self_update._validate_cli_binary_with_reason(str(ro_bin))
+                        self.assertIsNone(res)
+                        self.assertIn("untrusted", reason or "")
+                    with mock.patch.object(self_update.os, "stat", side_effect=_fake_stat(1000, stat.S_IFREG | 0o555, stat.S_IFDIR | 0o555)), \
+                         mock.patch.object(self_update.os, "statvfs", return_value=ro_vfs):
+                        res, reason = self_update._validate_cli_binary_with_reason(str(ro_bin))
+                        self.assertIsNone(res)
+                        self.assertIn("untrusted", reason or "")
+                    with mock.patch.object(self_update.os, "stat", side_effect=_fake_stat(113, stat.S_IFREG | 0o777)), \
+                         mock.patch.object(self_update.os, "statvfs", return_value=ro_vfs):
+                        res, reason = self_update._validate_cli_binary_with_reason(str(ro_bin))
+                        self.assertIsNone(res)
+                        self.assertIn("unsafe permissions", reason or "")
+                with mock.patch.object(self_update.sys, "platform", "darwin"):
+                    with mock.patch.object(self_update.os, "stat", side_effect=_fake_stat(301)), \
+                         mock.patch.object(self_update.os, "statvfs", return_value=ro_vfs):
+                        res, reason = self_update._validate_cli_binary_with_reason(str(ro_bin))
+                        self.assertEqual(res, str(ro_bin), reason)
+                    with mock.patch.object(self_update.os, "stat", side_effect=_fake_stat(500)), \
+                         mock.patch.object(self_update.os, "statvfs", return_value=ro_vfs):
+                        res, reason = self_update._validate_cli_binary_with_reason(str(ro_bin))
+                        self.assertIsNone(res)
+                        self.assertIn("untrusted", reason or "")
 
         # Windows UNC paths rejected.
         with mock.patch.object(self_update.os, "name", "nt"):

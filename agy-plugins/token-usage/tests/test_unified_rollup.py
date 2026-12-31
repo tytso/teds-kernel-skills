@@ -1266,6 +1266,54 @@ class TestRemediationRegressions(unittest.TestCase):
                 trusted_host = ur._trusted_system_uids()
             self.assertNotIn(65534, trusted_host)
 
+    @unittest.skipUnless(hasattr(os, "getuid") and hasattr(os, "statvfs") and hasattr(os, "ST_RDONLY"), "POSIX statvfs only")
+    def test_is_trusted_binary_owner_readonly_system_uid(self) -> None:
+        ro_vfs = mock.MagicMock(f_flag=os.ST_RDONLY)
+        rw_vfs = mock.MagicMock(f_flag=0)
+        ro_dir = mock.MagicMock(st_mode=stat.S_IFDIR | 0o555, st_uid=113)
+        rw_dir = mock.MagicMock(st_mode=stat.S_IFDIR | 0o755, st_uid=113)
+        human_ro_dir = mock.MagicMock(st_mode=stat.S_IFDIR | 0o555, st_uid=1000)
+
+        with mock.patch.object(ur.os, "getuid", return_value=2000), \
+             mock.patch.object(ur.Path, "read_text", return_value="         0          0 4294967295\n"):
+            with mock.patch.object(ur.sys, "platform", "linux"):
+                # Current user and root are trusted on read-write mounts.
+                with mock.patch.object(ur.os, "statvfs", return_value=rw_vfs), \
+                     mock.patch.object(ur.os, "stat", return_value=rw_dir):
+                    self.assertTrue(ur.is_trusted_binary_owner("/opt/tool", mock.MagicMock(st_uid=2000, st_mode=stat.S_IFREG | 0o755)))
+                    self.assertTrue(ur.is_trusted_binary_owner("/opt/tool", mock.MagicMock(st_uid=0, st_mode=stat.S_IFREG | 0o755)))
+                    # System UID with writable file or writable parent on rw mount is rejected.
+                    self.assertFalse(ur.is_trusted_binary_owner("/opt/tool", mock.MagicMock(st_uid=113, st_mode=stat.S_IFREG | 0o755)))
+                    self.assertFalse(ur.is_trusted_binary_owner("/opt/tool", mock.MagicMock(st_uid=113, st_mode=stat.S_IFREG | 0o555)))
+                # System UID with 0555 file in 0555 system-owned dir on rw mount (e.g. immutable FUSE) is accepted.
+                with mock.patch.object(ur.os, "statvfs", return_value=rw_vfs), \
+                     mock.patch.object(ur.os, "stat", return_value=ro_dir):
+                    self.assertTrue(ur.is_trusted_binary_owner("/mnt/tool", mock.MagicMock(st_uid=113, st_mode=stat.S_IFREG | 0o555)))
+                    self.assertFalse(ur.is_trusted_binary_owner("/mnt/tool", mock.MagicMock(st_uid=113, st_mode=stat.S_IFREG | 0o755)))
+                    self.assertFalse(ur.is_trusted_binary_owner("/mnt/tool", mock.MagicMock(st_uid=1000, st_mode=stat.S_IFREG | 0o555)))
+                # 0555 parent owned by a human UID is rejected.
+                with mock.patch.object(ur.os, "statvfs", return_value=rw_vfs), \
+                     mock.patch.object(ur.os, "stat", return_value=human_ro_dir):
+                    self.assertFalse(ur.is_trusted_binary_owner("/mnt/tool", mock.MagicMock(st_uid=113, st_mode=stat.S_IFREG | 0o555)))
+                # System UID (< 1000 on Linux) on ST_RDONLY mount is accepted; >= 1000 and nobody are rejected.
+                with mock.patch.object(ur.os, "statvfs", return_value=ro_vfs):
+                    self.assertTrue(ur.is_trusted_binary_owner("/ro/tool", mock.MagicMock(st_uid=113, st_mode=stat.S_IFREG | 0o755)))
+                    self.assertTrue(ur.is_trusted_binary_owner("/ro/tool", mock.MagicMock(st_uid=999, st_mode=stat.S_IFREG | 0o755)))
+                    self.assertFalse(ur.is_trusted_binary_owner("/ro/tool", mock.MagicMock(st_uid=1000, st_mode=stat.S_IFREG | 0o555)))
+                    self.assertFalse(ur.is_trusted_binary_owner("/ro/tool", mock.MagicMock(st_uid=65534, st_mode=stat.S_IFREG | 0o555)))
+                # statvfs + stat errors fail closed.
+                with mock.patch.object(ur.os, "statvfs", side_effect=OSError("boom")), \
+                     mock.patch.object(ur.os, "stat", side_effect=OSError("boom")):
+                    self.assertFalse(ur.is_trusted_binary_owner("/ro/tool", mock.MagicMock(st_uid=113, st_mode=stat.S_IFREG | 0o555)))
+
+            with mock.patch.object(ur.sys, "platform", "darwin"):
+                with mock.patch.object(ur.os, "statvfs", return_value=ro_vfs):
+                    self.assertTrue(ur.is_trusted_binary_owner("/ro/tool", mock.MagicMock(st_uid=301, st_mode=stat.S_IFREG | 0o555)))
+                    self.assertFalse(ur.is_trusted_binary_owner("/ro/tool", mock.MagicMock(st_uid=500, st_mode=stat.S_IFREG | 0o555)))
+                with mock.patch.object(ur.os, "statvfs", return_value=rw_vfs), \
+                     mock.patch.object(ur.os, "stat", return_value=rw_dir):
+                    self.assertFalse(ur.is_trusted_binary_owner("/ro/tool", mock.MagicMock(st_uid=301, st_mode=stat.S_IFREG | 0o555)))
+
     def test_windows_o_binary_and_unc_and_drive_relative_rejections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rollup_dir = Path(tmp) / "rollups"
