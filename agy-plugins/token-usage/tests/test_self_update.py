@@ -1272,6 +1272,7 @@ class TestSharedModule(unittest.TestCase):
         "scripts/self_update.py",
         "scripts/release_manifest.py",
         "scripts/signature_verify.py",
+        "scripts/trust_state.py",
         "scripts/_vendor/ed25519.py",
         "scripts/_vendor/mldsa.py",
         "scripts/_vendor/VENDORED.md",
@@ -1281,6 +1282,7 @@ class TestSharedModule(unittest.TestCase):
         "tests/test_release_manifest.py",
         "tests/test_self_update.py",
         "tests/test_signature_verify.py",
+        "tests/test_trust_state.py",
         "tests/test_unified_rollup.py",
     )
 

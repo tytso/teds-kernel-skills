@@ -6376,6 +6376,7 @@ def _is_plugin_state(path: str, env: Optional[Mapping[str, str]] = None) -> bool
         Path(f"{idx_path}-shm"),
         state_dir / "history_index.sqlite3",
         self_update.status_path("agy", hc_env),
+        self_update.trust_state_path("agy", hc_env),
     )
     for state in protected:
         if os.path.realpath(state).casefold() == path.casefold():

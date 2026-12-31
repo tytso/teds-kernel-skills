@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import gzip
 import http.client
 import io
@@ -65,6 +66,11 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 try:
     import grp
@@ -283,6 +289,11 @@ def status_path(host: str, env: Optional[Mapping[str, str]] = None) -> Path:
     return state_dir(host, env) / "status.json"
 
 
+def trust_state_path(host: str, env: Optional[Mapping[str, str]] = None) -> Path:
+    """Path to the persisted release-trust state file, separate from status.json."""
+    return state_dir(host, env) / "release-trust.json"
+
+
 def _is_single_user_private_group(gid: int) -> bool:
     if not hasattr(os, "getuid") or pwd is None or grp is None:
         return False
@@ -482,9 +493,48 @@ def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _pid_alive_windows(pid: int) -> bool:
+    """Non-destructive Windows process liveness check via OpenProcess + GetExitCodeProcess.
+
+    Unlike os.kill(pid, 0) on Windows (which can terminate the target process),
+    this only queries the process handle.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    ERROR_ACCESS_DENIED = 5
+
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        err = ctypes.GetLastError()  # type: ignore[attr-defined]
+        return err == ERROR_ACCESS_DENIED
+    try:
+        exit_code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return exit_code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _pid_alive(pid: Any) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            return _pid_alive_windows(pid)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -532,19 +582,88 @@ def _rotate_log_if_needed(log_path: Path, max_bytes: int = MAX_LOG_BYTES) -> Non
         pass
 
 
+class UpdateLockBusyError(BlockingIOError):
+    """Raised when the serialized update/trust lock cannot be acquired in time."""
+
+
 @contextlib.contextmanager
-def _start_lock(sdir: Path) -> Iterator[None]:
+def _start_lock(
+    sdir: Path,
+    *,
+    timeout: float = 1.5,
+    nonblocking: bool = False,
+) -> Iterator[None]:
+    """Acquire the single serialized cross-process lock for trust & activation.
+
+    Uses ``O_NOFOLLOW`` and regular-file/single-link checks on POSIX to refuse
+    symlinked or hard-linked lock files. Distinguishes lock contention
+    (``UpdateLockBusyError``) from filesystem/permission I/O errors (``OSError``).
+    """
     sdir.mkdir(parents=True, exist_ok=True)
-    if fcntl is None:
-        yield
-        return
     lock_path = sdir / ".update.lock"
-    with open(lock_path, "a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    if fcntl is not None:
+        fd = os.open(str(lock_path), flags, 0o600)
         try:
-            yield
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"Update lock path is not a regular file: {lock_path}")
+            if st.st_nlink != 1:
+                raise OSError(f"Update lock path has unexpected link count ({st.st_nlink}): {lock_path}")
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise OSError(f"Update lock path is not owned by the current user: {lock_path}")
+            deadline = time.monotonic() + (0.0 if nonblocking else max(0.0, timeout))
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                        raise
+                    if nonblocking or time.monotonic() >= deadline:
+                        raise UpdateLockBusyError("Update state lock is busy") from None
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            os.close(fd)
+        return
+    if msvcrt is not None:
+        # msvcrt.locking locks a 1-byte region starting at the current file offset.
+        with open(lock_path, "a+b") as fh:
+            if fh.tell() == 0:
+                fh.write(b"\x00")
+                fh.flush()
+            fh.seek(0)
+            deadline = time.monotonic() + (0.0 if nonblocking else max(0.0, timeout))
+            while True:
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if nonblocking or time.monotonic() >= deadline:
+                        raise UpdateLockBusyError("Update state lock is busy") from exc
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        return
+    yield
 
 
 # ---------------------------------------------------------------------------

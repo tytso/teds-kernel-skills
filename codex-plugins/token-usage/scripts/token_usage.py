@@ -5901,6 +5901,7 @@ def _is_plugin_state(path: str, env: Optional[Mapping[str, str]] = None) -> bool
         preferences.get_host_config_path(env=env),
         history_index.get_index_db_path(env=env),
         self_update.status_path("codex", hc_env),
+        self_update.trust_state_path("codex", hc_env),
     ):
         if os.path.realpath(state).casefold() == path.casefold():
             return True

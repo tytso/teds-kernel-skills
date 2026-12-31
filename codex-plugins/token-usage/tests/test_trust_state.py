@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
+"""Tests for scripts/trust_state.py and portable locking / Windows PID checks."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import mcp_server  # noqa: E402
+import release_manifest as rm  # noqa: E402
+import self_update  # noqa: E402
+import token_usage  # noqa: E402
+import trust_state as ts  # noqa: E402
+
+
+def _make_release(
+    *,
+    host: str = "agy",
+    channel: str = "stable",
+    seq: int = 43,
+    version: str = "1.7.0",
+    boot_gen: int = 1,
+    key_epoch: int = 1,
+    salt: str = "v1",
+) -> rm.VerifiedRelease:
+    keys = rm.TrustedKeys(boot_gen, key_epoch, b"\x11" * 32, b"\x22" * 1952)
+    payload = f"{host}:{channel}:{boot_gen}:{key_epoch}:{seq}:{version}:{salt}".encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()
+    entries = {
+        h: rm.HostReleaseEntry(
+            host=h,
+            tree_sha="a" * 40,
+            version=version if h == host else "1.0.0",
+            archive_filename=f"{h}-token-usage-{version}.zip",
+            archive_size=1024,
+            archive_sha256="b" * 64,
+        )
+        for h in rm.KNOWN_HOSTS
+    }
+    return rm.VerifiedRelease(
+        product="token-usage",
+        channel=channel,
+        bootstrap_generation=boot_gen,
+        key_epoch=key_epoch,
+        release_sequence=seq,
+        source_commit="c" * 40,
+        manifest_bytes=payload,
+        manifest_sha256=digest,
+        hosts=entries,
+        host_entry=entries[host],
+        active_keys=keys,
+    )
+
+
+class TestTrustStatePersistence(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.state_dir = self.base / "state"
+        self.trust_path = self.state_dir / "release-trust.json"
+
+    def test_first_install_rollback_retry_conflict_and_unchanged_host_version(self) -> None:
+        # First trusted installation: missing file returns None
+        self.assertIsNone(ts.read_trust_record(self.trust_path, host="agy"))
+
+        # Observe 43
+        rel43 = _make_release(host="agy", seq=43, version="1.7.0", salt="a")
+        out43 = ts.observe_verified_release(self.trust_path, rel43, installed_version="1.6.1")
+        self.assertTrue(out43.advanced)
+        self.assertFalse(out43.is_retry)
+        self.assertTrue(out43.should_install)
+        self.assertEqual(out43.record.highest_release_sequence, 43)
+
+        if hasattr(os, "getuid"):
+            self.assertEqual(stat.S_IMODE(os.lstat(self.trust_path).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(self.state_dir).st_mode), 0o700)
+
+        # Observe 42 -> rollback rejected
+        rel42 = _make_release(host="agy", seq=42, version="1.8.0", salt="old")
+        with self.assertRaises(ts.TrustRollbackError):
+            ts.observe_verified_release(self.trust_path, rel42, installed_version="1.6.1")
+
+        # Repeat identical 43 -> retry permitted
+        retry43 = ts.observe_verified_release(self.trust_path, rel43, installed_version="1.6.1")
+        self.assertFalse(retry43.advanced)
+        self.assertTrue(retry43.is_retry)
+        self.assertTrue(retry43.should_install)
+
+        # Same sequence 43 with different manifest digest -> conflict rejected
+        conflict43 = _make_release(host="agy", seq=43, version="1.7.0", salt="tampered")
+        with self.assertRaises(ts.TrustConflictError):
+            ts.observe_verified_release(self.trust_path, conflict43, installed_version="1.6.1")
+
+        # Release 44 only bumps another host (agy remains 1.7.0 == installed) -> advances trust without reinstall
+        rel44 = _make_release(host="agy", seq=44, version="1.7.0", salt="other-host-only")
+        out44 = ts.observe_verified_release(self.trust_path, rel44, installed_version="1.7.0")
+        self.assertTrue(out44.advanced)
+        self.assertFalse(out44.should_install)
+        self.assertEqual(ts.read_trust_record(self.trust_path, host="agy").highest_release_sequence, 44)  # type: ignore[union-attr]
+
+    def test_profile_isolation_and_mirror_switch_persistence(self) -> None:
+        # Mirror switch uses the same state_dir -> sequence 43 still blocks 42
+        env_mirror_a = {"TOKEN_USAGE_UPDATE_STATE_DIR": str(self.state_dir), "TOKEN_USAGE_UPDATE_REPO": "tytso/agy-token-usage"}
+        env_mirror_b = {"TOKEN_USAGE_UPDATE_STATE_DIR": str(self.state_dir), "TOKEN_USAGE_UPDATE_REPO": "fork/agy-token-usage"}
+        p_a = self_update.trust_state_path("agy", env_mirror_a)
+        p_b = self_update.trust_state_path("agy", env_mirror_b)
+        self.assertEqual(p_a, p_b)
+        ts.observe_verified_release(p_a, _make_release(seq=43))
+        with self.assertRaises(ts.TrustRollbackError):
+            ts.observe_verified_release(p_b, _make_release(seq=42))
+
+        # Separate profile has its own state_dir
+        other_profile = self.base / "other-profile-state"
+        p_other = self_update.trust_state_path("agy", {"TOKEN_USAGE_UPDATE_STATE_DIR": str(other_profile)})
+        self.assertIsNone(ts.read_trust_record(p_other, host="agy"))
+        out = ts.observe_verified_release(p_other, _make_release(seq=42))
+        self.assertEqual(out.record.highest_release_sequence, 42)
+
+    def test_concurrent_helpers_and_interrupted_write(self) -> None:
+        errors = []
+
+        def worker(seq: int) -> None:
+            try:
+                ts.observe_verified_release(self.trust_path, _make_release(seq=seq, version=f"1.7.{seq}"))
+            except ts.TrustRollbackError:
+                pass
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(s,)) for s in range(10, 25)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        rec = ts.read_trust_record(self.trust_path, host="agy")
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec.highest_release_sequence, 24)  # type: ignore[union-attr]
+
+        # Interrupted write (os.replace fails) leaves prior valid record intact
+        with mock.patch.object(os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(ts.TrustStateError):
+                ts.observe_verified_release(self.trust_path, _make_release(seq=25))
+        self.assertEqual(ts.read_trust_record(self.trust_path, host="agy").highest_release_sequence, 24)  # type: ignore[union-attr]
+
+    def test_hardening_rejects_symlinks_hardlinks_corrupt_unreadable_and_bad_perms(self) -> None:
+        ts.observe_verified_release(self.trust_path, _make_release(seq=10))
+
+        # Corrupt JSON fails closed (never silently resets)
+        corrupt = self.base / "corrupt" / "release-trust.json"
+        corrupt.parent.mkdir(mode=0o700)
+        corrupt.write_text("{not valid json", encoding="utf-8")
+        if hasattr(os, "chmod"):
+            corrupt.chmod(0o600)
+        with self.assertRaises(ts.TrustStateError):
+            ts.read_trust_record(corrupt, host="agy")
+
+        if hasattr(os, "getuid"):
+            # Unsafe permissions (0644) rejected
+            bad_perm = self.base / "badperm" / "release-trust.json"
+            bad_perm.parent.mkdir(mode=0o700)
+            bad_perm.write_bytes(self.trust_path.read_bytes())
+            bad_perm.chmod(0o644)
+            with self.assertRaises(ts.TrustStateError):
+                ts.read_trust_record(bad_perm, host="agy")
+
+            # Symlink rejected
+            sym_dir = self.base / "sym"
+            sym_dir.mkdir(mode=0o700)
+            sym_file = sym_dir / "release-trust.json"
+            sym_file.symlink_to(self.trust_path)
+            with self.assertRaises(ts.TrustStateError):
+                ts.read_trust_record(sym_file, host="agy")
+
+            # Hard link rejected (st_nlink > 1)
+            hl_dir = self.base / "hl"
+            hl_dir.mkdir(mode=0o700)
+            hl_file = hl_dir / "release-trust.json"
+            hl_file.write_bytes(self.trust_path.read_bytes())
+            hl_file.chmod(0o600)
+            os.link(hl_file, hl_dir / "alias.json")
+            with self.assertRaises(ts.TrustStateError):
+                ts.read_trust_record(hl_file, host="agy")
+
+            # Unreadable file rejected (if not running as root)
+            if os.getuid() != 0:
+                unreadable = self.base / "unreadable" / "release-trust.json"
+                unreadable.parent.mkdir(mode=0o700)
+                unreadable.write_bytes(self.trust_path.read_bytes())
+                unreadable.chmod(0o000)
+                self.addCleanup(lambda: unreadable.chmod(0o600))
+                with self.assertRaises(ts.TrustStateError):
+                    ts.read_trust_record(unreadable, host="agy")
+
+    def test_token_usage_is_plugin_state_protects_trust_file(self) -> None:
+        host = mcp_server.SELF_UPDATE_HOST
+        env = {"HOME": str(self.base / "home"), "TOKEN_USAGE_UPDATE_STATE_DIR": str(self.state_dir)}
+        tpath = self_update.trust_state_path(host, env)
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        tpath.write_text("{}", encoding="utf-8")
+        self.assertTrue(token_usage._is_plugin_state(os.path.realpath(tpath), env=env))
+
+    def test_windows_pid_alive_and_msvcrt_lock_semantics(self) -> None:
+        # Verify Windows path uses _pid_alive_windows (never os.kill)
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(os, "kill", side_effect=AssertionError("os.kill must not run on Windows")),
+            mock.patch.object(self_update, "_pid_alive_windows", return_value=True) as win_alive,
+        ):
+            self.assertTrue(self_update._pid_alive(1234))
+            win_alive.assert_called_once_with(1234)
+        self.assertFalse(self_update._pid_alive(True))
+        self.assertFalse(self_update._pid_alive(0))
+
+        # Verify msvcrt locking path when fcntl is unavailable
+        lock_calls = []
+
+        class FakeMsvcrt:
+            LK_NBLCK = 2
+            LK_UNLCK = 0
+
+            @staticmethod
+            def locking(fd, mode, nbytes):
+                lock_calls.append((mode, nbytes))
+
+        with (
+            mock.patch.object(self_update, "fcntl", None),
+            mock.patch.object(self_update, "msvcrt", FakeMsvcrt),
+        ):
+            with self_update._start_lock(self.state_dir):
+                pass
+        self.assertEqual(lock_calls, [(FakeMsvcrt.LK_NBLCK, 1), (FakeMsvcrt.LK_UNLCK, 1)])
+
+    def test_duplicate_keys_mismatched_scope_and_impossible_states_rejected(self) -> None:
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Duplicate JSON key
+        dup_path = self.state_dir / "dup.json"
+        dup_path.write_text(
+            '{"format":"token-usage-trust-state-v1","entries":{"agy:stable":{}, "agy:stable":{}}}',
+            encoding="utf-8",
+        )
+        if hasattr(os, "chmod"):
+            dup_path.chmod(0o600)
+        with self.assertRaisesRegex(ts.TrustStateError, "Duplicate JSON key"):
+            ts.read_trust_record(dup_path, host="agy")
+
+        # Mismatched scope key
+        import json
+
+        scope_path = self.state_dir / "scope.json"
+        scope_path.write_text(
+            json.dumps({
+                "format": ts.TRUST_STATE_FORMAT,
+                "entries": {
+                    "agy:stable": {
+                        "host": "claude",
+                        "channel": "stable",
+                        "bootstrap_generation": 1,
+                        "current_key_epoch": 1,
+                        "highest_release_sequence": 5,
+                        "manifest_sha256": "a" * 64,
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        if hasattr(os, "chmod"):
+            scope_path.chmod(0o600)
+        with self.assertRaisesRegex(ts.TrustStateError, "does not match scope"):
+            ts.read_trust_record(scope_path, host="agy")
+
+        # Impossible state: sequence 0 with non-empty digest
+        imp_path = self.state_dir / "impossible.json"
+        imp_path.write_text(
+            json.dumps({
+                "format": ts.TRUST_STATE_FORMAT,
+                "entries": {
+                    "agy:stable": {
+                        "host": "agy",
+                        "channel": "stable",
+                        "bootstrap_generation": 1,
+                        "current_key_epoch": 1,
+                        "highest_release_sequence": 0,
+                        "manifest_sha256": "a" * 64,
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        if hasattr(os, "chmod"):
+            imp_path.chmod(0o600)
+        with self.assertRaisesRegex(ts.TrustStateError, "Impossible trust state"):
+            ts.read_trust_record(imp_path, host="agy")
+
+    def test_unsafe_preexisting_state_dir_is_refused_without_chmod(self) -> None:
+        if not hasattr(os, "getuid"):
+            self.skipTest("POSIX mode check")
+        shared = self.base / "shared-override"
+        shared.mkdir(mode=0o755)
+        sentinel = shared / "keep.txt"
+        sentinel.write_text("untouched", encoding="utf-8")
+        mode_before = stat.S_IMODE(os.lstat(shared).st_mode)
+        self.assertEqual(mode_before, 0o755)
+
+        tpath = shared / "release-trust.json"
+        with self.assertRaisesRegex(ts.TrustStateError, "unsafe permissions"):
+            ts.observe_verified_release(tpath, _make_release(seq=1))
+        # Mode and contents must be untouched (no silent chmod)
+        self.assertEqual(stat.S_IMODE(os.lstat(shared).st_mode), mode_before)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "untouched")
+        self.assertFalse(tpath.exists())
+
+        # Unreadable/symlinked parent directory also rejected on read
+        sym_parent = self.base / "sym-parent"
+        sym_parent.symlink_to(shared)
+        with self.assertRaises(ts.TrustStateError):
+            ts.read_trust_record(sym_parent / "release-trust.json", host="agy")
+
+    def test_two_process_lock_contention_busy_vs_io_error_and_retry(self) -> None:
+        import subprocess
+
+        ts.observe_verified_release(self.trust_path, _make_release(seq=5, version="1.7.0"))
+
+        # Hold the single serialized lock in the current process and verify a
+        # second process gets UpdateLockBusyError promptly (bounded wait).
+        child_code = "\n".join([
+            "import sys",
+            "from pathlib import Path",
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})",
+            "import release_manifest as rm, self_update, trust_state as ts",
+            "keys = rm.TrustedKeys(1, 1, b'\\x11'*32, b'\\x22'*1952)",
+            "h = {x: rm.HostReleaseEntry(x, 'a'*40, '1.7.1', f'{x}-1.7.1.zip', 10, 'b'*64) for x in rm.KNOWN_HOSTS}",
+            "rel = rm.VerifiedRelease('token-usage', 'stable', 1, 1, 6, 'c'*40, b'm', 'd'*64, h, h['agy'], keys)",
+            "try:",
+            f"    ts.observe_verified_release(Path({str(self.trust_path)!r}), rel, lock_timeout=0.15)",
+            "except self_update.UpdateLockBusyError:",
+            "    print('BUSY')",
+            "    sys.exit(0)",
+            "sys.exit(2)",
+        ])
+        with self_update._start_lock(self.state_dir):
+            # Inside held lock, observe_verified_release_locked succeeds without recursive locking
+            rel5 = _make_release(seq=5, version="1.7.0")
+            retry = ts.observe_verified_release_locked(self.trust_path, rel5)
+            self.assertTrue(retry.is_retry)
+            proc = subprocess.run(
+                [sys.executable, "-c", child_code],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            self.assertEqual(proc.stdout.strip(), "BUSY")
+
+        # After lock release, the child succeeds cleanly
+        proc2 = subprocess.run(
+            [sys.executable, "-c", child_code.replace("print('BUSY')\n    sys.exit(0)", "sys.exit(3)") + ""],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc2.returncode, 2, proc2.stderr or proc2.stdout)
+        self.assertEqual(ts.read_trust_record(self.trust_path, host="agy").highest_release_sequence, 6)  # type: ignore[union-attr]
+
+        # Symlinked lock file fails with OSError (not UpdateLockBusyError)
+        if hasattr(os, "symlink"):
+            sym_dir = self.base / "sym-lock"
+            sym_dir.mkdir(mode=0o700)
+            target = self.base / "target.lock"
+            target.write_text("", encoding="utf-8")
+            (sym_dir / ".update.lock").symlink_to(target)
+            with self.assertRaises(OSError) as ctx:
+                with self_update._start_lock(sym_dir):
+                    pass
+            self.assertNotIsInstance(ctx.exception, self_update.UpdateLockBusyError)
+
+    def test_concurrent_windows_lock_init_simulation(self) -> None:
+        errors = []
+        entered = []
+        lock = threading.Lock()
+
+        class FakeMsvcrt:
+            LK_NBLCK = 2
+            LK_UNLCK = 0
+
+            @staticmethod
+            def locking(fd, mode, nbytes):
+                if mode == FakeMsvcrt.LK_NBLCK:
+                    if not lock.acquire(blocking=False):
+                        raise OSError("locked")
+                else:
+                    lock.release()
+
+        def worker() -> None:
+            try:
+                with self_update._start_lock(self.state_dir, timeout=2.0):
+                    entered.append(1)
+            except Exception as exc:
+                errors.append(exc)
+
+        with (
+            mock.patch.object(self_update, "fcntl", None),
+            mock.patch.object(self_update, "msvcrt", FakeMsvcrt),
+        ):
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(entered), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

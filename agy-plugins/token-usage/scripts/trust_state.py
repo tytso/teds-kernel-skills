@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
+"""Hardened cross-process persistence for verified release history.
+
+This module is shared byte-for-byte across the Antigravity, Claude Code, and
+Codex variants of token-usage.
+
+Stores the highest authenticated release sequence, ``bootstrap_generation``,
+``key_epoch``, and manifest digest separately from the installed version and
+temporary ``status.json``, scoped by profile (via state_dir), host, and channel
+across mirrors.
+
+Invariants:
+* Never silently resets trust on corrupt, unreadable, symlinked, hard-linked,
+  or permission-violating state.
+* Distinguishes a missing trust file (first trusted installation) from an
+  unreadable or corrupt one (fail closed with TrustStateError).
+* Uses O_NOFOLLOW, st_nlink == 1, 0600 permissions inside a 0700 user-owned
+  directory, atomic write + fsync + os.replace, and portable cross-process
+  file locking (fcntl on Unix, msvcrt on Windows).
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import stat
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+TRUST_STATE_FORMAT = "token-usage-trust-state-v1"
+MAX_TRUST_STATE_BYTES = 256 * 1024
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class TrustStateError(RuntimeError):
+    """Raised when trust state is unreadable, corrupt, or fails safety checks."""
+
+
+class TrustRollbackError(TrustStateError):
+    """Raised when a candidate release attempts to roll back sequence, generation, or key epoch."""
+
+
+class TrustConflictError(TrustStateError):
+    """Raised when two different signed manifests claim the same release sequence."""
+
+
+@dataclass(frozen=True)
+class TrustRecord:
+    """Persisted trust state for one (profile, host, channel)."""
+
+    host: str
+    channel: str
+    bootstrap_generation: int
+    current_key_epoch: int
+    highest_release_sequence: int
+    manifest_sha256: str
+    last_observed_host_version: str
+    active_ed25519_public_key_b64: Optional[str] = None
+    active_ml_dsa_65_public_key_b64: Optional[str] = None
+    transition_digests: Tuple[Tuple[int, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class ObservationOutcome:
+    """Result of evaluating and persisting a verified release candidate."""
+
+    record: TrustRecord
+    advanced: bool
+    is_retry: bool
+    should_install: bool
+
+
+def _validate_parent_dir(sdir: Path, *, allow_missing: bool) -> bool:
+    """Validate an existing trust state directory without mutating its mode.
+
+    Returns True if the directory exists and passes safety checks, False only
+    when allow_missing is True and the directory does not exist. All other
+    failures (symlink, non-directory, wrong owner, unsafe mode, unreadable)
+    raise TrustStateError.
+    """
+    try:
+        st = os.lstat(sdir)
+    except FileNotFoundError:
+        if allow_missing:
+            return False
+        raise TrustStateError(f"Trust state directory does not exist: {sdir}") from None
+    except OSError as exc:
+        raise TrustStateError(f"Could not inspect trust directory {sdir}: {exc}") from None
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise TrustStateError(f"Trust state directory {sdir} must be a real directory (not a symlink)")
+    if hasattr(os, "getuid"):
+        if st.st_uid != os.getuid():
+            raise TrustStateError(f"Trust state directory {sdir} is not owned by the current user")
+        if (st.st_mode & 0o077) != 0:
+            raise TrustStateError(
+                f"Trust state directory {sdir} has unsafe permissions ({oct(st.st_mode & 0o777)}); refusing to modify it"
+            )
+    return True
+
+
+def _ensure_secure_dir(sdir: Path) -> None:
+    """Ensure sdir exists, is not a symlink, is user-owned, and is 0700 on POSIX.
+
+    If sdir does not yet exist, creates it atomically with mode 0700 (via
+    ``os.mkdir`` so concurrent threads/processes never observe a temporary
+    0755 directory). Never chmods a pre-existing directory that has unsafe
+    permissions (fails closed instead).
+    """
+    if _validate_parent_dir(sdir, allow_missing=True):
+        return
+    try:
+        sdir.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.mkdir(str(sdir), 0o700)
+        except FileExistsError:
+            pass
+    except OSError as exc:
+        raise TrustStateError(f"Could not create secure trust directory {sdir}: {exc}") from None
+    _validate_parent_dir(sdir, allow_missing=False)
+
+
+def _read_hardened_file(path: Path) -> Optional[bytes]:
+    """Read path with parent checks, O_NOFOLLOW, regular-file, st_nlink == 1, owner, and 0600 checks.
+
+    Returns None ONLY when the file (or its parent directory) does not exist.
+    All other failures raise TrustStateError.
+    """
+    if not _validate_parent_dir(path.parent, allow_missing=True):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise TrustStateError(f"Could not open trust state {path}: {exc}") from None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise TrustStateError(f"Trust state {path} is not a regular file")
+        if st.st_nlink != 1:
+            raise TrustStateError(f"Trust state {path} has hard links (st_nlink={st.st_nlink})")
+        if hasattr(os, "getuid"):
+            if st.st_uid != os.getuid():
+                raise TrustStateError(f"Trust state {path} is not owned by the current user")
+            if (st.st_mode & 0o077) != 0:
+                raise TrustStateError(f"Trust state {path} has unsafe permissions ({oct(st.st_mode & 0o777)})")
+        if st.st_size > MAX_TRUST_STATE_BYTES:
+            raise TrustStateError(f"Trust state {path} exceeds {MAX_TRUST_STATE_BYTES} bytes")
+        chunks = []
+        total = 0
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > MAX_TRUST_STATE_BYTES:
+                raise TrustStateError(f"Trust state {path} exceeds {MAX_TRUST_STATE_BYTES} bytes")
+            chunks.append(buf)
+        return b"".join(chunks)
+    except TrustStateError:
+        raise
+    except OSError as exc:
+        raise TrustStateError(f"Could not read trust state {path}: {exc}") from None
+    finally:
+        os.close(fd)
+
+
+def _write_hardened_atomic(path: Path, payload: bytes) -> None:
+    """Atomically write payload to path with 0600 mode, O_NOFOLLOW, fsync, and replace."""
+    _ensure_secure_dir(path.parent)
+    # Refuse if destination already exists as a symlink or hard link.
+    try:
+        existing = os.lstat(path)
+    except FileNotFoundError:
+        existing = None
+    except OSError as exc:
+        raise TrustStateError(f"Could not stat trust state {path}: {exc}") from None
+    if existing is not None:
+        if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
+            raise TrustStateError(f"Refusing to replace non-regular trust state {path}")
+        if existing.st_nlink != 1:
+            raise TrustStateError(f"Refusing to replace hard-linked trust state {path}")
+
+    tmp_path: Optional[Path] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write")
+                written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except OSError as exc:
+        raise TrustStateError(f"Could not write trust state {path}: {exc}") from None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _validate_int(val: Any, name: str, min_val: int = 1) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+        raise TrustStateError(f"Corrupt trust state field {name!r}")
+    return val
+
+
+def _reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    obj: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise TrustStateError(f"Duplicate JSON key in trust state: {key!r}")
+        obj[key] = val
+    return obj
+
+
+def _reject_nonstandard_constant(token: str) -> Any:
+    raise TrustStateError(f"Non-standard JSON constant in trust state: {token!r}")
+
+
+def _parse_store(raw: bytes) -> Dict[str, Dict[str, Any]]:
+    try:
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_nonstandard_constant,
+        )
+    except TrustStateError:
+        raise
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise TrustStateError(f"Corrupt trust state JSON: {exc}") from None
+    if not isinstance(data, dict) or data.get("format") != TRUST_STATE_FORMAT:
+        raise TrustStateError("Unrecognized or corrupt trust state format")
+    entries = data.get("entries")
+    if not isinstance(entries, dict):
+        raise TrustStateError("Corrupt trust state entries map")
+    return entries
+
+
+def _entry_to_record(key: str, entry: Any) -> TrustRecord:
+    if not isinstance(entry, dict):
+        raise TrustStateError(f"Corrupt trust state entry {key!r}")
+    host = entry.get("host")
+    channel = entry.get("channel")
+    if not isinstance(host, str) or not host or not isinstance(channel, str) or not channel:
+        raise TrustStateError(f"Corrupt host/channel in trust state entry {key!r}")
+    expected_key = _scope_key(host, channel)
+    if key != expected_key:
+        raise TrustStateError(
+            f"Trust state entry key {key!r} does not match scope {expected_key!r}"
+        )
+    boot_gen = _validate_int(entry.get("bootstrap_generation"), "bootstrap_generation", 1)
+    key_epoch = _validate_int(entry.get("current_key_epoch"), "current_key_epoch", 1)
+    seq = _validate_int(entry.get("highest_release_sequence"), "highest_release_sequence", 0)
+    digest = entry.get("manifest_sha256")
+    if not isinstance(digest, str):
+        raise TrustStateError("Corrupt manifest_sha256 in trust state")
+    if seq == 0:
+        if digest != "":
+            raise TrustStateError("Impossible trust state: non-empty manifest_sha256 with sequence 0")
+    elif not _HEX64_RE.fullmatch(digest):
+        raise TrustStateError("Corrupt manifest_sha256 in trust state")
+    ver = entry.get("last_observed_host_version", "")
+    if not isinstance(ver, str):
+        raise TrustStateError("Corrupt last_observed_host_version in trust state")
+    ed_b64 = entry.get("active_ed25519_public_key_b64")
+    ml_b64 = entry.get("active_ml_dsa_65_public_key_b64")
+    if ed_b64 is not None and not isinstance(ed_b64, str):
+        raise TrustStateError("Corrupt active_ed25519_public_key_b64 in trust state")
+    if ml_b64 is not None and not isinstance(ml_b64, str):
+        raise TrustStateError("Corrupt active_ml_dsa_65_public_key_b64 in trust state")
+    raw_td = entry.get("transition_digests")
+    if raw_td is None:
+        raw_td = {}
+    if not isinstance(raw_td, dict):
+        raise TrustStateError("Corrupt transition_digests in trust state")
+    td_items = []
+    for k, v in raw_td.items():
+        if (
+            not isinstance(k, str)
+            or not k.isdigit()
+            or int(k) < 1
+            or str(int(k)) != k
+            or not isinstance(v, str)
+            or not _HEX64_RE.fullmatch(v)
+        ):
+            raise TrustStateError("Corrupt transition_digests entry in trust state")
+        td_items.append((int(k), v))
+    td_items.sort()
+    return TrustRecord(
+        host=host,
+        channel=channel,
+        bootstrap_generation=boot_gen,
+        current_key_epoch=key_epoch,
+        highest_release_sequence=seq,
+        manifest_sha256=digest,
+        last_observed_host_version=ver,
+        active_ed25519_public_key_b64=ed_b64,
+        active_ml_dsa_65_public_key_b64=ml_b64,
+        transition_digests=tuple(td_items),
+    )
+
+
+def _record_to_entry(rec: TrustRecord) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "host": rec.host,
+        "channel": rec.channel,
+        "bootstrap_generation": rec.bootstrap_generation,
+        "current_key_epoch": rec.current_key_epoch,
+        "highest_release_sequence": rec.highest_release_sequence,
+        "manifest_sha256": rec.manifest_sha256,
+        "last_observed_host_version": rec.last_observed_host_version,
+    }
+    if rec.active_ed25519_public_key_b64 is not None:
+        out["active_ed25519_public_key_b64"] = rec.active_ed25519_public_key_b64
+    if rec.active_ml_dsa_65_public_key_b64 is not None:
+        out["active_ml_dsa_65_public_key_b64"] = rec.active_ml_dsa_65_public_key_b64
+    if rec.transition_digests:
+        out["transition_digests"] = {str(k): v for k, v in rec.transition_digests}
+    return out
+
+
+def _scope_key(host: str, channel: str) -> str:
+    return f"{host}:{channel}"
+
+
+def read_trust_record(
+    trust_path: Path,
+    *,
+    host: str,
+    channel: str = "stable",
+) -> Optional[TrustRecord]:
+    """Read the persisted TrustRecord for (host, channel), or None if absent."""
+    raw = _read_hardened_file(trust_path)
+    if raw is None:
+        return None
+    entries = _parse_store(raw)
+    key = _scope_key(host, channel)
+    if key not in entries:
+        return None
+    return _entry_to_record(key, entries[key])
+
+
+def _load_self_update() -> Any:
+    import importlib.util
+    import sys
+
+    existing = sys.modules.get("self_update")
+    if existing is not None:
+        return existing
+    path = Path(__file__).resolve().parent / "self_update.py"
+    spec = importlib.util.spec_from_file_location("self_update", str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not locate self_update.py at {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["self_update"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def observe_verified_release_locked(
+    trust_path: Path,
+    verified_release: Any,
+    *,
+    installed_version: Optional[str] = None,
+    transition_digests: Optional[Mapping[int, str]] = None,
+) -> ObservationOutcome:
+    """Validate rollback/conflict invariants and persist trust state while lock is held.
+
+    Callers MUST already hold ``self_update._start_lock(trust_path.parent)``.
+    Separated from :func:`observe_verified_release` so activation can hold a
+    single serialized lock across observation, pre-activation recheck, and
+    host mutation without recursive locking.
+    """
+    su = _load_self_update()
+    _ensure_secure_dir(trust_path.parent)
+    host = verified_release.host_entry.host
+    channel = verified_release.channel
+    key = _scope_key(host, channel)
+
+    raw = _read_hardened_file(trust_path)
+    entries: Dict[str, Dict[str, Any]] = {} if raw is None else _parse_store(raw)
+    existing = _entry_to_record(key, entries[key]) if key in entries else None
+
+    new_gen = verified_release.bootstrap_generation
+    new_epoch = verified_release.key_epoch
+    new_seq = verified_release.release_sequence
+    new_digest = verified_release.manifest_sha256
+    new_ver = verified_release.host_entry.version
+
+    merged_td: Dict[int, str] = dict(existing.transition_digests) if existing else {}
+    if existing is not None:
+        if new_gen < existing.bootstrap_generation:
+            raise TrustRollbackError(
+                f"Refusing bootstrap_generation downgrade ({new_gen} < {existing.bootstrap_generation})"
+            )
+        if new_gen == existing.bootstrap_generation:
+            if new_epoch < existing.current_key_epoch:
+                raise TrustRollbackError(
+                    f"Refusing retired key_epoch ({new_epoch} < {existing.current_key_epoch})"
+                )
+        else:
+            # Higher bootstrap_generation supersedes old transition chain while
+            # preserving highest_release_sequence monotonicity.
+            merged_td = {}
+
+        if new_seq < existing.highest_release_sequence:
+            raise TrustRollbackError(
+                f"Refusing release rollback (sequence {new_seq} < {existing.highest_release_sequence})"
+            )
+        if new_seq == existing.highest_release_sequence and new_digest != existing.manifest_sha256:
+            raise TrustConflictError(
+                f"Conflicting manifest digest for release sequence {new_seq}"
+            )
+
+    if transition_digests:
+        for ep, dig in transition_digests.items():
+            prev = merged_td.get(ep)
+            if prev is not None and prev != dig:
+                raise TrustConflictError(f"Forked key transition record for epoch {ep}")
+            merged_td[ep] = dig
+
+    is_retry = (
+        existing is not None
+        and existing.bootstrap_generation == new_gen
+        and existing.highest_release_sequence == new_seq
+        and existing.manifest_sha256 == new_digest
+    )
+    advanced = (
+        existing is None
+        or new_gen > existing.bootstrap_generation
+        or new_epoch > existing.current_key_epoch
+        or new_seq > existing.highest_release_sequence
+        or tuple(sorted(merged_td.items())) != existing.transition_digests
+    )
+
+    rec = TrustRecord(
+        host=host,
+        channel=channel,
+        bootstrap_generation=new_gen,
+        current_key_epoch=new_epoch,
+        highest_release_sequence=new_seq,
+        manifest_sha256=new_digest,
+        last_observed_host_version=new_ver,
+        active_ed25519_public_key_b64=base64.b64encode(
+            verified_release.active_keys.ed25519_public_key
+        ).decode("ascii"),
+        active_ml_dsa_65_public_key_b64=base64.b64encode(
+            verified_release.active_keys.ml_dsa_65_public_key
+        ).decode("ascii"),
+        transition_digests=tuple(sorted(merged_td.items())),
+    )
+    if advanced or existing is None:
+        entries[key] = _record_to_entry(rec)
+        payload = (
+            json.dumps({"format": TRUST_STATE_FORMAT, "entries": entries}, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        _write_hardened_atomic(trust_path, payload)
+
+    should_install = False
+    if installed_version is not None:
+        inst_v = su.parse_version(installed_version)
+        cand_v = su.parse_version(new_ver)
+        should_install = bool(inst_v and cand_v and cand_v > inst_v)
+
+    return ObservationOutcome(
+        record=rec,
+        advanced=advanced,
+        is_retry=is_retry,
+        should_install=should_install,
+    )
+
+
+def observe_verified_release(
+    trust_path: Path,
+    verified_release: Any,
+    *,
+    installed_version: Optional[str] = None,
+    transition_digests: Optional[Mapping[int, str]] = None,
+    lock_timeout: float = 1.5,
+    nonblocking: bool = False,
+) -> ObservationOutcome:
+    """Validate rollback/conflict invariants under lock and persist trust state.
+
+    Accepts a ``release_manifest.VerifiedRelease``. Raises TrustRollbackError
+    on older sequence/generation/epoch, TrustConflictError on a different
+    manifest digest for the same sequence, ``self_update.UpdateLockBusyError``
+    when the lock is contended past ``lock_timeout``, and TrustStateError on
+    corrupt, unreadable, or unwritable state.
+    """
+    su = _load_self_update()
+    _ensure_secure_dir(trust_path.parent)
+    with su._start_lock(trust_path.parent, timeout=lock_timeout, nonblocking=nonblocking):
+        return observe_verified_release_locked(
+            trust_path,
+            verified_release,
+            installed_version=installed_version,
+            transition_digests=transition_digests,
+        )
