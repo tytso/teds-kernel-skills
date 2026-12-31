@@ -256,17 +256,22 @@ avoid duplicating the payload.
     a higher version is offered as an update.
 
 - **`update_token_usage_plugin`** *(destructive)*
-  - Starts a detached helper (a private copy of `scripts/self_update.py`) that runs
-    `claude plugin marketplace update <marketplace>` and then
-    `claude plugin update token-usage@<marketplace> --scope <scope>`, using the
-    id and scope that `claude plugin list --json` reports for this copy.
-    It refuses to run unless that listing names the directory the server is
-    running from, so a `--plugin-dir` or local-marketplace checkout is never
-    touched. Claude Code must be restarted to load the new version.
-  - Progress is in `$CLAUDE_PLUGIN_DATA/update/``status.json`; command output in `update.log` there.
-  - `scripts/self_update.py` is shared unchanged with the Antigravity and other
-    variants (`tests/test_self_update.py` checks this in the monorepo); everything
-    host-specific is in its `HOSTS` table.
+  - Starts a detached helper (staged into a private workspace alongside
+    `release_manifest.py`, `signature_verify.py`, `trust_state.py`, and
+    `_vendor/` and run with `python -I -B`) that verifies the dual-signed
+    `token-usage-release.json` envelope and deterministic
+    `/releases/download/v<ver>/claude-token-usage-<ver>.zip` archive locally,
+    stages the verified files into a versioned subdirectory of a private
+    per-profile `teds-token-usage` local marketplace, transitions from any
+    remote marketplace with `--keep-data` so `CLAUDE_PLUGIN_DATA` survives, and
+    activates offline using the scope `claude plugin list --json` reports. It
+    refuses to run unless that listing matches the active `installPath` or
+    `readFromFolder`. Claude Code must be restarted to load the new version.
+  - Progress is in `$CLAUDE_PLUGIN_DATA/update/status.json`; command output in
+    `update.log` and monotonic trust state in `release-trust.json` there.
+  - `scripts/self_update.py` is shared byte-for-byte with the Antigravity and
+    Codex variants (`tests/test_self_update.py` checks this in the monorepo);
+    everything host-specific is in its `HOSTS` table.
 
 ### UI Resource
 

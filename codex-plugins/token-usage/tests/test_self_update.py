@@ -222,10 +222,44 @@ class SelfUpdateTestBase(unittest.TestCase):
 
     def fetch_manifest(self, version: str = "1.5.0", name: str = "token-usage"):
         def fetch(url: str, max_bytes: int) -> bytes:
-            self.assertIn("raw.githubusercontent.com/tytso/agy-token-usage/main/", url)
-            return json.dumps({"name": name, "version": version}).encode()
+            self.assertIn("releases/latest/download/token-usage-release.json", url)
+            return json.dumps({"mock_version": version, "mock_name": name}).encode()
 
         return fetch
+
+    def _mock_verify_envelope(self, raw: bytes, *, host: str, trusted_keys, **kwargs):
+        import hashlib
+        import release_manifest as rm
+
+        data = json.loads(raw.decode("utf-8"))
+        if data.get("mock_name", "token-usage") != "token-usage":
+            raise rm.ManifestError(f"Manifest product {data.get('mock_name')!r} != 'token-usage'")
+        ver = data["mock_version"]
+        seq = data.get("mock_seq", 42)
+        zbytes = data.get("mock_zip_bytes", b"PK\x03\x04dummy")
+        if isinstance(zbytes, str):
+            zbytes = zbytes.encode("latin1")
+        entry = rm.HostReleaseEntry(
+            host=host,
+            tree_sha="1" * 40,
+            version=ver,
+            archive_filename=f"{host}-token-usage-{ver}.zip",
+            archive_size=len(zbytes),
+            archive_sha256=hashlib.sha256(zbytes).hexdigest(),
+        )
+        return rm.VerifiedRelease(
+            product="token-usage",
+            channel="stable",
+            bootstrap_generation=trusted_keys.bootstrap_generation,
+            key_epoch=trusted_keys.key_epoch,
+            release_sequence=seq,
+            source_commit="a" * 40,
+            manifest_bytes=raw,
+            manifest_sha256=hashlib.sha256(raw).hexdigest(),
+            hosts={h: entry for h in rm.KNOWN_HOSTS},
+            host_entry=entry,
+            active_keys=trusted_keys,
+        )
 
 
 class TestVersionParsing(unittest.TestCase):
@@ -260,6 +294,14 @@ class TestNormalizeRef(unittest.TestCase):
 
 
 class TestCheckForUpdate(SelfUpdateTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        import release_manifest as rm
+
+        self._rm_patch = mock.patch.object(rm, "verify_release_envelope", side_effect=self._mock_verify_envelope)
+        self._rm_patch.start()
+        self.addCleanup(self._rm_patch.stop)
+
     def test_update_available_and_managed(self) -> None:
         runner = FakeRunner(self.listed)
         report = self_update.check_for_update(HOST, self.root, env=self.env, fetch=self.fetch_manifest(), runner=runner)
@@ -267,27 +309,70 @@ class TestCheckForUpdate(SelfUpdateTestBase):
         self.assertEqual(report["latest_version"], "1.5.0")
         self.assertTrue(report["update_available"])
         self.assertTrue(report["can_update"])
+        self.assertTrue(report["verified"])
+        self.assertFalse(report["ahead_of_signed_release"])
         self.assertFalse(report["update_running"])
         self.assertFalse(report["source_overridden"])
 
+    def test_installed_ahead_of_signed_release(self) -> None:
+        report = self_update.check_for_update(
+            HOST, self.root, env=self.env, fetch=self.fetch_manifest("1.3.0"), runner=FakeRunner(self.listed)
+        )
+        self.assertFalse(report["update_available"])
+        self.assertTrue(report["ahead_of_signed_release"])
+
+    def test_bad_signature_and_missing_pin_rejected(self) -> None:
+        import release_manifest as rm
+
+        self._rm_patch.stop()
+        try:
+            # Real verifier rejects unsigned/bad JSON
+            report = self_update.check_for_update(
+                HOST,
+                self.root,
+                env=self.env,
+                fetch=lambda url, max_bytes: b'{"format":"bad"}',
+                runner=FakeRunner(self.listed),
+            )
+            self.assertIn("check_error", report)
+            self.assertFalse(report["verified"])
+            self.assertFalse(report["update_available"])
+
+            # Missing/corrupted pinned key fails closed
+            with mock.patch.object(rm, "PRODUCTION_ED25519_PUBLIC_KEY_B64", ""):
+                report2 = self_update.check_for_update(
+                    HOST,
+                    self.root,
+                    env=self.env,
+                    fetch=lambda url, max_bytes: b"{}",
+                    runner=FakeRunner(self.listed),
+                )
+                self.assertIn("check_error", report2)
+                self.assertFalse(report2["update_available"])
+        finally:
+            self._rm_patch.start()
+
     def test_source_overridden_only_for_other_repo_or_ref(self) -> None:
         def fetch(url: str, max_bytes: int) -> bytes:
-            return json.dumps({"name": "token-usage", "version": "1.5.0"}).encode()
+            return json.dumps({"mock_name": "token-usage", "mock_version": "1.5.0"}).encode()
 
         default_repo = self_update.HOSTS[HOST]["repo"]
         cases = [
-            ({"TOKEN_USAGE_UPDATE_REPO": f"https://github.com/{default_repo.upper()}.git"}, False),
-            ({"TOKEN_USAGE_UPDATE_REF": "main"}, False),
-            ({"TOKEN_USAGE_UPDATE_REF": "test-self-update"}, True),
-            ({"TOKEN_USAGE_UPDATE_REPO": "someone/fork"}, True),
+            ({"TOKEN_USAGE_UPDATE_REPO": f"https://github.com/{default_repo.upper()}.git"}, False, False),
+            ({"TOKEN_USAGE_UPDATE_REF": "main"}, False, False),
+            ({"TOKEN_USAGE_UPDATE_REF": "test-self-update"}, False, True),
+            ({"TOKEN_USAGE_UPDATE_REPO": "someone/fork"}, True, False),
         ]
-        for extra, expected in cases:
+        for extra, expected_overridden, expected_err in cases:
             with self.subTest(extra=extra):
                 self_update.clear_check_cache()
                 report = self_update.check_for_update(
                     HOST, self.root, env={**self.env, **extra}, fetch=fetch, runner=FakeRunner(self.listed)
                 )
-                self.assertEqual(report["source_overridden"], expected)
+                if expected_err:
+                    self.assertIn("not supported", report.get("check_error", ""))
+                else:
+                    self.assertEqual(report["source_overridden"], expected_overridden)
 
     def test_up_to_date(self) -> None:
         report = self_update.check_for_update(
@@ -328,7 +413,7 @@ class TestCheckForUpdate(SelfUpdateTestBase):
 
         def counting(url: str, max_bytes: int) -> bytes:
             calls.append(url)
-            return json.dumps({"name": "token-usage", "version": "1.5.0"}).encode()
+            return json.dumps({"mock_name": "token-usage", "mock_version": "1.5.0"}).encode()
 
         for force in (False, False, True):
             self_update.check_for_update(HOST, self.root, force=force, env=self.env, fetch=counting, runner=FakeRunner(self.listed))
@@ -538,85 +623,50 @@ class TestClaudeManagedPath(unittest.TestCase):
         self.assertEqual(self_update.state_dir("codex", env), Path("/h/.codex/plugins/data/token-usage/update"))
 
 
-class TestSafeExtract(unittest.TestCase):
-    def test_extracts_single_top_dir(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            top = self_update.safe_extract(_tarball({"plugin.json": "{}", "scripts/a.py": "x"}), Path(tmp))
-            self.assertEqual(top.name, "agy-token-usage-main")
-            self.assertEqual((top / "scripts" / "a.py").read_text(), "x")
-
-    def test_rejects_traversal(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(self_update.UpdateError):
-                self_update.safe_extract(_tarball({"../../escape.txt": "x"}), Path(tmp))
-            self.assertFalse((Path(tmp).parent / "escape.txt").exists())
-
-    def test_rejects_symlink(self) -> None:
-        link = tarfile.TarInfo("agy-token-usage-main/link")
-        link.type = tarfile.SYMTYPE
-        link.linkname = "/etc/passwd"
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(self_update.UpdateError):
-                self_update.safe_extract(_tarball({"plugin.json": "{}"}, extra=[link]), Path(tmp))
-
-    def test_rejects_hardlink_special_drive_multi_top_and_empty(self) -> None:
-        hardlink = tarfile.TarInfo("agy-token-usage-main/hard")
-        hardlink.type = tarfile.LNKTYPE
-        hardlink.linkname = "agy-token-usage-main/plugin.json"
-        fifo = tarfile.TarInfo("agy-token-usage-main/pipe")
-        fifo.type = tarfile.FIFOTYPE
-        drive = tarfile.TarInfo("C:/evil.txt")
-        drive.type = tarfile.REGTYPE
-        second_top = tarfile.TarInfo("other-top/file.txt")
-        second_top.type = tarfile.REGTYPE
-        with tempfile.TemporaryDirectory() as tmp:
-            for extra in ([hardlink], [fifo], [drive], [second_top]):
-                with self.assertRaises(self_update.UpdateError):
-                    self_update.safe_extract(_tarball({"plugin.json": "{}"}, extra=extra), Path(tmp))
-            buf = io.BytesIO()
-            with tarfile.open(fileobj=buf, mode="w:gz"):
-                pass
-            with self.assertRaises(self_update.UpdateError):
-                self_update.safe_extract(buf.getvalue(), Path(tmp))
-
-    def test_rejects_oversized_archives(self) -> None:
-        big_file = _tarball({"plugin.json": "x" * 200_000})
-        many = _tarball({f"f{i}": "" for i in range(20)})
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT,
-                          pax_headers={"comment": "x" * 200_000}) as tar:
-            tar.addfile(tarfile.TarInfo("top/plugin.json"))
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
-            self_update, "MAX_EXTRACTED_BYTES", 100_000
-        ), mock.patch.object(self_update, "MAX_EXTRACTED_FILES", 10):
-            for name, archive in (("file", big_file), ("entries", many), ("header", buf.getvalue())):
-                with self.subTest(name), self.assertRaisesRegex(self_update.UpdateError, "more than"):
-                    self_update.safe_extract(archive, Path(tmp) / name)
-
-    def test_damaged_archive_is_an_update_error(self) -> None:
-        archive = _tarball({"plugin.json": os.urandom(50_000).hex()})
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaises((self_update.UpdateError, tarfile.TarError)):
-            self_update.safe_extract(archive[: len(archive) // 2], Path(tmp))
-
-    def test_ignores_pax_global_header(self) -> None:
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT, pax_headers={"comment": "deadbeef"}) as tar:
-            data = b"{}"
-            info = tarfile.TarInfo("agy-token-usage-main/plugin.json")
-            info.size = len(data)
-            info.mode = 0o644
-            tar.addfile(info, io.BytesIO(data))
-        with tempfile.TemporaryDirectory() as tmp:
-            top = self_update.safe_extract(buf.getvalue(), Path(tmp))
-            self.assertTrue((top / "plugin.json").is_file())
-
-
 class TestHelper(SelfUpdateTestBase):
-    def make_helper(self, host: str, runner: FakeRunner, archive: bytes = b"", **overrides: str):
-        work = Path(self.tmp.name) / "work"
+    def setUp(self) -> None:
+        super().setUp()
+        import release_manifest as rm
+
+        self._rm_patch = mock.patch.object(rm, "verify_release_envelope", side_effect=self._mock_verify_envelope)
+        self._rm_patch.start()
+        self.addCleanup(self._rm_patch.stop)
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home),
+                "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
+                "CODEX_HOME": str(self.home / ".codex"),
+                "TOKEN_USAGE_UPDATE_STATE_DIR": str(Path(self.tmp.name) / "state"),
+            },
+        )
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+
+    def _zip_archive(self, host: str, version: str = "1.5.0") -> bytes:
+        import zipfile
+
+        manifest_rel = self_update.HOSTS[host]["manifest"]
+        top = f"{host}-token-usage-{version}"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for arc, data, mode in (
+                (f"{top}/{manifest_rel}", json.dumps({"name": "token-usage", "version": version}).encode(), 0o100644),
+                (f"{top}/scripts/mcp_server.py", b"# new\n", 0o100644),
+            ):
+                zi = zipfile.ZipInfo(arc)
+                zi.create_system = 3
+                zi.external_attr = mode << 16
+                zf.writestr(zi, data)
+        return buf.getvalue()
+
+    def make_helper(self, host: str, runner: FakeRunner, archive: Optional[bytes] = None, version: str = "1.5.0", **overrides: str):
+        work = Path(self.tmp.name) / f"work-{host}-{version}"
         work.mkdir(exist_ok=True)
-        status = Path(self.tmp.name) / "status.json"
+        status = Path(self.tmp.name) / f"status-{host}.json"
         status.write_text(json.dumps({"state": "running"}))
+        zbytes = archive if archive is not None else self._zip_archive(host, version)
+        repo = self_update.HOSTS[host]["repo"]
         ns = argparse.Namespace(
             run_helper=True,
             host=host,
@@ -625,27 +675,33 @@ class TestHelper(SelfUpdateTestBase):
             plugin_id=overrides.get("plugin_id", "token-usage"),
             marketplace=overrides.get("marketplace", ""),
             scope=overrides.get("scope", ""),
-            repo="tytso/agy-token-usage",
+            repo=repo,
             ref="main",
             work_dir=str(work),
             status_file=str(status),
+            expected_manifest_sha256=overrides.get("expected_manifest_sha256", ""),
         )
+        env_payload = json.dumps(
+            {"mock_version": version, "mock_name": "token-usage", "mock_zip_bytes": zbytes.decode("latin1")}
+        ).encode("utf-8")
 
         def fetch(url: str, max_bytes: int) -> bytes:
-            self.assertEqual(url, "https://codeload.github.com/tytso/agy-token-usage/tar.gz/main")
-            return archive
+            if url.endswith("/token-usage-release.json"):
+                return env_payload
+            self.assertIn(f"/releases/download/v{version}/", url)
+            return zbytes
 
         return self_update._Helper(ns, fetch=fetch, runner=runner), status, work
 
     def new_archive(self, version: str = "1.5.0") -> bytes:
-        return _tarball({MANIFEST: json.dumps({"name": "token-usage", "version": version}), "scripts/mcp_server.py": "# new\n"})
+        return self._zip_archive("agy", version)
 
     def test_agy_success(self) -> None:
-        runner = FakeRunner()
+        runner = FakeRunner(listed=[{"name": "token-usage", "version": "1.5.0", "path": str(self.root)}])
         helper, status, work = self.make_helper("agy", runner, self.new_archive())
         with mock.patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": ""}):
             self.assertEqual(helper.run(), 0)
-        new_root = (work / "new" / "agy-token-usage-main").resolve()
+        new_root = (work / "new" / "agy-token-usage-1.5.0").resolve()
         self.assertEqual(
             runner.subcommands(),
             [
@@ -662,7 +718,8 @@ class TestHelper(SelfUpdateTestBase):
         self.assertFalse(work.exists())
 
     def test_agy_refresh_mcp_localhost_only(self) -> None:
-        runner = FakeRunner()
+        listed_ok = [{"name": "token-usage", "version": "1.5.0", "path": str(self.root)}]
+        runner = FakeRunner(listed=listed_ok)
         helper, status, _ = self.make_helper("agy", runner, self.new_archive())
 
         class FakeResp:
@@ -679,15 +736,13 @@ class TestHelper(SelfUpdateTestBase):
             self.assertEqual(m_open.call_count, 1)
         self.assertFalse(json.loads(status.read_text())["restart_required"])
 
-        # Non-localhost address must never be contacted.
-        helper2, _, _ = self.make_helper("agy", FakeRunner(), self.new_archive())
+        helper2, _, _ = self.make_helper("agy", FakeRunner(listed=listed_ok), self.new_archive())
         with mock.patch.dict(
             os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "evil.example.com:5387"}
         ), mock.patch.object(self_update, "_open_local") as m_open:
             self.assertFalse(helper2._refresh_agy_mcp())
             m_open.assert_not_called()
 
-        # URLError returns False cleanly.
         with mock.patch.dict(
             os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:5387"}
         ), mock.patch.object(
@@ -703,7 +758,11 @@ class TestHelper(SelfUpdateTestBase):
             with self.subTest(address=address), mock.patch.dict(
                 os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": address}
             ), mock.patch.object(self_update, "_open_local") as m_open:
-                helper, status, _ = self.make_helper("agy", FakeRunner(), self.new_archive())
+                helper, status, _ = self.make_helper(
+                    "agy",
+                    FakeRunner(listed=[{"name": "token-usage", "version": "1.5.0", "path": str(self.root)}]),
+                    self.new_archive(),
+                )
                 self.assertEqual(helper.run(), 0)
                 m_open.assert_not_called()
                 data = json.loads(status.read_text())
@@ -720,12 +779,6 @@ class TestHelper(SelfUpdateTestBase):
                 self.assertFalse(helper._refresh_agy_mcp())
             self.assertEqual(m_req.call_args[0][0].host, "localhost")
 
-    def test_helper_rejects_bad_ref(self) -> None:
-        helper, status, _ = self.make_helper("agy", FakeRunner(), self.new_archive())
-        helper.args.ref = "../evil"
-        self.assertEqual(helper.run(), 1)
-        self.assertIn("Invalid git ref", json.loads(status.read_text())["message"])
-
     def test_agy_rollback_double_failure_preserves_backup(self) -> None:
         runner = FakeRunner(fail_on=["plugin install", "plugin install"])
         helper, status, work = self.make_helper("agy", runner, self.new_archive())
@@ -738,7 +791,7 @@ class TestHelper(SelfUpdateTestBase):
 
     def test_agy_refuses_downgrade(self) -> None:
         runner = FakeRunner()
-        helper, status, _ = self.make_helper("agy", runner, self.new_archive("1.4.0"))
+        helper, status, _ = self.make_helper("agy", runner, self.new_archive("1.4.0"), version="1.4.0")
         self.assertEqual(helper.run(), 1)
         self.assertEqual(runner.subcommands(), [])
         self.assertEqual(json.loads(status.read_text())["state"], "failed")
@@ -762,9 +815,10 @@ class TestHelper(SelfUpdateTestBase):
         self.assertIn("previous version was restored", data["message"])
 
     def test_agy_commands_survive_uninstall_deleting_plugin_root(self) -> None:
-        # The agy MCP server runs inside the plugin root, which the uninstall
-        # deletes; later commands must not run from there.
-        runner = DeletingRunner(self.root)
+        runner = DeletingRunner(
+            self.root,
+            listed=[{"name": "token-usage", "version": "1.5.0", "path": str(self.root)}],
+        )
         helper, status, work = self.make_helper("agy", runner, self.new_archive())
         with mock.patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": ""}):
             self.assertEqual(helper.run(), 0, status.read_text())
@@ -781,46 +835,161 @@ class TestHelper(SelfUpdateTestBase):
         self.assertIn("could not be run", data["message"])
         self.assertIn("previous version was restored", data["message"])
 
-    def test_claude_commands(self) -> None:
-        runner = FakeRunner()
+    def test_claude_verified_local_install_no_remote_refresh(self) -> None:
+        (self.root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+        (self.root / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.4.0"}))
+        mp_dir = self_update.local_marketplace_dir("claude", os.environ)
+        runner = FakeRunner(
+            listed=[{"id": "token-usage@teds-token-usage", "version": "1.5.0", "scope": "user"}],
+            marketplaces=[{"name": "teds-token-usage", "source": "github", "repo": "tytso/claude-token-usage"}],
+        )
         helper, status, work = self.make_helper(
             "claude", runner, plugin_id="token-usage@teds-token-usage", marketplace="teds-token-usage", scope="user"
         )
-        self.assertEqual(helper.run(), 0)
-        self.assertEqual(
-            runner.subcommands(),
-            [
-                "plugin marketplace update teds-token-usage",
-                "plugin update token-usage@teds-token-usage --scope user",
-            ],
-        )
+        self.assertEqual(helper.run(), 0, status.read_text())
+        cmds = runner.subcommands()
+        self.assertIn("plugin uninstall --keep-data token-usage@teds-token-usage --scope user", cmds)
+        self.assertIn(f"plugin marketplace add {mp_dir}", cmds)
+        self.assertIn("plugin install token-usage@teds-token-usage --scope user", cmds)
+        self.assertFalse(any("marketplace update" in c for c in cmds))
         self.assertEqual(json.loads(status.read_text())["state"], "succeeded")
         self.assertFalse(work.exists())
 
-    def test_claude_without_scope_or_marketplace_and_failure(self) -> None:
-        runner = FakeRunner()
-        helper, _, _ = self.make_helper("claude", runner, plugin_id="token-usage", marketplace="", scope="")
-        self.assertEqual(helper.run(), 0)
-        self.assertEqual(runner.subcommands(), ["plugin update token-usage"])
-
-        fail_runner = FakeRunner(fail_on=["plugin marketplace update"])
-        helper2, status2, _ = self.make_helper(
-            "claude", fail_runner, plugin_id="token-usage@teds-token-usage", marketplace="teds-token-usage"
+    def test_codex_verified_local_install_no_remote_upgrade(self) -> None:
+        (self.root / ".codex-plugin").mkdir(parents=True, exist_ok=True)
+        (self.root / ".codex-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.4.0"}))
+        mp_dir = self_update.local_marketplace_dir("codex", os.environ)
+        runner = FakeRunner(
+            listed={
+                "installed": [
+                    {
+                        "pluginId": "token-usage@teds-token-usage",
+                        "version": "1.5.0",
+                        "marketplaceSource": {"sourceType": "local", "source": str(mp_dir)},
+                    }
+                ],
+                "available": [],
+            },
+            marketplaces={
+                "marketplaces": [
+                    {
+                        "name": "teds-token-usage",
+                        "root": "/remote/git",
+                        "marketplaceSource": {"sourceType": "github", "source": "tytso/codex-token-usage"},
+                    }
+                ]
+            },
         )
-        self.assertEqual(helper2.run(), 1)
-        self.assertEqual(json.loads(status2.read_text())["state"], "failed")
-
-    def test_codex_commands(self) -> None:
-        runner = FakeRunner()
-        helper, _, work = self.make_helper(
+        helper, status, work = self.make_helper(
             "codex", runner, plugin_id="token-usage@teds-token-usage", marketplace="teds-token-usage"
         )
-        self.assertEqual(helper.run(), 0)
-        self.assertEqual(
-            runner.subcommands(),
-            ["plugin marketplace upgrade teds-token-usage", "plugin add token-usage@teds-token-usage"],
+        self.assertEqual(helper.run(), 0, status.read_text())
+        cmds = runner.subcommands()
+        self.assertIn("plugin marketplace remove teds-token-usage", cmds)
+        self.assertIn(f"plugin marketplace add {mp_dir}", cmds)
+        self.assertIn("plugin add token-usage@teds-token-usage", cmds)
+        self.assertFalse(any("marketplace upgrade" in c for c in cmds))
+
+    def test_stale_cache_invalidation_busy_lock_no_implicit_digest_and_rejected_ref(self) -> None:
+        import release_manifest as rm
+        import trust_state as ts
+
+        base = Path(self.tmp.name)
+        home = base / "p10-home"
+        root = home / ".gemini" / "config" / "plugins" / "token-usage"
+        root.mkdir(parents=True)
+        (root / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.7.0"}))
+        sdir = base / "p10-state"
+        cli = base / "p10-agy"
+        cli.write_text("#!/bin/sh\n")
+        cli.chmod(0o755)
+        env = {
+            "HOME": str(home),
+            "AGY_BIN": str(cli),
+            "TOKEN_USAGE_UPDATE_STATE_DIR": str(sdir),
+            "PATH": "/nonexistent",
+        }
+        listed = [{"name": "token-usage", "version": "1.7.0", "path": str(root)}]
+        runner = FakeRunner(listed=listed)
+        self_update.clear_check_cache()
+
+        seq_state = {"seq": 10, "ver": "1.7.1", "digest": "a" * 64}
+
+        def fake_verify(raw, *, host, trusted_keys, known_transition_digests=None, vendor_dir=None):
+            entry = rm.HostReleaseEntry(
+                host=host, tree_sha="1" * 40, version=seq_state["ver"],
+                archive_filename=f"{host}-token-usage-{seq_state['ver']}.zip",
+                archive_size=10, archive_sha256="b" * 64,
+            )
+            return rm.VerifiedRelease(
+                product="token-usage", channel="stable", bootstrap_generation=1, key_epoch=1,
+                release_sequence=seq_state["seq"], source_commit="c" * 40, manifest_bytes=b"{}",
+                manifest_sha256=seq_state["digest"], hosts={"agy": entry, "claude": entry, "codex": entry},
+                host_entry=entry, active_keys=trusted_keys,
+            )
+
+        with mock.patch.object(rm, "verify_release_envelope", side_effect=fake_verify):
+            r1 = self_update.check_for_update("agy", root, env=env, fetch=lambda u, m: b"{}", runner=runner)
+            self.assertEqual(r1["release_sequence"], 10)
+            self.assertEqual(r1["manifest_sha256"], "a" * 64)
+
+            # Advance on-disk trust record out-of-band (simulating another process)
+            tpath = self_update.trust_state_path("agy", env)
+            newer = fake_verify(b"{}", host="agy", trusted_keys=rm.production_trusted_keys())
+            seq_state.update({"seq": 11, "ver": "1.7.2", "digest": "d" * 64})
+            newer = fake_verify(b"{}", host="agy", trusted_keys=rm.production_trusted_keys())
+            ts.observe_verified_release(tpath, newer, installed_version="1.7.0")
+
+            # Unforced check detects on-disk trust advance and refreshes stale cache
+            r2 = self_update.check_for_update("agy", root, env=env, fetch=lambda u, m: b"{}", runner=runner)
+            self.assertEqual(r2["release_sequence"], 11)
+            self.assertEqual(r2["latest_version"], "1.7.2")
+
+        # start_update() must NOT implicitly bind to unseen cached digest
+        launched = []
+
+        class FakeProc:
+            pid = 4242
+
+        res = self_update.start_update(
+            "agy", root, env=env, runner=runner,
+            popen=lambda cmd, **kw: launched.append(cmd) or FakeProc(),
         )
-        self.assertFalse(work.exists())
+        self.assertTrue(res["started"])
+        self.assertNotIn("--expected-manifest-sha256", launched[0])
+        st = self_update.read_status("agy", env)
+        self.assertNotIn("expected_manifest_sha256", st)
+        # Clear running status before next check
+        (sdir / "status.json").unlink()
+
+        # Non-default TOKEN_USAGE_UPDATE_REF rejected by start_update()
+        bad_ref = self_update.start_update(
+            "agy", root, env={**env, "TOKEN_USAGE_UPDATE_REF": "dev"}, runner=runner
+        )
+        self.assertFalse(bad_ref["started"])
+        self.assertIn("not supported", bad_ref["error"])
+
+        # Busy serialized lock returns busy promptly without stalling
+        import subprocess as sp
+
+        code = "\n".join([
+            "import sys",
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})",
+            "import self_update",
+            "from pathlib import Path",
+            f"res = self_update.start_update('agy', Path({str(root)!r}), env={env!r})",
+            "assert not res['started'] and res.get('busy') is True, res",
+            "print('BUSY_OK')",
+        ])
+        with self_update._start_lock(sdir):
+            proc = sp.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertEqual(proc.stdout.strip(), "BUSY_OK")
+
+        # Verify dead legacy tarball helpers were removed while zlib stays imported
+        for dead in ("_default_fetch", "manifest_url", "archive_url", "_BoundedGzipReader", "safe_extract"):
+            self.assertFalse(hasattr(self_update, dead), f"dead helper {dead} still present")
+        self.assertTrue(hasattr(self_update, "zlib"))
 
     def test_codex_failure(self) -> None:
         runner = FakeRunner(fail_on=["plugin add"])
@@ -829,57 +998,6 @@ class TestHelper(SelfUpdateTestBase):
         )
         self.assertEqual(helper.run(), 1)
         self.assertEqual(json.loads(status.read_text())["state"], "failed")
-
-    def test_subprocess_helper_main_roundtrip(self) -> None:
-        base = Path(self.tmp.name)
-        work = base / "subwork"
-        work.mkdir()
-        status = base / "substatus.json"
-        status.write_text(json.dumps({"state": "running"}))
-        recorded = base / "recorded.txt"
-        cli = base / "fake_codex.sh"
-        cli.write_text(f"#!/bin/sh\npwd >> {recorded}\necho \"$@\" >> {recorded}\n")
-        cli.chmod(0o755)
-        cli_cwd = base / "cli_cwd"
-        cli_cwd.mkdir()
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                str(SCRIPTS_DIR / "self_update.py"),
-                "--run-helper",
-                "--host",
-                "codex",
-                "--plugin-root",
-                str(self.root),
-                "--cli",
-                str(cli),
-                "--plugin-id",
-                "token-usage@teds-token-usage",
-                "--marketplace",
-                "teds-token-usage",
-                "--repo",
-                "tytso/codex-token-usage",
-                "--ref",
-                "main",
-                "--work-dir",
-                str(work),
-                "--status-file",
-                str(status),
-                "--cli-cwd",
-                str(cli_cwd),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        lines = recorded.read_text().splitlines()
-        self.assertEqual(Path(lines[0]).resolve(), cli_cwd.resolve())
-        self.assertEqual(lines[1], "plugin marketplace upgrade teds-token-usage")
-        self.assertEqual(lines[3], "plugin add token-usage@teds-token-usage")
-        self.assertEqual(json.loads(status.read_text())["state"], "succeeded")
-        self.assertFalse(work.exists())
 
 
 class TestStartUpdate(SelfUpdateTestBase):
@@ -955,6 +1073,40 @@ class TestStartUpdate(SelfUpdateTestBase):
         self.assertFalse(result["started"])
         self.assertIn("development checkout", result["error"])
 
+    def test_start_update_zero_network_io_and_expected_manifest_binding(self) -> None:
+        launched: List[List[str]] = []
+
+        class FakeProc:
+            pid = os.getpid()
+
+        def popen(cmd, **kwargs):
+            launched.append(cmd)
+            return FakeProc()
+
+        # Invalid digest rejected cleanly
+        bad = self_update.start_update(
+            HOST, self.root, env=self.env, runner=FakeRunner(self.listed), popen=popen, expected_manifest_sha256="not-hex"
+        )
+        self.assertFalse(bad["started"])
+        self.assertIn("expected_manifest_sha256", bad["error"])
+
+        # Direct uncached start_update must never perform synchronous network I/O
+        digest = "a" * 64
+        with mock.patch.object(self_update, "_fetch_https_only", side_effect=AssertionError("no network in start_update")):
+            ok = self_update.start_update(
+                HOST, self.root, env=self.env, runner=FakeRunner(self.listed), popen=popen, expected_manifest_sha256=digest
+            )
+        self.assertTrue(ok["started"], ok)
+        self.assertIn("--expected-manifest-sha256", launched[0])
+        self.assertIn(digest, launched[0])
+
+        # Missing verifier refuses to start live updater
+        self_update.status_path(HOST, self.env).unlink(missing_ok=True)
+        with mock.patch.object(self_update, "_stage_helper_workspace", side_effect=self_update.UpdateError("missing mldsa.py")):
+            no_v = self_update.start_update(HOST, self.root, env=self.env, runner=FakeRunner(self.listed), popen=popen)
+        self.assertFalse(no_v["started"])
+        self.assertIn("missing mldsa.py", no_v["error"])
+
 
 class TestMcpTools(unittest.TestCase):
     def test_tools_listed(self) -> None:
@@ -1027,7 +1179,7 @@ class TestMcpTools(unittest.TestCase):
                     "ref": "test-branch",
                     "source_overridden": True,
                 },
-                "github.com/someone/fork (test-branch), set by TOKEN_USAGE_UPDATE_REPO or TOKEN_USAGE_UPDATE_REF",
+                "Signed releases are fetched from github.com/someone/fork, set by TOKEN_USAGE_UPDATE_REPO",
             ),
         ]
         for fake, expected in cases:
@@ -1086,11 +1238,18 @@ class TestUiAppHtml(unittest.TestCase):
         ):
             self.assertRegex(html, rf"\bfunction\s+{fn}\s*\(", f"ui/app.html is missing function {fn}")
         if mcp_server.SELF_UPDATE_HOST == "claude":
-            self.assertIn("claude plugin marketplace update", html)
+            self.assertIn("Ed25519 and ML-DSA-65", html)
+            self.assertIn("expected_manifest_sha256", html)
+            self.assertNotIn("claude plugin marketplace update", html)
             self.assertNotIn("validates it, and reinstalls", html)
         elif mcp_server.SELF_UPDATE_HOST == "codex":
-            self.assertIn("codex plugin marketplace upgrade", html)
+            self.assertIn("Ed25519 and ML-DSA-65", html)
+            self.assertIn("expected_manifest_sha256", html)
+            self.assertNotIn("codex plugin marketplace upgrade", html)
             self.assertNotIn("validates it, and reinstalls", html)
+        else:
+            self.assertIn("Ed25519 + ML-DSA-65", html)
+            self.assertIn("expected_manifest_sha256", html)
 
     def test_app_html_js_syntax(self) -> None:
         html = (SCRIPTS_DIR.parent / "ui" / "app.html").read_text(encoding="utf-8")
@@ -1836,6 +1995,107 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
         self.assertIn(f"plugin marketplace add {mp_dir}", cmds)
         self.assertIn("plugin add token-usage@teds-token-usage", cmds)
         self.assertFalse(any("marketplace upgrade" in c for c in cmds))
+
+    def test_stale_cache_invalidation_busy_lock_no_implicit_digest_and_rejected_ref(self) -> None:
+        import release_manifest as rm
+        import trust_state as ts
+
+        base = Path(self.tmp.name)
+        home = base / "p10-home"
+        root = home / ".gemini" / "config" / "plugins" / "token-usage"
+        root.mkdir(parents=True)
+        (root / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.7.0"}))
+        sdir = base / "p10-state"
+        cli = base / "p10-agy"
+        cli.write_text("#!/bin/sh\n")
+        cli.chmod(0o755)
+        env = {
+            "HOME": str(home),
+            "AGY_BIN": str(cli),
+            "TOKEN_USAGE_UPDATE_STATE_DIR": str(sdir),
+            "PATH": "/nonexistent",
+        }
+        listed = [{"name": "token-usage", "version": "1.7.0", "path": str(root)}]
+        runner = FakeRunner(listed=listed)
+        self_update.clear_check_cache()
+
+        seq_state = {"seq": 10, "ver": "1.7.1", "digest": "a" * 64}
+
+        def fake_verify(raw, *, host, trusted_keys, known_transition_digests=None, vendor_dir=None):
+            entry = rm.HostReleaseEntry(
+                host=host, tree_sha="1" * 40, version=seq_state["ver"],
+                archive_filename=f"{host}-token-usage-{seq_state['ver']}.zip",
+                archive_size=10, archive_sha256="b" * 64,
+            )
+            return rm.VerifiedRelease(
+                product="token-usage", channel="stable", bootstrap_generation=1, key_epoch=1,
+                release_sequence=seq_state["seq"], source_commit="c" * 40, manifest_bytes=b"{}",
+                manifest_sha256=seq_state["digest"], hosts={"agy": entry, "claude": entry, "codex": entry},
+                host_entry=entry, active_keys=trusted_keys,
+            )
+
+        with mock.patch.object(rm, "verify_release_envelope", side_effect=fake_verify):
+            r1 = self_update.check_for_update("agy", root, env=env, fetch=lambda u, m: b"{}", runner=runner)
+            self.assertEqual(r1["release_sequence"], 10)
+            self.assertEqual(r1["manifest_sha256"], "a" * 64)
+
+            # Advance on-disk trust record out-of-band (simulating another process)
+            tpath = self_update.trust_state_path("agy", env)
+            newer = fake_verify(b"{}", host="agy", trusted_keys=rm.production_trusted_keys())
+            seq_state.update({"seq": 11, "ver": "1.7.2", "digest": "d" * 64})
+            newer = fake_verify(b"{}", host="agy", trusted_keys=rm.production_trusted_keys())
+            ts.observe_verified_release(tpath, newer, installed_version="1.7.0")
+
+            # Unforced check detects on-disk trust advance and refreshes stale cache
+            r2 = self_update.check_for_update("agy", root, env=env, fetch=lambda u, m: b"{}", runner=runner)
+            self.assertEqual(r2["release_sequence"], 11)
+            self.assertEqual(r2["latest_version"], "1.7.2")
+
+        # start_update() must NOT implicitly bind to unseen cached digest
+        launched = []
+
+        class FakeProc:
+            pid = 4242
+
+        res = self_update.start_update(
+            "agy", root, env=env, runner=runner,
+            popen=lambda cmd, **kw: launched.append(cmd) or FakeProc(),
+        )
+        self.assertTrue(res["started"])
+        self.assertNotIn("--expected-manifest-sha256", launched[0])
+        st = self_update.read_status("agy", env)
+        self.assertNotIn("expected_manifest_sha256", st)
+        # Clear running status before next check
+        (sdir / "status.json").unlink()
+
+        # Non-default TOKEN_USAGE_UPDATE_REF rejected by start_update()
+        bad_ref = self_update.start_update(
+            "agy", root, env={**env, "TOKEN_USAGE_UPDATE_REF": "dev"}, runner=runner
+        )
+        self.assertFalse(bad_ref["started"])
+        self.assertIn("not supported", bad_ref["error"])
+
+        # Busy serialized lock returns busy promptly without stalling
+        import subprocess as sp
+
+        code = "\n".join([
+            "import sys",
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})",
+            "import self_update",
+            "from pathlib import Path",
+            f"res = self_update.start_update('agy', Path({str(root)!r}), env={env!r})",
+            "assert not res['started'] and res.get('busy') is True, res",
+            "print('BUSY_OK')",
+        ])
+        with self_update._start_lock(sdir):
+            proc = sp.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertEqual(proc.stdout.strip(), "BUSY_OK")
+
+        # Verify dead legacy tarball helpers were removed while zlib stays imported
+        for dead in ("_default_fetch", "manifest_url", "archive_url", "_BoundedGzipReader", "safe_extract"):
+            self.assertFalse(hasattr(self_update, dead), f"dead helper {dead} still present")
+        self.assertTrue(hasattr(self_update, "zlib"))
 
     def test_git_home_dotfiles_read_from_folder_recheck_and_numeric_pruning(self) -> None:
         # 1. Git-managed $HOME dotfiles repo must NOT block managed plugin installs,

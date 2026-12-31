@@ -164,4 +164,8 @@ Each variant records its version in three places, which must agree:
   `scripts/mcp_server.py` imports)
 - `APP_VERSION` in `ui/app.html`
 
-The variants have separate version numbers. Bump each variant you change.
+The three variants share one unified version number (starting at `1.7.0`).
+Source monorepo release tags use `token-usage-v{version}` and mirror release
+tags use `v{version}`. Whenever bumping the version for a release, bump all
+three variants together so their manifests, `PLUGIN_VERSION`, and `APP_VERSION`
+all match; `build_release.py` and `run_all_tests.sh` enforce this invariant.

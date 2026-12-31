@@ -800,15 +800,26 @@ CHECK_UPDATE_TOOL_DEFINITION: Dict[str, Any] = {
 SELF_UPDATE_TOOL_DEFINITION: Dict[str, Any] = {
     "name": SELF_UPDATE_TOOL_NAME,
     "description": (
-        "Update the installed token-usage plugin to the latest version published on "
-        "GitHub (tytso/claude-token-usage) by running `claude plugin marketplace update` / `claude plugin update` "
-        "in a background process. Only call this when the user asks to update the "
-        "plugin. Poll check_token_usage_plugin_update for progress; "
+        "Update the installed token-usage plugin to the latest dual-signed (Ed25519 + ML-DSA-65) "
+        "release published on GitHub (tytso/claude-token-usage). Verifies both signatures and the "
+        ".zip archive digest in a detached background helper before installing locally into a "
+        "private per-profile teds-token-usage marketplace (preserving CLAUDE_PLUGIN_DATA via "
+        "--keep-data). Never falls back to unsigned remote refreshes. Only call this when the user "
+        "asks to update the plugin. Poll check_token_usage_plugin_update for progress; "
         "Claude Code must be restarted afterwards to load the new version."
     ),
     "inputSchema": {
         "type": "object",
-        "properties": {"format": PANEL_FORMAT_PROPERTY},
+        "properties": {
+            "format": PANEL_FORMAT_PROPERTY,
+            "expected_manifest_sha256": {
+                "type": "string",
+                "description": (
+                    "Optional 64-char hex SHA-256 of the verified manifest shown to the user; "
+                    "the detached helper aborts if the published release changed since discovery."
+                ),
+            },
+        },
         "additionalProperties": False,
     },
     "annotations": {
@@ -943,13 +954,16 @@ def _handle_check_update_tool(params: Mapping[str, Any], arguments: Mapping[str,
             f"token-usage {installed} is installed on disk, but the MCP server is still "
             f"running {report['running_version']}. Restart Claude Code to load it."
         )
+    elif report.get("ahead_of_signed_release"):
+        summary = (
+            f"token-usage {installed} is ahead of the latest signed release ({latest}); no downgrade offered."
+        )
     else:
-        summary = f"token-usage {installed} is up to date (latest published: {latest})."
+        summary = f"token-usage {installed} is up to date (latest signed release: {latest})."
     if report.get("source_overridden"):
         summary += (
-            f"\nThe version check reads github.com/{report.get('repo')} ({report.get('ref')}), set by "
-            "TOKEN_USAGE_UPDATE_REPO or TOKEN_USAGE_UPDATE_REF; the update itself comes from the "
-            "marketplace the plugin was installed from."
+            f"\nSigned releases are fetched from github.com/{report.get('repo')}, set by "
+            "TOKEN_USAGE_UPDATE_REPO (signatures are still verified with the pinned production keys)."
         )
     last = report.get("last_update")
     if isinstance(last, dict) and last.get("message"):
@@ -967,13 +981,22 @@ def _handle_self_update_tool(params: Mapping[str, Any], arguments: Mapping[str, 
     bad_format = _format_error(fmt)
     if bad_format:
         return bad_format
-    if arguments:
-        return _tool_error(f"Unknown argument(s): {', '.join(sorted(arguments.keys()))}")
+    unknown = sorted(set(arguments.keys()) - {"expected_manifest_sha256"})
+    if unknown:
+        return _tool_error(f"Unknown argument(s): {', '.join(unknown)}")
+    expected_sha = arguments.get("expected_manifest_sha256")
+    if expected_sha is not None and not isinstance(expected_sha, str):
+        return _tool_error("expected_manifest_sha256 must be a string.")
     hc_env = preferences.host_config_env()
     if self_update.self_update_disabled(env=hc_env):
         return _tool_error(self_update.self_update_disabled_reason(env=hc_env))
     try:
-        result = self_update.start_update(SELF_UPDATE_HOST, preferences.get_plugin_root(), env=hc_env)
+        result = self_update.start_update(
+            SELF_UPDATE_HOST,
+            preferences.get_plugin_root(),
+            env=hc_env,
+            expected_manifest_sha256=expected_sha,
+        )
     except OSError as exc:
         return _tool_error(f"Could not start the update: {exc}")
     if not result.get("started"):

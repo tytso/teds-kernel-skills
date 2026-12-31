@@ -9,12 +9,15 @@ everything host-specific lives in ``HOSTS`` below.
 
 Two entry points are used by the MCP servers:
 
-* :func:`check_for_update` fetches the published plugin manifest from the
-  host's mirror repository and compares its ``version`` with the installed one.
-  Only a strictly higher version is offered, so a release must bump it.
-* :func:`start_update` launches a detached helper process (this same file,
-  run with ``--run-helper``) that performs the update using the host's own
-  plugin CLI, writing progress to a JSON status file the UI polls.
+* :func:`check_for_update` fetches the dual-signed ``token-usage-release.json``
+  envelope from the host's GitHub Releases mirror, verifies both Ed25519 and
+  ML-DSA-65 signatures (plus any cumulative key-transition chain) against the
+  locally pinned production keys, records monotonic trust state, and compares
+  the signed version with the installed one.
+* :func:`start_update` launches a detached helper process (staged into a
+  private workspace and run with ``python -I -B``) that verifies the release
+  and deterministic ``.zip`` archive digest locally before activating the
+  verified files offline via the host's own plugin CLI.
 
 The helper is detached because, for agy, updating means uninstalling the
 plugin directory the MCP server is running from; the host may also restart
@@ -22,13 +25,16 @@ the MCP server part-way through.
 
 How each host is updated:
 
-* agy has no ``plugin update`` command, so the helper downloads the source
-  tarball itself, validates it with ``agy plugin validate --strict``, backs up
-  the installed copy, then uninstalls and reinstalls; a failed install puts
-  the backup back.
-* Claude Code and Codex install from a marketplace, so the helper refreshes
-  the marketplace and lets the host CLI fetch the new version
-  (``claude plugin update`` / ``codex plugin add``).
+* agy validates the verified staged directory with
+  ``agy plugin validate --strict``, backs up the installed copy, uninstalls,
+  and reinstalls locally; a failed install restores the backup.
+* Claude Code stages the verified files into a versioned subdirectory of a
+  private per-profile ``teds-token-usage`` local marketplace, transitions from
+  any remote marketplace using ``--keep-data`` so ``CLAUDE_PLUGIN_DATA``
+  survives, and activates offline.
+* Codex stages the verified files into a private per-profile
+  ``teds-token-usage`` local marketplace and installs into Codex's cache
+  offline.
 
 Updating is refused unless the running copy is the one the host installed
 (see :func:`managed_install`): updating a development checkout would replace
@@ -42,7 +48,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
-import gzip
 import hashlib
 import http.client
 import importlib.util
@@ -54,7 +59,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import traceback
@@ -230,13 +234,22 @@ def normalize_ref(raw: str) -> str:
 
 
 def update_source(host: str, env: Optional[Mapping[str, str]] = None) -> Tuple[str, str]:
-    """Return (owner/repo, git ref) to update from, honouring env overrides."""
+    """Return (owner/repo, release ref) to update from, honouring repo override.
+
+    Dual-signed releases are always discovered from GitHub Releases (latest);
+    non-default ``TOKEN_USAGE_UPDATE_REF`` values are unsupported and rejected.
+    """
     environ = _env(env)
     cfg = _host_config(host)
     raw_repo = _env_str(environ, "TOKEN_USAGE_UPDATE_REPO") or cfg["repo"]
     repo = normalize_repo(raw_repo)
-    ref = normalize_ref(_env_str(environ, "TOKEN_USAGE_UPDATE_REF") or DEFAULT_REF)
-    return repo, ref
+    raw_ref = _env_str(environ, "TOKEN_USAGE_UPDATE_REF")
+    if raw_ref and raw_ref != DEFAULT_REF:
+        raise ValueError(
+            f"TOKEN_USAGE_UPDATE_REF={raw_ref!r} is not supported for verified releases; "
+            "unset it or use TOKEN_USAGE_UPDATE_REPO to select a mirror of signed releases."
+        )
+    return repo, DEFAULT_REF
 
 
 def _has_unsafe_path_chars(raw: str) -> bool:
@@ -475,18 +488,6 @@ def read_local_manifest(host: str, plugin_root: Path) -> Dict[str, Any]:
     return data
 
 
-def _default_fetch(url: str, max_bytes: int) -> bytes:
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "token-usage-plugin-updater", "Accept": "*/*"},
-    )
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:  # noqa: S310
-        data = resp.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise ValueError(f"Response from {url} exceeds {max_bytes} bytes")
-    return data
-
-
 GITHUB_ALLOWED_ASSET_HOSTS = frozenset(
     {
         "github.com",
@@ -689,14 +690,6 @@ def _load_local_module(module_name: str, base_dir: Optional[Path] = None) -> Any
     sys.modules[module_name] = mod
     spec.loader.exec_module(mod)
     return mod
-
-
-def manifest_url(repo: str, ref: str, manifest: str) -> str:
-    return f"https://raw.githubusercontent.com/{repo}/{ref}/{manifest}"
-
-
-def archive_url(repo: str, ref: str) -> str:
-    return f"https://codeload.github.com/{repo}/tar.gz/{ref}"
 
 
 def _now_iso() -> str:
@@ -1112,6 +1105,9 @@ def managed_install(
 # ---------------------------------------------------------------------------
 
 
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def check_for_update(
     host: str,
     plugin_root: Path,
@@ -1121,7 +1117,7 @@ def check_for_update(
     runner: Optional[Runner] = None,
     running_version: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Compare the installed version with the one published on GitHub."""
+    """Compare the installed version with the latest dual-signed release on GitHub."""
     environ = _env(env)
     cfg = _host_config(host)
     root = Path(plugin_root).resolve()
@@ -1133,18 +1129,17 @@ def check_for_update(
         source_error: Optional[str] = str(exc)
     else:
         source_error = None
-    cache_key = f"{host}|{root}|{repo}|{ref}"
+    sdir = state_dir(host, environ)
+    cache_key = f"{host}|{sdir}|{root}|{repo}|{ref}"
     result: Dict[str, Any] = {
         "host": host,
         "repo": repo,
         "ref": ref,
         "repo_url": f"https://github.com/{repo}",
         "plugin_root": str(root),
-        # The agy panel updates in one click from the default source, but
-        # asks for confirmation when TOKEN_USAGE_UPDATE_REPO or _REF points
-        # the download at other code (a fork or a test branch).  Claude Code
-        # and Codex install from their marketplace, so for them the override
-        # only redirects the version check.
+        # Even with TOKEN_USAGE_UPDATE_REPO or _REF set, production public-key
+        # signatures are still strictly required; source_overridden only prompts
+        # the user to confirm the alternate download mirror.
         "source_overridden": (repo.lower(), ref) != (cfg["repo"].lower(), DEFAULT_REF),
     }
     if running_version:
@@ -1165,22 +1160,78 @@ def check_for_update(
         }
     else:
         cached = _check_cache.get(cache_key)
+        cache_valid = False
         if not force and cached is not None and time.monotonic() - cached[0] < CHECK_CACHE_TTL_SECONDS:
+            cand = cached[1]
+            try:
+                ts = _load_local_module("trust_state")
+                on_disk = ts.read_trust_record(trust_state_path(host, environ), host=host)
+            except Exception:
+                on_disk = None
+            # Validate cached entry against on-disk release-trust.json on every hit.
+            if on_disk is None:
+                cache_valid = True
+            elif (
+                cand.get("bootstrap_generation") == on_disk.bootstrap_generation
+                and cand.get("key_epoch") == on_disk.current_key_epoch
+                and cand.get("release_sequence") == on_disk.highest_release_sequence
+                and cand.get("manifest_sha256") == on_disk.manifest_sha256
+            ):
+                cache_valid = True
+            else:
+                _check_cache.pop(cache_key, None)
+        if cache_valid and cached is not None:
             remote_part = dict(cached[1])
         else:
             remote_part = {"checked_at": _now_iso()}
-            url = manifest_url(repo, ref, cfg["manifest"])
+            url = release_envelope_url(repo)
             try:
-                raw = (fetch or _default_fetch)(url, MAX_MANIFEST_BYTES)
-                remote = json.loads(raw.decode("utf-8"))
-                if not isinstance(remote, dict):
-                    raise ValueError("manifest is not a JSON object")
-                if remote.get("name") != PLUGIN_NAME:
-                    raise ValueError(f"manifest names plugin {remote.get('name')!r}, not {PLUGIN_NAME!r}")
-                remote_part["latest_version"] = remote.get("version")
-            except (urllib.error.URLError, OSError, ValueError) as exc:
+                rm = _load_local_module("release_manifest")
+                ts = _load_local_module("trust_state")
+                pinned = rm.production_trusted_keys()
+                tpath = trust_state_path(host, environ)
+                # Offline recovery enrollment for higher baked bootstrap_generation.
+                ts.enroll_bootstrap_generation(tpath, pinned, host=host)
+                existing_rec = ts.read_trust_record(tpath, host=host)
+                start_keys, known_td = ts.resolve_starting_keys(pinned, existing_rec)
+                raw = (
+                    fetch(url, rm.MAX_ENVELOPE_BYTES)
+                    if fetch is not None
+                    else _fetch_https_only(url, rm.MAX_ENVELOPE_BYTES, allowed_hosts=GITHUB_ALLOWED_ASSET_HOSTS)
+                )
+                verified = rm.verify_release_envelope(
+                    raw,
+                    host=host,
+                    trusted_keys=start_keys,
+                    known_transition_digests=known_td,
+                )
+                ts.observe_verified_release(
+                    tpath,
+                    verified,
+                    installed_version=result.get("installed_version"),
+                )
+                entry = verified.host_entry
+                remote_part.update(
+                    {
+                        "latest_version": entry.version,
+                        "release_sequence": verified.release_sequence,
+                        "manifest_sha256": verified.manifest_sha256,
+                        "bootstrap_generation": verified.bootstrap_generation,
+                        "key_epoch": verified.key_epoch,
+                        "archive_filename": entry.archive_filename,
+                        "archive_sha256": entry.archive_sha256,
+                        "verified": True,
+                    }
+                )
+            except UpdateLockBusyError:
                 remote_part["latest_version"] = None
-                remote_part["check_error"] = f"Could not fetch {url}: {exc}"
+                remote_part["verified"] = False
+                remote_part["busy"] = True
+                remote_part["check_error"] = "Another update or trust check is busy; please retry shortly."
+            except Exception as exc:
+                remote_part["latest_version"] = None
+                remote_part["verified"] = False
+                remote_part["check_error"] = f"Could not verify signed release from {url}: {exc}"
             if "check_error" not in remote_part:
                 _check_cache[cache_key] = (time.monotonic(), remote_part)
     result.update(remote_part)
@@ -1188,6 +1239,7 @@ def check_for_update(
     installed_v = parse_version(result.get("installed_version"))
     latest_v = parse_version(result.get("latest_version"))
     running_v = parse_version(running_version) if running_version else None
+    result["ahead_of_signed_release"] = bool(installed_v and latest_v and installed_v > latest_v)
     result["update_available"] = bool(installed_v and latest_v and latest_v > installed_v)
 
     if self_update_disabled(environ):
@@ -1223,21 +1275,64 @@ def start_update(
     env: Optional[Mapping[str, str]] = None,
     runner: Optional[Runner] = None,
     popen: Optional[Callable[..., Any]] = None,
+    expected_manifest_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Launch the detached update helper.  Returns immediately."""
+    """Launch the detached verified update helper. Returns immediately with zero network I/O."""
     environ = _env(env)
     cfg = _host_config(host)
     root = Path(plugin_root).resolve()
     if self_update_disabled(environ):
         return {"started": False, "error": self_update_disabled_reason(environ)}
 
+    if expected_manifest_sha256 is not None:
+        if not isinstance(expected_manifest_sha256, str) or not _HEX64_RE.fullmatch(expected_manifest_sha256):
+            return {"started": False, "error": "expected_manifest_sha256 must be a 64-character lowercase hex SHA-256."}
+
     try:
         repo, ref = update_source(host, environ)
     except ValueError as exc:
         return {"started": False, "error": str(exc)}
 
+    # Only bind to an explicit expected_manifest_sha256 supplied by the caller;
+    # never implicitly bind updates to unseen in-memory cached digests.
+    bound_digest = expected_manifest_sha256
+
     sdir = state_dir(host, environ)
-    with _start_lock(sdir):
+    try:
+        return _start_update_locked(
+            host=host,
+            cfg=cfg,
+            root=root,
+            environ=environ,
+            sdir=sdir,
+            repo=repo,
+            ref=ref,
+            bound_digest=bound_digest,
+            runner=runner,
+            popen=popen,
+        )
+    except UpdateLockBusyError:
+        return {
+            "started": False,
+            "busy": True,
+            "error": "Another update or trust operation is currently busy; please retry shortly.",
+        }
+
+
+def _start_update_locked(
+    *,
+    host: str,
+    cfg: Mapping[str, Any],
+    root: Path,
+    environ: Mapping[str, str],
+    sdir: Path,
+    repo: str,
+    ref: str,
+    bound_digest: Optional[str],
+    runner: Optional[Runner],
+    popen: Optional[Callable[..., Any]],
+) -> Dict[str, Any]:
+    with _start_lock(sdir, timeout=1.0):
         last = read_status(host, environ)
         if last and last.get("state") == "running":
             return {"started": False, "error": "An update is already running.", "status": last}
@@ -1251,10 +1346,13 @@ def start_update(
         _rotate_log_if_needed(log_path)
         work_dir = Path(tempfile.mkdtemp(prefix="update-", dir=str(sdir)))
 
-        # Run a private copy of this file so the helper does not depend on the
-        # plugin directory it is about to replace.
-        helper = work_dir / "self_update_helper.py"
-        shutil.copy2(Path(__file__).resolve(), helper)
+        # Stage a private copy of self_update and all trusted verifiers so the
+        # helper runs under python -I independently of the replaced plugin dir.
+        try:
+            helper = _stage_helper_workspace(work_dir)
+        except (UpdateError, OSError) as exc:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return {"started": False, "error": f"Could not stage trusted update verifiers: {exc}"}
 
         try:
             installed_version = read_local_manifest(host, root).get("version")
@@ -1271,9 +1369,11 @@ def start_update(
             "started_at": _now_iso(),
             "started_epoch": time.time(),
             "pid": None,
-            "message": "Starting update...",
+            "message": "Starting verified update...",
             "log": str(log_path),
         }
+        if bound_digest:
+            initial_status["expected_manifest_sha256"] = bound_digest
         _write_status(spath, initial_status)
 
         cmd = [
@@ -1291,12 +1391,9 @@ def start_update(
             "--work-dir", str(work_dir),
             "--status-file", str(spath),
         ]
+        if bound_digest:
+            cmd += ["--expected-manifest-sha256", bound_digest]
         if host == "claude":
-            # Claude Code project/local-scope installs are resolved relative to
-            # the project directory, which is the MCP server's working
-            # directory.  Other hosts start the server inside the plugin
-            # directory, which the update deletes, so their commands run from
-            # the work directory instead.
             cmd += ["--cli-cwd", os.getcwd()]
         if details.get("marketplace"):
             cmd += ["--marketplace", str(details["marketplace"])]
@@ -1361,28 +1458,6 @@ def start_update(
 
 class UpdateError(Exception):
     pass
-
-
-class _BoundedGzipReader:
-    """Decompress an archive, failing once it exceeds MAX_EXTRACTED_BYTES.
-
-    Counting every decompressed byte also covers tar headers, which tarfile
-    reads into memory before it returns the member they describe.
-    """
-
-    def __init__(self, archive: bytes):
-        self._gz = gzip.GzipFile(fileobj=io.BytesIO(archive))
-        self._total = 0
-
-    def read(self, size: int = -1) -> bytes:
-        try:
-            data = self._gz.read(size)
-        except (EOFError, zlib.error) as exc:
-            raise UpdateError(f"The archive is damaged: {exc}") from None
-        self._total += len(data)
-        if self._total > MAX_EXTRACTED_BYTES:
-            raise UpdateError(f"Archive expands to more than {MAX_EXTRACTED_BYTES} bytes")
-        return data
 
 
 def _open_local(req: urllib.request.Request, timeout: int) -> Any:
@@ -1492,58 +1567,13 @@ def safe_extract_zip(
     return dest / tops.pop()
 
 
-def safe_extract(archive: bytes, dest: Path) -> Path:
-    """Extract a GitHub tarball safely; return its single top-level directory.
-
-    Only regular files and directories are extracted: links, devices and
-    paths that are absolute or contain '..' are rejected, as are archives
-    that unpack to too many bytes or entries.
-    """
-    dest = Path(dest).resolve()
-    dest.mkdir(parents=True, exist_ok=True)
-    tops = set()
-    # Stream the archive: getmembers() would unpack all of it before any check.
-    with tarfile.open(fileobj=_BoundedGzipReader(archive), mode="r|") as tar:
-        for count, member in enumerate(tar, start=1):
-            if count > MAX_EXTRACTED_FILES:
-                raise UpdateError(f"Archive has more than {MAX_EXTRACTED_FILES} entries")
-            name = member.name
-            parts = Path(name).parts
-            if name.startswith(("/", "\\")) or ".." in parts or (parts and ":" in parts[0]):
-                raise UpdateError(f"Refusing unsafe path in archive: {name!r}")
-            if member.issym() or member.islnk():
-                raise UpdateError(f"Refusing link in archive: {name!r}")
-            if not (member.isfile() or member.isdir()):
-                if member.type in (tarfile.XGLTYPE, tarfile.XHDTYPE) or name == "pax_global_header":
-                    continue
-                raise UpdateError(f"Refusing special file in archive: {name!r}")
-            if not parts:
-                continue
-            tops.add(parts[0])
-            target = (dest / name).resolve()
-            if dest != target and dest not in target.parents:
-                raise UpdateError(f"Refusing path outside destination: {name!r}")
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            src = tar.extractfile(member)
-            if src is None:
-                raise UpdateError(f"Could not read {name!r} from archive")
-            with src, open(target, "wb") as out:
-                shutil.copyfileobj(src, out)
-            mode = member.mode & 0o755
-            os.chmod(target, mode | 0o600)
-    if len(tops) != 1:
-        raise UpdateError(f"Expected one top-level directory in archive, found {sorted(tops)}")
-    return dest / tops.pop()
-
-
 class _Helper:
     def __init__(self, args: argparse.Namespace, fetch: Optional[Fetcher] = None, runner: Optional[Runner] = None):
         self.args = args
         self.status_file = Path(args.status_file)
-        self.fetch = fetch or _default_fetch
+        self.fetch = fetch or (
+            lambda url, max_bytes: _fetch_https_only(url, max_bytes, allowed_hosts=GITHUB_ALLOWED_ASSET_HOSTS)
+        )
         self.runner = runner or subprocess.run
         try:
             self.status: Dict[str, Any] = json.loads(self.status_file.read_text(encoding="utf-8"))
@@ -2109,64 +2139,34 @@ class _Helper:
                 raise UpdateError(f"{exc}; previous local Codex marketplace state was restored.") from None
             shutil.rmtree(backup_mp, ignore_errors=True)
 
-    # -- agy ---------------------------------------------------------------
+    # -- agy / claude / codex verified entry points ------------------------
+
+    def _run_verified(self, host: str) -> None:
+        rm = _load_local_module("release_manifest", Path(__file__).resolve().parent)
+        root = Path(self.args.plugin_root)
+        try:
+            installed_version = read_local_manifest(host, root).get("version")
+        except (OSError, ValueError):
+            installed_version = None
+        tpath = trust_state_path(host)
+        verified, staged_root = self.verify_and_stage_release(
+            trusted_keys=rm.production_trusted_keys(),
+            trust_path=tpath,
+            expected_manifest_sha256=(getattr(self.args, "expected_manifest_sha256", "") or None),
+            installed_version=installed_version,
+        )
+        self.status["to_version"] = verified.host_entry.version
+        if host == "agy":
+            self._install_verified_agy(verified, staged_root, trust_path=tpath)
+        elif host == "claude":
+            self._install_verified_claude(verified, staged_root, trust_path=tpath)
+        elif host == "codex":
+            self._install_verified_codex(verified, staged_root, trust_path=tpath)
+        else:
+            raise UpdateError(f"Unsupported host {host!r}")
 
     def run_agy(self) -> None:
-        args = self.args
-        work = Path(args.work_dir)
-        root = Path(args.plugin_root)
-        installed = parse_version(read_local_manifest("agy", root).get("version"))
-
-        self.stage("downloading", f"Downloading {args.repo}@{args.ref} from GitHub...")
-        archive = self.fetch(archive_url(args.repo, normalize_ref(args.ref)), MAX_ARCHIVE_BYTES)
-        new_root = safe_extract(archive, work / "new")
-        new_manifest = read_local_manifest("agy", new_root)
-        if new_manifest.get("name") != PLUGIN_NAME:
-            raise UpdateError(f"Downloaded plugin is named {new_manifest.get('name')!r}, not {PLUGIN_NAME!r}")
-        new_version = new_manifest.get("version")
-        parsed_new = parse_version(new_version)
-        if not parsed_new or (installed and parsed_new <= installed):
-            raise UpdateError(f"Downloaded version {new_version!r} is not newer than the installed one.")
-        self.status["to_version"] = new_version
-
-        self.stage("validating", f"Validating token-usage {new_version}...")
-        self.cli("plugin", "validate", "--strict", str(new_root))
-
-        self.stage("backing_up", "Backing up the installed copy...")
-        backup = work / "backup"
-        shutil.copytree(root, backup, symlinks=True)
-
-        self.stage("uninstalling", "Uninstalling the old version...")
-        self.cli("plugin", "uninstall", PLUGIN_NAME)
-
-        self.stage("installing", f"Installing token-usage {new_version}...")
-        try:
-            self.cli("plugin", "install", str(new_root))
-        except UpdateError as exc:
-            self.stage("rolling_back", "Install failed; restoring the previous version...")
-            try:
-                self.cli("plugin", "install", str(backup))
-            except UpdateError as exc2:
-                raise UpdateError(
-                    f"{exc}; restoring the previous version also failed ({exc2}). "
-                    f"A backup is kept at {backup}; reinstall it with `agy plugin install {backup}`."
-                ) from None
-            raise UpdateError(f"{exc}; the previous version was restored.") from None
-
-        refreshed = self._refresh_agy_mcp()
-        shutil.rmtree(work / "new", ignore_errors=True)
-        shutil.rmtree(backup, ignore_errors=True)
-        self.finish(
-            "succeeded",
-            f"Updated token-usage to {new_version}. "
-            + (
-                "The MCP server was reloaded."
-                if refreshed
-                else "Restart token-usage_token-usage-mcp under MCP Servers settings (or restart Antigravity) to load it."
-            ),
-            to_version=new_version,
-            restart_required=not refreshed,
-        )
+        self._run_verified("agy")
 
     def _refresh_agy_mcp(self) -> bool:
         token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
@@ -2189,41 +2189,18 @@ class _Helper:
     # -- Claude Code -------------------------------------------------------
 
     def run_claude(self) -> None:
-        args = self.args
-        if args.marketplace:
-            self.stage("refreshing", f"Refreshing the {args.marketplace} marketplace...")
-            self.cli("plugin", "marketplace", "update", args.marketplace)
-        self.stage("installing", f"Updating {args.plugin_id}...")
-        cmd = ["plugin", "update", args.plugin_id]
-        if args.scope:
-            cmd += ["--scope", args.scope]
-        self.cli(*cmd)
-        self.finish(
-            "succeeded",
-            f"Updated {args.plugin_id}. Restart Claude Code to load it.",
-            restart_required=True,
-        )
+        self._run_verified("claude")
 
     # -- Codex -------------------------------------------------------------
 
     def run_codex(self) -> None:
-        args = self.args
-        if args.marketplace:
-            self.stage("refreshing", f"Refreshing the {args.marketplace} marketplace...")
-            self.cli("plugin", "marketplace", "upgrade", args.marketplace)
-        self.stage("installing", f"Installing the latest {args.plugin_id}...")
-        self.cli("plugin", "add", args.plugin_id)
-        self.finish(
-            "succeeded",
-            f"Updated {args.plugin_id}. Start a new Codex session to load it.",
-            restart_required=True,
-        )
+        self._run_verified("codex")
 
     def run(self) -> int:
         try:
             {"agy": self.run_agy, "claude": self.run_claude, "codex": self.run_codex}[self.args.host]()
             return 0
-        except (UpdateError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError, urllib.error.URLError, http.client.HTTPException) as exc:
+        except (UpdateError, OSError, ValueError, subprocess.SubprocessError, urllib.error.URLError, http.client.HTTPException) as exc:
             self.finish("failed", str(exc))
             return 1
         except Exception:

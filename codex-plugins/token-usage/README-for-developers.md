@@ -186,16 +186,22 @@ below); the panel calls it whenever ⚙ Preferences is open.
     a higher version is offered as an update.
 
 - **`update_token_usage_plugin`** *(destructive)*
-  - Starts a detached helper (a private copy of `scripts/self_update.py`) that runs
-    `codex plugin marketplace upgrade <marketplace>` and then
-    `codex plugin add token-usage@<marketplace>`. It refuses to run unless the
-    server is running from `$CODEX_HOME/plugins/cache/<marketplace>/token-usage/…`,
-    so a local checkout is never touched. `.mcp.json` passes `PATH` through so
-    the server can find `codex`. A new Codex session loads the new version.
-  - Progress is in `$TOKEN_USAGE_PLUGIN_DATA/update/status.json`; command output in `update.log` there.
-  - `scripts/self_update.py` is shared unchanged with the Antigravity and other
-    variants (`tests/test_self_update.py` checks this in the monorepo); everything
-    host-specific is in its `HOSTS` table.
+  - Starts a detached helper (staged into a private workspace alongside
+    `release_manifest.py`, `signature_verify.py`, `trust_state.py`, and
+    `_vendor/` and run with `python -I -B`) that verifies the dual-signed
+    `token-usage-release.json` envelope and deterministic
+    `/releases/download/v<ver>/codex-token-usage-<ver>.zip` archive locally,
+    stages the verified files into a private per-profile `teds-token-usage`
+    local marketplace, and installs into Codex's cache offline. It refuses to
+    run unless `codex plugin list` reports the plugin installed and the server
+    is running from `$CODEX_HOME/plugins/cache/teds-token-usage/token-usage/…`.
+    `.mcp.json` passes `PATH` through so the server can find `codex`. A new
+    Codex session loads the new version.
+  - Progress is in `$TOKEN_USAGE_PLUGIN_DATA/update/status.json`; command output
+    in `update.log` and monotonic trust state in `release-trust.json` there.
+  - `scripts/self_update.py` is shared byte-for-byte with the Antigravity and
+    Claude Code variants (`tests/test_self_update.py` checks this in the
+    monorepo); everything host-specific is in its `HOSTS` table.
 
 ### UI Resources
 

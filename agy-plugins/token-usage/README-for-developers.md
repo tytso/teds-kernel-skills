@@ -220,19 +220,24 @@ The local stdio server exposes nine tools and one UI resource:
 
 - **`update_token_usage_plugin`** *(destructive; hidden when
   `TOKEN_USAGE_DISABLE_SELF_UPDATE=1`)*
-  - Starts a detached helper (a private copy of `scripts/self_update.py`) that
-    downloads the `main` tarball from `codeload.github.com`, extracts it while
-    rejecting links and `..` paths, runs `agy plugin validate --strict`, backs
-    up the installed copy, then runs `agy plugin uninstall token-usage` and
-    `agy plugin install <new copy>`. If the install fails it reinstalls the
-    backup. It refuses to run unless the server is running from the copy that
-    `agy plugin list --json` reports, so a workspace-discovered development
-    checkout is never touched.
+  - Starts a detached helper (staged into a private workspace alongside
+    `release_manifest.py`, `signature_verify.py`, `trust_state.py`, and
+    `_vendor/` and run with `python -I -B`) that fetches the dual-signed
+    `token-usage-release.json` envelope and deterministic
+    `/releases/download/v<ver>/agy-token-usage-<ver>.zip` archive, verifies
+    both Ed25519 and ML-DSA-65 signatures (plus any cumulative key-transition
+    chain) and the archive SHA-256 locally, runs `agy plugin validate --strict`,
+    backs up the installed copy, then runs `agy plugin uninstall token-usage`
+    and `agy plugin install <new copy>`. If the install or confirmation fails it
+    restores the backup. It refuses to run unless the server is running from the
+    copy that `agy plugin list --json` reports, so a workspace-discovered
+    development checkout is never touched.
   - Progress is in `~/.gemini/config/token-usage-update/status.json`; output in
-    `update.log` there. If `ANTIGRAVITY_CSRF_TOKEN` is in the environment, the
-    helper asks the local language server to reload the MCP server afterwards.
-  - `scripts/self_update.py` is written to be shared unchanged by the Claude
-    Code and Codex variants: everything host-specific is in its `HOSTS` table.
+    `update.log` and monotonic trust state in `release-trust.json` there. If
+    `ANTIGRAVITY_CSRF_TOKEN` is in the environment, the helper asks the local
+    language server to reload the MCP server afterwards.
+  - `scripts/self_update.py` is shared byte-for-byte with the Claude Code and
+    Codex variants: everything host-specific is in its `HOSTS` table.
 
 ### UI Resource
 

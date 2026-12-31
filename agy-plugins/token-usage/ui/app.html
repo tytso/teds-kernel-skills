@@ -963,7 +963,7 @@
 
       var PROTOCOL_VERSION = "2026-01-26";
       var APP_NAME = "Token Usage";
-      var APP_VERSION = "1.6.1";
+      var APP_VERSION = "1.7.0";
       var TOOL_SESSION = "get_conversation_token_usage";
       var TOOL_BREAKDOWN = "get_token_usage_breakdown";
       var TOOL_DETAILED_BREAKDOWN = "get_detailed_token_breakdown";
@@ -1622,8 +1622,9 @@
 
       // What clicking Update does, shown before the click.
       function updateActionText(u) {
-        return "Updating downloads it from github.com/" + u.repo + ", validates it and reinstalls the plugin, " +
-          "restoring the previous version if the install fails. You may need to restart " +
+        return "Updating downloads the dual-signed (Ed25519 + ML-DSA-65) release archive from github.com/" + u.repo +
+          ", verifies both signatures and the archive digest locally, validates it, and reinstalls the plugin " +
+          "(restoring the previous version if the install fails). You may need to restart " +
           "token-usage_token-usage-mcp afterwards.";
       }
 
@@ -1790,11 +1791,15 @@
       }
 
       function runPluginUpdate() {
-        if (!state.hostCapabilities || !state.hostCapabilities.serverTools) return;
+        if (!state.hostCapabilities || !state.hostCapabilities.serverTools || state.updateBusy) return;
         state.updateBusy = true;
         state.updateMessage = "Starting update...";
         renderSettingsPanel();
-        sendRequest("tools/call", { name: TOOL_SELF_UPDATE, arguments: {} }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
+        var updateArgs = {};
+        if (state.update && state.update.manifest_sha256) {
+          updateArgs.expected_manifest_sha256 = state.update.manifest_sha256;
+        }
+        sendRequest("tools/call", { name: TOOL_SELF_UPDATE, arguments: updateArgs }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
           state.updateBusy = false;
           state.updateConfirm = false;
           var unwrapped = unwrapToolResult(res);

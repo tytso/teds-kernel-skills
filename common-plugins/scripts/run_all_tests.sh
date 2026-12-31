@@ -216,6 +216,27 @@ for f in $shared_files; do
         "cmp agy-plugins/token-usage/$f claude-plugins/token-usage/$f && cmp agy-plugins/token-usage/$f codex-plugins/token-usage/$f"
 done
 
+run_step "cross-variant unified version agreement" run_isolated_py python3 -c '
+import json, re, sys
+from pathlib import Path
+layout = {
+    "agy": ("agy-plugins/token-usage", "plugin.json"),
+    "claude": ("claude-plugins/token-usage", ".claude-plugin/plugin.json"),
+    "codex": ("codex-plugins/token-usage", ".codex-plugin/plugin.json"),
+}
+found = {}
+for host, (base, man) in layout.items():
+    root = Path(base)
+    mv = json.loads((root / man).read_text(encoding="utf-8"))["version"]
+    pv = re.search(r"PLUGIN_VERSION\s*=\s*\"([^\"]+)\"", (root / "scripts/preferences.py").read_text(encoding="utf-8")).group(1)
+    av = re.search(r"APP_VERSION\s*=\s*\"([^\"]+)\"", (root / "ui/app.html").read_text(encoding="utf-8")).group(1)
+    if not (mv == pv == av):
+        sys.exit(f"{host}: version mismatch manifest={mv} PLUGIN_VERSION={pv} APP_VERSION={av}")
+    found[host] = mv
+if len(set(found.values())) != 1:
+    sys.exit(f"Cross-variant version mismatch: {found}")
+'
+
 if command -v agy >/dev/null 2>&1; then
     run_step "agy plugin validate --strict" agy plugin validate agy-plugins/token-usage --strict
 else

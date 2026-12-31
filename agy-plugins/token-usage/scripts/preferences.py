@@ -34,7 +34,7 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
-PLUGIN_VERSION = "1.6.1"
+PLUGIN_VERSION = "1.7.0"
 
 DEFAULT_APP_DATA_SUBDIRS: Tuple[str, ...] = (
     "antigravity-cli",

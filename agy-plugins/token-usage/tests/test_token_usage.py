@@ -4916,5 +4916,52 @@ assert(String(r.fill.className).includes('ok'), r.fill.className);
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
+class TestSelfUpdatePanelUi(unittest.TestCase):
+    def test_update_panel_forwards_manifest_sha256_and_guards_double_click(self) -> None:
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            if os.environ.get("TOKEN_USAGE_REQUIRE_NODE") == "1":
+                self.fail("node is required when TOKEN_USAGE_REQUIRE_NODE=1")
+            self.skipTest("node not installed")
+        app_html = Path(__file__).resolve().parents[1] / "ui" / "app.html"
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const m = html.match(/function runPluginUpdate\(\) \{[\s\S]*?\n      \}/);
+assert(m, 'runPluginUpdate not found');
+const calls = [];
+const ctx = {
+  TOOL_SELF_UPDATE: 'update_token_usage_plugin',
+  UPDATE_REQUEST_TIMEOUT_MS: 5000,
+  state: {
+    hostCapabilities: { serverTools: true },
+    updateBusy: false,
+    updateConfirm: true,
+    updateMessage: '',
+    updateWatching: false,
+    update: { manifest_sha256: 'a'.repeat(64) },
+  },
+  canCallTools: () => true,
+  renderSettingsPanel: () => {},
+  unwrapToolResult: (r) => r,
+  sendRequest: (method, params) => { calls.push({ method, params }); return new Promise(() => {}); },
+  startUpdatePoll: () => {},
+};
+vm.createContext(ctx);
+vm.runInContext(m[0], ctx);
+ctx.runPluginUpdate();
+ctx.runPluginUpdate();
+assert.strictEqual(calls.length, 1, 'double-click must only send one RPC');
+assert.strictEqual(calls[0].params.arguments.expected_manifest_sha256, 'a'.repeat(64));
+"""
+        proc = subprocess.run([node, "-e", script, str(app_html)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
