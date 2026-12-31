@@ -56,13 +56,18 @@ The rehearsal enforces:
   - Antigravity `agy 1.6.7`: v1 (`1.7.0`) -> v2 (`1.7.1`) -> v3 (`1.7.2`, key transition) + mismatch abort: **PASS**
   - Claude Code `claude 2.1.358`: v1 (`1.7.0`) -> v2 (`1.7.1`) -> v3 (`1.7.2`, key transition) + mismatch abort + `CLAUDE_PLUGIN_DATA` survival: **PASS**
   - Codex `codex-cli 0.180.0`: v1 (`1.7.0`) -> v2 (`1.7.1`) -> v3 (`1.7.2`, key transition) + mismatch abort: **PASS**
-- **Measured pure local verification time**: ~49 ms (well under 30 s budget)
+- **Measured pure local verification time**: ~30.7 ms (well under 30 s budget)
+- **Second-review fix series (`provenance-rewrite2`, `S-01`–`S-25`)**:
+  - `common-plugins/scripts/dev_test_release_signing.py` (real OpenSSL 3.5+ with SPKI DER checks, cross-generation monotonic ledger, non-destructive `--output-dir`, and archive preflight extraction): **PASS**
+  - `common-plugins/scripts/dev_rehearse_verified_updates.py` (detached `start_update()` across `agy`, `claude`, and `codex`, v1 `1.7.0` -> v2 `1.7.1` -> v3 `1.7.2` with key transition + mismatch abort): **PASS**
+  - `common-plugins/scripts/run_all_tests.sh` (all 3 suites, shared-file byte equality, model catalog sync, `agy plugin validate --strict`, `claude plugin validate`, zero skips): **PASS**
 - **Detached helper rehearsal**: executed via real `start_update()` launching
   detached `python -I -B` subprocesses with outbound network blocked
 - **Real `$HOME` plugin & rollup directories**: untouched (pre/post snapshot match)
-- **Unverified host/platform pairings**:
+- **Unverified host/platform pairings & follow-up manual checks**:
   - Linux real host CLIs (`agy`, `claude`, `codex`): unverified locally (covered by automated offline tests in Linux CI matrix)
-  - Windows real host CLIs (`agy`, `claude`, `codex`): unverified locally (covered by automated offline tests including mocked `_pid_alive_windows` and `msvcrt` locking in Windows CI matrix)
+  - Windows real host CLIs (`agy`, `claude`, `codex`): unverified locally (run native Windows CI for drive-qualified paths, `msvcrt` simultaneous init/empty-file locking, and NTFS reparse points before shipping)
+  - Real-host unsigned-predecessor -> `1.7.0` upgrade from Git/reviewed archives with legacy `0755` dirs, multi-scope Claude installs, and slow/hung network latency checks (Work 8 escalation indicators): verify in staging before cutting the `1.7.0` release tag
 
 ## 3. Release build, publication, and read-back
 
