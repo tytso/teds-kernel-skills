@@ -54,40 +54,89 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
 
 ## Installation
 
+Requires Python 3.9+ (`python3 --version`; on Windows ensure `python3` runs a
+real Python 3.9+ interpreter rather than the Microsoft Store alias stub) and
+the `codex` CLI.
+
+### Quick install from GitHub
+
 Add the published plugin at
 [https://github.com/tytso/codex-token-usage](https://github.com/tytso/codex-token-usage)
 as a marketplace, then install the plugin from it:
 
 ```bash
 codex plugin marketplace add tytso/codex-token-usage
-```
-
-```bash
 codex plugin add token-usage@teds-token-usage
 ```
 
-Start a new Codex session to load it. `codex plugin list` shows the plugin and
-`codex mcp list` shows its `token-usage-mcp` server.
+> **Trust note:** Quick install accepts whatever the repository serves when you
+> run the command, and Codex can refresh remote marketplaces independently.
+> Once a verified self-update runs (or if you use the reviewed local install
+> below), `teds-token-usage` points to a private local directory.
+
+### Reviewed local install from a saved `.zip` archive
+
+To inspect the exact files before installing (see also
+[https://thunk.org/token-usage/installation.html](https://thunk.org/token-usage/installation.html)):
+
+1. Download a release archive (`codex-token-usage-<version>.zip`) from GitHub
+   Releases or `https://thunk.org/token-usage/` into a private folder outside
+   any project, and record its SHA-256 (`shasum -a 256`, `sha256sum`, or
+   PowerShell `Get-FileHash -Algorithm SHA256`).
+2. Extract a review copy, verify it contains no symbolic links or junctions
+   (`find . -type l` on macOS/Linux; `Get-ChildItem -Recurse -Force | Where-Object LinkType`
+   in PowerShell), and inspect hidden files including `.codex-plugin/plugin.json`,
+   `.agents/plugins/marketplace.json`, and `.mcp.json`.
+3. Re-verify the `.zip` SHA-256 and extract to a private directory containing
+   `.agents` (`ls -la` / `Get-ChildItem -Force`). Inspect existing
+   registrations first:
+
+```bash
+codex plugin marketplace list --json
+codex plugin list --marketplace teds-token-usage --json
+```
+
+   Stop if a conflicting `teds-token-usage` marketplace already exists (only
+   remove or replace it deliberately). Next, register the reviewed local
+   directory:
+
+```bash
+codex plugin marketplace add "FULL_PATH"
+```
+
+   Verify that `teds-token-usage` points to `"FULL_PATH"` before installing:
+
+```bash
+codex plugin marketplace list --json
+```
+
+   Stop unless `teds-token-usage` resolves to `"FULL_PATH"`. Finally, install
+   the plugin from that verified local marketplace:
+
+```bash
+codex plugin add token-usage@teds-token-usage
+``` To review every
+future change yourself, disable self-updates (`TOKEN_USAGE_DISABLE_SELF_UPDATE=1`
+or `token_usage_admin.py set-host --disable-self-update true`).
+
+Start a new Codex session to load it. `codex plugin list --marketplace teds-token-usage --json`
+shows the plugin and `codex mcp list` shows its `token-usage-mcp` server.
 
 ### Updating
 
 In the panel, open **⚙** Preferences: the **Plugin Updates** row shows your
-installed version and checks GitHub for a newer one. Click
-**Update to vX.Y.Z** to install it. You can also ask in chat:
+installed version and checks GitHub for a newer dual-signed release. Click
+**Compare thunk.org** to compare GitHub against
+`https://thunk.org/token-usage/token-usage-release.json` on demand, or click
+**Update to vX.Y.Z** to install a verified release. You can also ask in chat:
 
 > Check whether there is a newer version of the token-usage plugin, and update it.
 
-Either way the plugin runs the two commands below for you in the background,
-writing their output to `~/.codex/plugins/data/token-usage/update/update.log`.
-To run them yourself, refresh the marketplace and reinstall the plugin:
-
-```bash
-codex plugin marketplace upgrade teds-token-usage
-```
-
-```bash
-codex plugin add token-usage@teds-token-usage
-```
+Self-updates verify **both** Ed25519 and ML-DSA-65 signatures and the `.zip`
+archive SHA-256 in a detached helper, then stage the verified files locally
+into a private per-profile `teds-token-usage` marketplace and install into
+Codex's cache without performing a second remote download. Output is written to
+`~/.codex/plugins/data/token-usage/update/update.log`.
 
 Then start a new Codex session so the new version is loaded.
 

@@ -120,17 +120,22 @@ the **Artifacts** side pane.
        `/statusline on` or restart `agy` to pick up the change (no `token_usage.md`
        artifact needs to be written for preference-only requests).
    - **Check for or install a plugin update** (when the user asks whether a newer
-     token-usage version exists, or asks to update / upgrade the plugin):
-     - Call `check_token_usage_plugin_update` (pass `force: true` if they want a
-       fresh check) and report the installed and latest versions.
-     - Only when the user has asked to update, call `update_token_usage_plugin`.
-       It starts a background reinstall; poll `check_token_usage_plugin_update`
-       until `update_running` is false, then report `last_update.message` and tell
+     token-usage version exists, asks to compare against `thunk.org`, or asks to
+     update / upgrade the plugin):
+     - Call `check_token_usage_plugin_update` (pass `force: true` for a fresh
+       check, or `compare_thunk: true` when the user asks to compare GitHub
+       against `thunk.org`) and report the installed and latest signed versions.
+     - Only when the user has asked to update, call `update_token_usage_plugin`
+       (passing `expected_manifest_sha256` from the check when available). It
+       verifies both Ed25519 and ML-DSA-65 signatures and the `.zip` archive in
+       a detached helper; poll `check_token_usage_plugin_update` until
+       `update_running` is false, then report `last_update.message` and tell
        the user to restart `token-usage_token-usage-mcp` (or Antigravity) if
        `restart_required` is true.
-     - If `can_update` is false, relay `cannot_update_reason` and give the manual
-       commands from the README (`agy plugin uninstall token-usage`, then
-       `agy plugin install https://github.com/tytso/agy-token-usage`).
+     - If verification fails or `can_update` is false, relay the error or
+       `cannot_update_reason` and direct the user to the reviewed local `.zip`
+       installation steps in the README or `https://thunk.org/token-usage/installation.html`
+       — never suggest an unsigned remote reinstall on a verification failure.
    - **Fallback**: If the MCP tool is unavailable, run
      [token_usage.py](../../scripts/token_usage.py) directly:
      ```bash

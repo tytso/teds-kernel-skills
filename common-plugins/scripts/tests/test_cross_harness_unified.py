@@ -550,12 +550,21 @@ class TestClaudeUninstallScript(unittest.TestCase):
                 "HOME": tmp, "CLAUDE_CONFIG_DIR": str(root / "cfg"),
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }
-            r = subprocess.run(
+            r_default = subprocess.run(
                 ["bash", str(REPO_ROOT / "common-plugins" / "scripts" / "install-claude-token-usage.sh"), "uninstall"],
                 env=env, capture_output=True, text=True, timeout=20, check=False,
             )
+            self.assertEqual(r_default.returncode, 0, r_default.stderr)
+            self.assertNotIn("prepare-uninstall", r_default.stdout)
+            self.assertIn("claude plugin uninstall --keep-data token-usage@teds-token-usage", r_default.stdout)
+            self.assertNotIn("jq", r_default.stdout)
+
+            r = subprocess.run(
+                ["bash", str(REPO_ROOT / "common-plugins" / "scripts" / "install-claude-token-usage.sh"), "uninstall", "--purge-data"],
+                env=env, capture_output=True, text=True, timeout=20, check=False,
+            )
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("ADMIN 1.10.0 prepare-uninstall --yes\n", r.stdout)
+            self.assertIn("ADMIN 1.10.0 prepare-uninstall --yes --remove-state\n", r.stdout)
             self.assertIn("claude plugin uninstall token-usage@teds-token-usage", r.stdout)
             self.assertNotIn("jq", r.stdout)
 

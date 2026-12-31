@@ -66,6 +66,12 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
 
 ## Installation
 
+Requires Python 3.9+ (`python3 --version`; on Windows ensure `python3` runs a
+real Python 3.9+ interpreter rather than the Microsoft Store alias stub) and
+the `agy` CLI.
+
+### Quick install from GitHub
+
 Install the published plugin from
 [https://github.com/tytso/agy-token-usage](https://github.com/tytso/agy-token-usage)
 using the `agy` CLI:
@@ -74,26 +80,63 @@ using the `agy` CLI:
 agy plugin install https://github.com/tytso/agy-token-usage
 ```
 
+> **Trust note:** Quick install accepts whatever the repository serves when you
+> run the command. Subsequent self-updates from a trusted installation require
+> both Ed25519 and ML-DSA-65 signatures.
+
+### Reviewed local install from a saved `.zip` archive
+
+If you prefer to inspect the exact files before installing (see also
+[https://thunk.org/token-usage/installation.html](https://thunk.org/token-usage/installation.html)):
+
+1. Download a release archive (`agy-token-usage-<version>.zip`) from GitHub
+   Releases or `https://thunk.org/token-usage/` into a private folder outside
+   any project, and record its SHA-256 (`shasum -a 256`, `sha256sum`, or
+   PowerShell `Get-FileHash -Algorithm SHA256`).
+2. Extract a review copy, verify it contains no symbolic links or junctions
+   (`find . -type l` on macOS/Linux; `Get-ChildItem -Recurse -Force | Where-Object LinkType`
+   in PowerShell), and inspect all files including `plugin.json`,
+   `mcp_config.json`, and `hooks.json`.
+3. Re-verify the `.zip` SHA-256 and extract to a clean directory containing
+   `plugin.json`. Inspect any existing install first:
+
+```bash
+agy plugin list --json
+```
+
+   Stop if an unexpected `token-usage` installation is already present. Next,
+   validate the extracted directory:
+
+```bash
+agy plugin validate --strict "FULL_PATH"
+```
+
+   Stop if validation reports any error. Finally, install locally from the
+   reviewed directory:
+
+```bash
+agy plugin install "FULL_PATH"
+```
+
+To review every future change yourself instead of using self-updates, disable
+plugin self-updates with `TOKEN_USAGE_DISABLE_SELF_UPDATE=1` or
+`token_usage_admin.py set-host --disable-self-update true`.
+
 ### Updating
 
 Open the **⚙** Preferences popover in the side panel. The **Plugin Updates** row
-shows your installed version and checks GitHub for a newer one; click
-**Update to vX.Y.Z** to install it. You can also ask in chat:
+shows your installed version and checks GitHub for a newer dual-signed release;
+click **Compare thunk.org** to compare GitHub against
+`https://thunk.org/token-usage/token-usage-release.json` on demand, or click
+**Update to vX.Y.Z** to install a verified release. You can also ask in chat:
 
 > Check whether there is a newer version of the token-usage plugin, and update it.
 
-The update downloads the new version from GitHub, checks it with
-`agy plugin validate --strict`, then reinstalls the plugin. If the install
-fails, the previous version is put back. The download is not signed, so an
-update trusts the plugin's GitHub repository. Your preferences are kept. Progress
-and errors are written to `~/.gemini/config/token-usage-update/update.log`.
-
-To update by hand instead, uninstall the old version and reinstall:
-
-```bash
-agy plugin uninstall token-usage
-agy plugin install https://github.com/tytso/agy-token-usage
-```
+Self-updates require **both** valid Ed25519 and ML-DSA-65 signatures over the
+release manifest and a matching `.zip` archive SHA-256 before validating with
+`agy plugin validate --strict` and reinstalling locally (restoring the previous
+version if the install fails). Your preferences are kept. Progress and errors
+are written to `~/.gemini/config/token-usage-update/update.log`.
 
 After updating, restart Antigravity (or restart `token-usage_token-usage-mcp`
 under **MCP Servers** settings) so the new version is loaded.

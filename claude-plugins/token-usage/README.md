@@ -67,6 +67,12 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
 
 ## Installation
 
+Requires Python 3.9+ (`python3 --version`; on Windows ensure `python3` runs a
+real Python 3.9+ interpreter rather than the Microsoft Store alias stub) and
+the `claude` CLI.
+
+### Quick install from GitHub
+
 Claude Code installs plugins from a marketplace. The published plugin at
 [https://github.com/tytso/claude-token-usage](https://github.com/tytso/claude-token-usage)
 doubles as a one-plugin marketplace. Inside a Claude Code session:
@@ -80,11 +86,61 @@ Or from a terminal:
 
 ```bash
 claude plugin marketplace add tytso/claude-token-usage
+claude plugin install token-usage@teds-token-usage
 ```
+
+> **Trust note:** Quick install accepts whatever the repository serves when you
+> run the command, and Claude Code can independently refresh a remote
+> marketplace. Once a verified self-update runs (or if you use the reviewed
+> local install below), `teds-token-usage` points to a private local directory.
+
+### Reviewed local install from a saved `.zip` archive
+
+To inspect the exact files before installing (see also
+[https://thunk.org/token-usage/installation.html](https://thunk.org/token-usage/installation.html)):
+
+1. Download a release archive (`claude-token-usage-<version>.zip`) from GitHub
+   Releases or `https://thunk.org/token-usage/` into a private folder outside
+   any project, and record its SHA-256 (`shasum -a 256`, `sha256sum`, or
+   PowerShell `Get-FileHash -Algorithm SHA256`).
+2. Extract a review copy, verify it contains no symbolic links or junctions
+   (`find . -type l` on macOS/Linux; `Get-ChildItem -Recurse -Force | Where-Object LinkType`
+   in PowerShell), and inspect hidden files including `.claude-plugin/plugin.json`,
+   `.claude-plugin/marketplace.json`, and `.mcp.json`.
+3. Re-verify the `.zip` SHA-256 and extract to a private directory you keep
+   (Claude Code loads relative local plugins in place) containing
+   `.claude-plugin` (`ls -la` / `Get-ChildItem -Force`). Inspect existing
+   registrations first:
+
+```bash
+claude plugin list --json
+claude plugin marketplace list --json
+```
+
+   Stop if a conflicting `teds-token-usage` marketplace already exists (only
+   remove or replace it deliberately). Next, register the reviewed local
+   directory:
+
+```bash
+claude plugin marketplace add "FULL_PATH"
+```
+
+   Verify that `teds-token-usage` points to `"FULL_PATH"` before installing:
+
+```bash
+claude plugin marketplace list --json
+```
+
+   Stop unless `teds-token-usage` resolves to `"FULL_PATH"`. Finally, install
+   the plugin from that verified local marketplace:
 
 ```bash
 claude plugin install token-usage@teds-token-usage
-```
+``` To review every
+future change yourself, disable self-updates (`TOKEN_USAGE_DISABLE_SELF_UPDATE=1`
+or `token_usage_admin.py set-host --disable-self-update true`). Always pass
+`--keep-data` if you ever run `claude plugin uninstall` during manual
+replacement so `CLAUDE_PLUGIN_DATA` (`history_index.sqlite3`) is preserved.
 
 This installs the plugin for both the `claude` CLI and local Code sessions in
 the Claude desktop app, which share the same `~/.claude` settings. It covers
@@ -102,23 +158,19 @@ Run `claude plugin list` to check the installation.
 
 In hosts that show the interactive panel, open **⚙** Preferences: the
 **Plugin Updates** row shows your installed version and checks GitHub for a
-newer one. Click **Update to vX.Y.Z** to install it. You can also ask in
+newer dual-signed release. Click **Compare thunk.org** to compare GitHub
+against `https://thunk.org/token-usage/token-usage-release.json` on demand, or
+click **Update to vX.Y.Z** to install a verified release. You can also ask in
 chat:
 
 > Check whether there is a newer version of the token-usage plugin, and update it.
 
-Either way the plugin runs the two commands below for you in the background,
-writing their output to
-`~/.claude/plugins/data/token-usage-teds-token-usage/update/update.log`. To
-run them yourself:
-
-```bash
-claude plugin marketplace update teds-token-usage
-```
-
-```bash
-claude plugin update token-usage@teds-token-usage
-```
+Self-updates verify **both** Ed25519 and ML-DSA-65 signatures and the `.zip`
+archive SHA-256 in a detached helper, then install the verified files locally
+into a private per-profile `teds-token-usage` marketplace (using versioned
+subdirectories and `--keep-data` so `CLAUDE_PLUGIN_DATA` is preserved). Output
+is written to
+`~/.claude/plugins/data/token-usage-teds-token-usage/update/update.log`.
 
 Then restart Claude Code (or start a new Code session in the desktop app) so
 the new version is loaded.
