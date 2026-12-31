@@ -3923,5 +3923,78 @@ const buckets = [{ id: 'all-models-5h', label: '5h', group: 'All models', window
         self.assertIn("CLAUDE_HYDRATE_SCOPE_OK", proc.stdout)
 
 
+class TestContextWindowWarnings(unittest.TestCase):
+    def _report(self, used: int, max_ctx: int = 1_000_000) -> dict:
+        pct = round((used / max_ctx) * 100.0, 1)
+        totals = {
+            "calls": 2,
+            "input_tokens": 50_000,
+            "cache_read_tokens": used - 52_000,
+            "cache_creation_tokens": 0,
+            "output_tokens": 2_000,
+            "thinking_tokens": 0,
+            "total_input_tokens": used - 2_000,
+            "total_tokens": used,
+            "cache_hit_rate": 90.0,
+            "cost_usd": 0.50,
+            "cache_savings_usd": 1.00,
+            "priced_calls": 2,
+            "unpriced_calls": 0,
+            "unpriced_models": [],
+        }
+        model_row = {"model": "claude-opus-5-6", **totals}
+        return {
+            "conversation_id": "ctx-warn-test",
+            "models": [model_row],
+            "totals": totals,
+            "combined_models": [model_row],
+            "combined_totals": totals,
+            "subagents": [],
+            "subagent_totals": {"calls": 0, "total_tokens": 0, "cost_usd": 0.0, "unpriced_calls": 0},
+            "unreadable_subagents": [],
+            "latest_context_tokens": used,
+            "max_context_tokens": max_ctx,
+            "context_window_used_percent": pct,
+            "latest_model": "claude-opus-5-6",
+        }
+
+    def test_context_warning_at_80_percent_across_tui_and_artifact_formats(self) -> None:
+        below = self._report(650_000)
+        self.assertNotIn("High context window usage", token_usage.format_markdown(below))
+        self.assertNotIn("High context window usage", token_usage.format_text(below))
+        self.assertNotIn("High context window usage", token_usage.format_artifact(below))
+        sl_below = token_usage.format_statusline(below)
+        self.assertIn("Ctx: 650.0k/1M (65.0%)", sl_below)
+        self.assertNotIn("[!]", sl_below)
+        self.assertEqual(
+            token_usage.format_statusline(None, runtime_context={"used_tokens": None, "max_tokens": 1_000_000, "used_percent": 65.0}),
+            "Tokens: 0 | Ctx: 65.0% of 1M",
+        )
+
+        high = self._report(800_000)
+        md = token_usage.format_markdown(high)
+        self.assertIn(
+            "> **Warning:** High context window usage: 800,000 / 1,000,000 tokens (80.0% used); consider running `/compact`.",
+            md,
+        )
+        txt = token_usage.format_text(high)
+        self.assertIn(
+            "Warning         : High context window usage: 800,000 / 1,000,000 tokens (80.0% used); consider running /compact.",
+            txt,
+        )
+        art = token_usage.format_artifact(high)
+        self.assertIn("> [!WARNING]", art)
+        self.assertIn(
+            "> High context window usage: 800,000 / 1,000,000 tokens (80.0% used); consider running `/compact`.",
+            art,
+        )
+        sl_high = token_usage.format_statusline(high)
+        self.assertIn("Ctx: 800.0k/1M (80.0%) [!]", sl_high)
+        self.assertEqual(
+            token_usage.format_statusline(None, runtime_context={"used_tokens": None, "max_tokens": 1_000_000, "used_percent": 82.5}),
+            "Tokens: 0 | Ctx: 82.5% of 1M [!]",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

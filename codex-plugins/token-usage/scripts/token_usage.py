@@ -3828,6 +3828,23 @@ def _format_context_window_summary(
     return f"{used:,} tokens" + (f" ({_strip_control_chars(model)})" if model else "")
 
 
+def _format_context_warning(
+    report: Mapping[str, Any],
+    *,
+    markdown: bool = True,
+) -> Optional[str]:
+    ctx_used, ctx_max, ctx_pct, _ = _extract_report_context(report)
+    if ctx_pct is None or not math.isfinite(ctx_pct) or ctx_pct < CONTEXT_WARNING_PERCENT:
+        return None
+    compact_cmd = "`/compact`" if markdown else "/compact"
+    if ctx_max is not None and ctx_max > 0:
+        return (
+            f"High context window usage: {ctx_used:,} / {ctx_max:,} tokens "
+            f"({ctx_pct:.1f}% used); consider running {compact_cmd}."
+        )
+    return f"High context window usage ({ctx_pct:.1f}% used); consider running {compact_cmd}."
+
+
 def _progress_bar(percent: float, width: int = 12) -> str:
     """Render a fixed-width Unicode progress bar for a percentage in [0, 100]."""
     clamped = max(0.0, min(100.0, float(percent)))
@@ -4412,6 +4429,9 @@ def format_markdown(report: Mapping[str, Any]) -> str:
     speed_md = _format_speed_summary(report.get("speed"), markdown=True)
     if speed_md:
         lines.append(f"- **Generation Speed**: {speed_md}")
+    ctx_warning = _format_context_warning(report, markdown=True)
+    if ctx_warning:
+        lines.extend(["", f"> **Warning:** {ctx_warning}"])
     lines.append("")
 
     _append_markdown_model_table(lines, models, totals)
@@ -4575,12 +4595,9 @@ def format_artifact(report: Mapping[str, Any]) -> str:
     low_buckets = _format_low_quota_warnings(quota)
     if low_buckets:
         warnings.append(f"Low plan limit remaining: {'; '.join(low_buckets)}.")
-    ctx_used, ctx_max, ctx_pct, _ = _extract_report_context(report)
-    if ctx_max is not None and ctx_pct is not None and ctx_pct >= CONTEXT_WARNING_PERCENT:
-        warnings.append(
-            f"High context window usage: {ctx_used:,} / {ctx_max:,} tokens "
-            f"({ctx_pct:.1f}% used); consider running `/compact`."
-        )
+    ctx_warning = _format_context_warning(report, markdown=True)
+    if ctx_warning:
+        warnings.append(ctx_warning)
     if warnings:
         lines.append("")
         lines.append("> [!WARNING]")
@@ -4758,6 +4775,9 @@ def format_text(report: Mapping[str, Any]) -> str:
     speed_txt = _format_speed_summary(report.get("speed"), markdown=False)
     if speed_txt:
         lines.append(f"Gen Speed       : {speed_txt}")
+    ctx_warning = _format_context_warning(report, markdown=False)
+    if ctx_warning:
+        lines.append(f"Warning         : {ctx_warning}")
     lines.append("")
 
     _append_text_model_table(lines, models, totals)
@@ -5379,6 +5399,7 @@ def _format_statusline_ctx(
     max_tokens: Optional[int],
     used_pct: Optional[float],
 ) -> Optional[str]:
+    # Keep the >=80% marker pure ASCII so ambiguous-width glyphs cannot shift TUI footers.
     if used_tokens is not None and used_tokens > 0:
         if max_tokens is not None and max_tokens > 0:
             pct = (
@@ -5386,12 +5407,14 @@ def _format_statusline_ctx(
                 if used_pct is not None
                 else round((used_tokens / max_tokens) * 100.0, 1)
             )
-            return f"{format_compact_tokens(used_tokens)}/{format_compact_context_limit(max_tokens)} ({pct:.1f}%)"
+            warn = " [!]" if math.isfinite(pct) and pct >= CONTEXT_WARNING_PERCENT else ""
+            return f"{format_compact_tokens(used_tokens)}/{format_compact_context_limit(max_tokens)} ({pct:.1f}%){warn}"
         return format_compact_tokens(used_tokens)
     if used_pct is not None:
+        warn = " [!]" if math.isfinite(used_pct) and used_pct >= CONTEXT_WARNING_PERCENT else ""
         if max_tokens is not None and max_tokens > 0:
-            return f"{used_pct:.1f}% of {format_compact_context_limit(max_tokens)}"
-        return f"{used_pct:.1f}%"
+            return f"{used_pct:.1f}% of {format_compact_context_limit(max_tokens)}{warn}"
+        return f"{used_pct:.1f}%{warn}"
     return None
 
 
