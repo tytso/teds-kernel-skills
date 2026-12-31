@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 AGY_ROOT = REPO_ROOT / "agy-plugins" / "token-usage"
@@ -146,6 +146,35 @@ def _write_codex_rollout(codex_home: Path, tid: str, start: datetime, inp: int, 
             fh.write(json.dumps(r) + "\n")
 
 
+def _isolated_path(tmp_bin: Path, extra_dirs: Sequence[Path] = (), orig_path: str | None = None) -> str:
+    """Return PATH with any directory holding token-usage-ctl filtered out.
+
+    Preserves python3 and node via symlinks in tmp_bin if they shared a
+    filtered directory.
+    """
+    kept: List[str] = [str(d) for d in extra_dirs]
+    raw_path = os.environ.get("PATH", "") if orig_path is None else orig_path
+    for part in raw_path.split(os.pathsep):
+        if not part:
+            continue
+        p = Path(part)
+        if any((p / name).exists() or (p / name).is_symlink() for name in ("token-usage-ctl", "token-usage-ctl.cmd")):
+            continue
+        kept.append(part)
+    filtered = os.pathsep.join(kept)
+    for tool in ("python3", "node"):
+        found = shutil.which(tool, path=raw_path)
+        if found and not shutil.which(tool, path=filtered):
+            tmp_bin.mkdir(parents=True, exist_ok=True)
+            link = tmp_bin / tool
+            if not link.exists() and not link.is_symlink():
+                link.symlink_to(found)
+            if str(tmp_bin) not in kept:
+                kept.insert(0, str(tmp_bin))
+                filtered = os.pathsep.join(kept)
+    return filtered
+
+
 def _run_py(script: Path, argv: List[str], env: Dict[str, str], *, isolated: bool = True) -> subprocess.CompletedProcess:
     cmd = [sys.executable]
     if isolated:
@@ -179,7 +208,7 @@ class TestCrossHarnessUnified9Pairs(unittest.TestCase):
 
         self.base_env = {
             "HOME": str(self.home),
-            "PATH": os.environ.get("PATH", ""),
+            "PATH": _isolated_path(self.tmp / "path_shims"),
             "TOKEN_USAGE_ROLLUP_DIR": str(self.rollup_dir),
         }
 
@@ -438,6 +467,24 @@ class TestCrossHarnessUnified9Pairs(unittest.TestCase):
 
         remaining = [p for p in self.rollup_dir.iterdir() if p.name.endswith(".sqlite3")]
         self.assertEqual(remaining, [], f"Expected zero remaining rollups, got {remaining}")
+
+    def test_isolated_path_strips_launcher_dir_and_preserves_tools(self) -> None:
+        host_bin = self.tmp / "host_local_bin"
+        host_bin.mkdir()
+        real_ctl = host_bin / "token-usage-ctl"
+        real_ctl.write_text("#!/usr/bin/env python3\n# token-usage-ctl managed launcher v1\n", encoding="utf-8")
+        real_ctl.chmod(0o755)
+        fake_node = host_bin / "node"
+        fake_node.write_text("#!/bin/sh\necho node\n", encoding="utf-8")
+        fake_node.chmod(0o755)
+
+        raw = f"{host_bin}{os.pathsep}/usr/bin{os.pathsep}/bin"
+        shim_dir = self.tmp / "test_shims"
+        isolated = _isolated_path(shim_dir, orig_path=raw)
+        self.assertNotIn(str(host_bin), isolated.split(os.pathsep))
+        self.assertIsNone(shutil.which("token-usage-ctl", path=isolated))
+        self.assertIsNotNone(shutil.which("node", path=isolated))
+        self.assertTrue(real_ctl.exists())
 
 
 class TestSyncRollupEnvScript(unittest.TestCase):

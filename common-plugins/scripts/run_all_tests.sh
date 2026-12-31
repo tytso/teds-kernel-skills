@@ -127,6 +127,34 @@ for e in entries:
 }
 
 canary_before=$(snapshot_rollup_dir)
+
+snapshot_launchers() {
+    python3 -c '
+import os, sys
+home, path_env = sys.argv[1], sys.argv[2]
+dirs = [os.path.join(home, ".local", "bin")] + [p for p in path_env.split(os.pathsep) if p]
+seen = set()
+entries = []
+for d in dirs:
+    key = os.path.normcase(os.path.abspath(d))
+    if key in seen:
+        continue
+    seen.add(key)
+    for name in ("token-usage-ctl", "token-usage-ctl.cmd"):
+        p = os.path.join(d, name)
+        try:
+            st = os.lstat(p)
+            entries.append((p, st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            entries.append((p, -1, -1, -1, -1))
+for e in sorted(entries):
+    print(e)
+' "$real_home" "${PATH:-}"
+}
+
+launcher_canary_before=$(snapshot_launchers)
 failed=()
 skipped_steps=()
 step_no=0
@@ -194,19 +222,54 @@ isolated_vars="
     TOKEN_USAGE_UPDATE_REF TOKEN_USAGE_UPDATE_REPO TOKEN_USAGE_UPDATE_STATE_DIR
 "
 
-# Run a Python step without those variables, and with its own empty HOME and
-# rollup directory, so that no test can read or change the user's real data
-# (even if it forgets to mock HOME) or see what an earlier step left behind.
+# Filter out any PATH directory containing an installed token-usage-ctl
+# launcher so prepare-uninstall tests can never discover or remove the user's
+# real launcher. If python3 or node lives in a filtered directory, expose only
+# that binary via a symlink in sandbox_bin.
+build_isolated_path() {
+    local sandbox_bin="$1"
+    local out="" dir old_ifs="$IFS" tool tool_path
+    IFS=':'
+    for dir in ${PATH:-}; do
+        [ -n "$dir" ] || continue
+        if [ -e "$dir/token-usage-ctl" ] || [ -L "$dir/token-usage-ctl" ] ||
+            [ -e "$dir/token-usage-ctl.cmd" ] || [ -L "$dir/token-usage-ctl.cmd" ]; then
+            continue
+        fi
+        out="${out:+$out:}$dir"
+    done
+    IFS="$old_ifs"
+    for tool in python3 node; do
+        tool_path="$(command -v "$tool" 2>/dev/null || true)"
+        if [ -n "$tool_path" ] && ! PATH="$out" command -v "$tool" >/dev/null 2>&1; then
+            mkdir -p "$sandbox_bin"
+            ln -sf "$tool_path" "$sandbox_bin/$tool"
+            case ":$out:" in
+                *":$sandbox_bin:"*) ;;
+                *) out="$sandbox_bin${out:+:$out}" ;;
+            esac
+        fi
+    done
+    printf '%s\n' "$out"
+}
+
+# Run a Python step without those variables, and with its own empty HOME,
+# launcher-free PATH, and rollup directory, so that no test can read or change
+# the user's real data (even if it forgets to mock HOME) or see what an earlier
+# step left behind.
 run_isolated_py() {
     local sandbox="$logdir/sandbox.$step_no"
     mkdir -p "$sandbox/home" "$sandbox/rollups"
     chmod 700 "$sandbox/home" "$sandbox/rollups"
+    local isolated_path
+    isolated_path="$(build_isolated_path "$sandbox/bin")"
     local unset_args=() var
     for var in $isolated_vars; do
         unset_args+=(-u "$var")
     done
     env "${unset_args[@]}" \
         HOME="$sandbox/home" \
+        PATH="$isolated_path" \
         TOKEN_USAGE_ROLLUP_DIR="$sandbox/rollups" \
         "$@"
 }
@@ -263,9 +326,11 @@ if [ "$release_rehearse" -eq 1 ]; then
         python3 common-plugins/scripts/dev_rehearse_verified_updates.py
 fi
 
-# Verify no test modified the real default rollup directory.
+# Verify no test modified the real default rollup directory or real launcher.
 canary_after=$(snapshot_rollup_dir)
 run_step "default rollup dir canary untouched" sh -c '[ "$1" = "$2" ]' _ "$canary_before" "$canary_after"
+launcher_canary_after=$(snapshot_launchers)
+run_step "token-usage-ctl launcher canary untouched" sh -c '[ "$1" = "$2" ]' _ "$launcher_canary_before" "$launcher_canary_after"
 
 # Whitespace errors in everything not yet pushed, committed or not.
 if git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' >/dev/null 2>&1; then

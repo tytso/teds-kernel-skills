@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -3110,9 +3111,32 @@ class TestUnifiedRollupAdminAndProfileIsolationAgy(unittest.TestCase):
             launcher = bin_dir / "token-usage-ctl"
             self.assertTrue(launcher.is_file())
             # Delegation check.
+            def _launcher_free_path(shim_dir: Path) -> str:
+                orig = os.environ.get("PATH", "")
+                kept = [
+                    part for part in orig.split(os.pathsep)
+                    if part and not any(
+                        (Path(part) / n).exists() or (Path(part) / n).is_symlink()
+                        for n in ("token-usage-ctl", "token-usage-ctl.cmd")
+                    )
+                ]
+                filtered = os.pathsep.join(kept)
+                for tool in ("python3", "node"):
+                    found = shutil.which(tool, path=orig)
+                    if found and not shutil.which(tool, path=filtered):
+                        shim_dir.mkdir(parents=True, exist_ok=True)
+                        link = shim_dir / tool
+                        if not link.exists() and not link.is_symlink():
+                            link.symlink_to(found)
+                        if str(shim_dir) not in kept:
+                            kept.insert(0, str(shim_dir))
+                            filtered = os.pathsep.join(kept)
+                return filtered
+
+            safe_path = _launcher_free_path(home / "path_shims")
             p_del = subprocess.run(
                 [sys.executable, str(launcher), "list-rollups", "--format", "json"],
-                env={**clean_env, "PATH": os.environ.get("PATH", "")},
+                env={**clean_env, "PATH": safe_path},
                 capture_output=True,
                 text=True,
                 check=False,
@@ -3128,7 +3152,7 @@ class TestUnifiedRollupAdminAndProfileIsolationAgy(unittest.TestCase):
             )
             p_noarg = subprocess.run(
                 [sys.executable, str(launcher)],
-                env={"HOME": str(home), "TOKEN_USAGE_ROLLUP_DIR": str(rollups), "PATH": os.environ.get("PATH", "")},
+                env={"HOME": str(home), "TOKEN_USAGE_ROLLUP_DIR": str(rollups), "PATH": safe_path},
                 capture_output=True,
                 text=True,
                 check=False,
@@ -3140,7 +3164,7 @@ class TestUnifiedRollupAdminAndProfileIsolationAgy(unittest.TestCase):
             # Explicit `prepare-uninstall --yes` runs standalone post-uninstall cleanup & removes launcher.
             p_clean = subprocess.run(
                 [sys.executable, str(launcher), "prepare-uninstall", "--yes"],
-                env={"HOME": str(home), "TOKEN_USAGE_ROLLUP_DIR": str(rollups), "PATH": os.environ.get("PATH", "")},
+                env={"HOME": str(home), "TOKEN_USAGE_ROLLUP_DIR": str(rollups), "PATH": safe_path},
                 capture_output=True,
                 text=True,
                 check=False,

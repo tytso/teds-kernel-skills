@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import sys
@@ -2928,8 +2929,28 @@ class TestUnifiedRollupAdminAndProfileIsolationClaude(unittest.TestCase):
                 d.mkdir(parents=True, exist_ok=True)
                 os.chmod(d, 0o700)
             _write_claude_transcript(cfg, "-p", SID_A, [_assistant_line("m1", "2026-12-20T10:05:00Z", 100)])
+            orig_path = os.environ.get("PATH", "/usr/bin:/bin")
+            kept_path = [str(launcher_dir)] + [
+                part for part in orig_path.split(os.pathsep)
+                if part and not any(
+                    (Path(part) / n).exists() or (Path(part) / n).is_symlink()
+                    for n in ("token-usage-ctl", "token-usage-ctl.cmd")
+                )
+            ]
+            safe_path = os.pathsep.join(kept_path)
+            shim_dir = Path(tmp) / "path_shims"
+            for tool in ("python3", "node"):
+                found = shutil.which(tool, path=orig_path)
+                if found and not shutil.which(tool, path=safe_path):
+                    shim_dir.mkdir(parents=True, exist_ok=True)
+                    link = shim_dir / tool
+                    if not link.exists() and not link.is_symlink():
+                        link.symlink_to(found)
+                    if str(shim_dir) not in kept_path:
+                        kept_path.append(str(shim_dir))
+                        safe_path = os.pathsep.join(kept_path)
             env = {
-                "PATH": f"{launcher_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "PATH": safe_path,
                 "HOME": str(home),
                 "CLAUDE_CONFIG_DIR": str(cfg),
                 "TOKEN_USAGE_ROLLUP_DIR": str(rollups),

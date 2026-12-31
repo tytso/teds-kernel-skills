@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -2268,9 +2269,29 @@ class TestUnifiedRollupAdminAndProfileIsolationCodex(unittest.TestCase):
         self.rollup_dir.mkdir()
         os.chmod(self.rollup_dir, 0o700)
 
+        orig_path = os.environ.get("PATH", "")
+        kept_path = [
+            part for part in orig_path.split(os.pathsep)
+            if part and not any(
+                (Path(part) / n).exists() or (Path(part) / n).is_symlink()
+                for n in ("token-usage-ctl", "token-usage-ctl.cmd")
+            )
+        ]
+        safe_path = os.pathsep.join(kept_path)
+        shim_dir = self.tmp / "path_shims"
+        for tool in ("python3", "node"):
+            found = shutil.which(tool, path=orig_path)
+            if found and not shutil.which(tool, path=safe_path):
+                shim_dir.mkdir(parents=True, exist_ok=True)
+                link = shim_dir / tool
+                if not link.exists() and not link.is_symlink():
+                    link.symlink_to(found)
+                if str(shim_dir) not in kept_path:
+                    kept_path.insert(0, str(shim_dir))
+                    safe_path = os.pathsep.join(kept_path)
         self.env = {
             "HOME": str(self.home_dir),
-            "PATH": os.environ.get("PATH", ""),
+            "PATH": safe_path,
             "CODEX_HOME": str(self.codex_home),
             "TOKEN_USAGE_PLUGIN_DATA": str(self.state_dir),
             "TOKEN_USAGE_ROLLUP_DIR": str(self.rollup_dir),
