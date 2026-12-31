@@ -43,7 +43,9 @@ import argparse
 import contextlib
 import errno
 import gzip
+import hashlib
 import http.client
+import importlib.util
 import io
 import json
 import os
@@ -55,9 +57,12 @@ import sys
 import tarfile
 import tempfile
 import time
+import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -91,6 +96,7 @@ MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 # Limits on the unpacked archive, so a small download cannot fill the disk.
 MAX_EXTRACTED_BYTES = 128 * 1024 * 1024
 MAX_EXTRACTED_FILES = 1000
+MAX_REDIRECT_HOPS = 5
 MAX_LOG_BYTES = 1024 * 1024
 COMMAND_TIMEOUT_SECONDS = 300
 STALE_RUNNING_SECONDS = 30 * 60
@@ -479,6 +485,210 @@ def _default_fetch(url: str, max_bytes: int) -> bytes:
     if len(data) > max_bytes:
         raise ValueError(f"Response from {url} exceeds {max_bytes} bytes")
     return data
+
+
+GITHUB_ALLOWED_ASSET_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+        "codeload.github.com",
+    }
+)
+THUNK_ALLOWED_HOSTS = frozenset({"thunk.org"})
+HTTP_PER_SOCKET_TIMEOUT_SECONDS = 3.0
+MAX_REDIRECT_BODY_BYTES = 8192
+
+
+def _validate_https_url(
+    url: str,
+    *,
+    allowed_hosts: Optional[frozenset] = None,
+    forbid_query_or_fragment: bool = False,
+) -> urllib.parse.SplitResult:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Refusing non-HTTPS URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Refusing URL with embedded credentials")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("Refusing URL without hostname")
+    if parsed.port not in (None, 443):
+        raise ValueError("Refusing non-443 HTTPS port")
+    if allowed_hosts is not None and host not in allowed_hosts:
+        raise ValueError(f"Refusing disallowed host {host!r}")
+    if forbid_query_or_fragment and (parsed.query or parsed.fragment):
+        raise ValueError("Refusing URL with query string or fragment")
+    return parsed
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforce HTTPS-only redirects, per-hop host allowlists, hop cap, and deadline."""
+
+    def __init__(
+        self,
+        max_hops: int = MAX_REDIRECT_HOPS,
+        *,
+        allowed_hosts: Optional[frozenset] = None,
+        forbid_query_or_fragment: bool = False,
+        deadline: Optional[float] = None,
+    ):
+        self._max_hops = max_hops
+        self._hops = 0
+        self._allowed_hosts = allowed_hosts
+        self._forbid_query_or_fragment = forbid_query_or_fragment
+        self._deadline = deadline
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        # Bound and close intermediate redirect response body promptly.
+        if fp is not None:
+            try:
+                fp.read(MAX_REDIRECT_BODY_BYTES)
+            except OSError:
+                pass
+            try:
+                fp.close()
+            except OSError:
+                pass
+        self._hops += 1
+        if self._hops > self._max_hops:
+            raise urllib.error.URLError(f"Too many redirects (>{self._max_hops})")
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            raise urllib.error.URLError("HTTP request deadline exceeded")
+        # Resolve relative redirects against the previous URL before validating.
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        try:
+            old_parsed = urllib.parse.urlsplit(req.full_url)
+            new_parsed = _validate_https_url(
+                resolved,
+                allowed_hosts=self._allowed_hosts,
+                forbid_query_or_fragment=self._forbid_query_or_fragment,
+            )
+        except ValueError as exc:
+            raise urllib.error.URLError(str(exc)) from None
+        redirected = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if redirected is None:
+            return None
+        if (old_parsed.hostname or "").lower() != (new_parsed.hostname or "").lower():
+            for hdr in ("Authorization", "Cookie", "Proxy-Authorization"):
+                redirected.remove_header(hdr)
+        return redirected
+
+
+def _fetch_https_only(
+    url: str,
+    max_bytes: int,
+    timeout: float = HTTP_TIMEOUT_SECONDS,
+    *,
+    allowed_hosts: Optional[frozenset] = None,
+    forbid_query_or_fragment: bool = False,
+    per_socket_timeout: float = HTTP_PER_SOCKET_TIMEOUT_SECONDS,
+    deadline: Optional[float] = None,
+) -> bytes:
+    """Fetch HTTPS bytes bounded by max_bytes, per-hop origin policy, and monotonic deadline."""
+    _validate_https_url(
+        url,
+        allowed_hosts=allowed_hosts,
+        forbid_query_or_fragment=forbid_query_or_fragment,
+    )
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + max(0.1, timeout))
+    remaining = eff_deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("HTTP request deadline exceeded")
+    sock_timeout = max(0.1, min(per_socket_timeout, remaining))
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "token-usage-plugin-updater"},
+    )
+    opener = urllib.request.build_opener(
+        _HttpsOnlyRedirectHandler(
+            MAX_REDIRECT_HOPS,
+            allowed_hosts=allowed_hosts,
+            forbid_query_or_fragment=forbid_query_or_fragment,
+            deadline=eff_deadline,
+        )
+    )
+    with opener.open(req, timeout=sock_timeout) as resp:  # noqa: S310
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            if time.monotonic() >= eff_deadline:
+                raise TimeoutError("HTTP request deadline exceeded")
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Response from {url} exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def release_envelope_url(repo: str) -> str:
+    return f"https://github.com/{repo}/releases/latest/download/token-usage-release.json"
+
+
+def release_asset_url(repo: str, filename: str, *, version: Optional[str] = None) -> str:
+    if not version:
+        raise ValueError("release version is required to construct a deterministic release asset URL")
+    return f"https://github.com/{repo}/releases/download/v{version}/{filename}"
+
+
+def _stage_helper_workspace(work_dir: Path, scripts_dir: Optional[Path] = None) -> Path:
+    """Copy self_update and trusted verifier modules into a private workspace.
+
+    Running ``python -I`` from this private copy keeps verification isolated
+    from the plugin directory being replaced (even after uninstall deletes it).
+    """
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    src_dir = Path(scripts_dir) if scripts_dir is not None else Path(__file__).resolve().parent
+    helper = work_dir / "self_update_helper.py"
+    shutil.copy2(src_dir / "self_update.py" if (src_dir / "self_update.py").is_file() else Path(__file__).resolve(), helper)
+
+    required_modules = ("release_manifest.py", "signature_verify.py", "trust_state.py")
+    for name in required_modules:
+        src = src_dir / name
+        if not src.is_file():
+            raise UpdateError(f"Trusted verification module is missing: {src}")
+        shutil.copy2(src, work_dir / name)
+
+    vendor_src = src_dir / "_vendor"
+    vendor_dst = work_dir / "_vendor"
+    vendor_dst.mkdir(parents=True, exist_ok=True)
+    for vname in ("ed25519.py", "mldsa.py"):
+        src = vendor_src / vname
+        if not src.is_file():
+            raise UpdateError(f"Trusted vendored verifier is missing: {src}")
+        shutil.copy2(src, vendor_dst / vname)
+
+    return helper
+
+
+def _load_local_module(module_name: str, base_dir: Optional[Path] = None) -> Any:
+    """Load a trusted sibling module by absolute path (safe under python -I)."""
+    root = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parent
+    path = (root / f"{module_name}.py").resolve()
+    if not path.is_file():
+        raise UpdateError(f"Trusted module {module_name!r} is missing at {path}")
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        ex_file = getattr(existing, "__file__", None)
+        if isinstance(ex_file, str):
+            try:
+                if Path(ex_file).resolve() == path:
+                    return existing
+            except OSError:
+                pass
+    spec = importlib.util.spec_from_file_location(module_name, str(path))
+    if spec is None or spec.loader is None:
+        raise UpdateError(f"Could not load trusted module {module_name!r} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def manifest_url(repo: str, ref: str, manifest: str) -> str:
@@ -938,6 +1148,7 @@ def start_update(
         cmd = [
             sys.executable or "python3",
             "-I",
+            "-B",
             str(helper),
             "--run-helper",
             "--host", host,
@@ -1063,6 +1274,93 @@ def _is_loopback_address(address: str) -> bool:
     )
 
 
+def safe_extract_zip(
+    archive: bytes,
+    dest: Path,
+    *,
+    max_bytes: int = MAX_EXTRACTED_BYTES,
+    max_files: int = MAX_EXTRACTED_FILES,
+) -> Path:
+    """Extract a verified .zip archive safely with streaming byte-bounded reads.
+
+    Counts actual decompressed bytes rather than trusting ZipInfo.file_size,
+    restores normalized 0644/0755 POSIX modes, and rejects symlinks, special
+    file types/bits, path traversal, and duplicate or NFC case-folded
+    colliding paths.
+    """
+    dest = Path(dest).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    tops = set()
+    seen_paths: Dict[str, str] = {}
+    total_bytes = 0
+
+    try:
+        zf_ctx = zipfile.ZipFile(io.BytesIO(archive), "r")
+    except zipfile.BadZipFile as exc:
+        raise UpdateError(f"Archive is not a valid ZIP file: {exc}") from None
+
+    with zf_ctx as zf:
+        infos = zf.infolist()
+        if len(infos) > max_files:
+            raise UpdateError(f"Archive has more than {max_files} entries")
+        for info in infos:
+            name = info.filename
+            if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+                raise UpdateError(f"Refusing unsafe path in archive: {name!r}")
+            norm_rel = name.rstrip("/")
+            if not norm_rel:
+                raise UpdateError(f"Refusing empty path in archive: {name!r}")
+            parts = norm_rel.split("/")
+            if any(p in ("", ".", "..") or ":" in p for p in parts):
+                raise UpdateError(f"Refusing unsafe path in archive: {name!r}")
+
+            folded = unicodedata.normalize("NFC", norm_rel).casefold()
+            if folded in seen_paths:
+                raise UpdateError(
+                    f"Refusing duplicate or case-colliding path in archive: {seen_paths[folded]!r} vs {norm_rel!r}"
+                )
+            seen_paths[folded] = norm_rel
+            tops.add(parts[0])
+
+            unix_mode = (info.external_attr >> 16) & 0xFFFF
+            file_type = stat.S_IFMT(unix_mode)
+            if file_type == stat.S_IFLNK:
+                raise UpdateError(f"Refusing symlink in archive: {name!r}")
+            if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                raise UpdateError(f"Refusing special file in archive: {name!r}")
+            if (unix_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)) != 0:
+                raise UpdateError(f"Refusing special permission bits in archive: {name!r}")
+
+            target = (dest / norm_rel).resolve()
+            if dest != target and dest not in target.parents:
+                raise UpdateError(f"Refusing path outside destination: {name!r}")
+
+            if info.is_dir() or file_type == stat.S_IFDIR:
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with zf.open(info, "r") as src, open(target, "wb") as out:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > max_bytes:
+                            raise UpdateError(f"Archive expands to more than {max_bytes} bytes")
+                        out.write(chunk)
+            except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError) as exc:
+                raise UpdateError(f"Damaged or unsupported ZIP entry {name!r}: {exc}") from None
+
+            is_exec = bool(unix_mode & 0o111)
+            os.chmod(target, 0o755 if is_exec else 0o644)
+
+    if len(tops) != 1:
+        raise UpdateError(f"Expected one top-level directory in archive, found {sorted(tops)}")
+    return dest / tops.pop()
+
+
 def safe_extract(archive: bytes, dest: Path) -> Path:
     """Extract a GitHub tarball safely; return its single top-level directory.
 
@@ -1161,6 +1459,98 @@ class _Helper:
                 f"{(proc.stderr or proc.stdout).strip()[:400]}"
             )
         return proc
+
+    def verify_and_stage_release(
+        self,
+        *,
+        trusted_keys: Any,
+        trust_path: Path,
+        expected_manifest_sha256: Optional[str] = None,
+        installed_version: Optional[str] = None,
+        expected_channel: str = "stable",
+    ) -> Tuple[Any, Path]:
+        """Verify envelope signatures, transitions, rollback state, and .zip archive.
+
+        Loads trusted verification modules from this helper's own private work
+        directory, never from candidate code.
+        """
+        helper_dir = Path(__file__).resolve().parent
+        # Ensure trust_state._load_self_update() reuses this isolated entry module
+        # rather than re-importing self_update from disk under python -I.
+        sys.modules.setdefault("self_update", sys.modules[__name__])
+        rm = _load_local_module("release_manifest", helper_dir)
+        ts = _load_local_module("trust_state", helper_dir)
+        vendor_dir = helper_dir / "_vendor"
+
+        self.stage("verifying", f"Fetching and verifying signed release from {self.args.repo}...")
+        try:
+            existing_rec = ts.read_trust_record(trust_path, host=self.args.host, channel=expected_channel)
+            start_keys, known_td = ts.resolve_starting_keys(trusted_keys, existing_rec)
+        except ts.TrustStateError as exc:
+            raise UpdateError(str(exc)) from None
+
+        env_url = release_envelope_url(self.args.repo)
+        env_bytes = self.fetch(env_url, rm.MAX_ENVELOPE_BYTES)
+        try:
+            verified = rm.verify_release_envelope(
+                env_bytes,
+                host=self.args.host,
+                trusted_keys=start_keys,
+                expected_channel=expected_channel,
+                known_transition_digests=known_td,
+                vendor_dir=vendor_dir,
+            )
+        except Exception as exc:
+            raise UpdateError(f"Release verification failed: {exc}") from None
+
+        # Observe authenticated newer metadata BEFORE checking approval digest
+        # so an approval mismatch still advances monotonic trust state before
+        # halting for fresh user approval (and before downloading any ZIP).
+        try:
+            outcome = ts.observe_verified_release(
+                trust_path,
+                verified,
+                installed_version=installed_version,
+            )
+        except (ts.TrustStateError, UpdateLockBusyError) as exc:
+            raise UpdateError(str(exc)) from None
+
+        if expected_manifest_sha256 and verified.manifest_sha256 != expected_manifest_sha256:
+            raise UpdateError(
+                "The published release changed after approval "
+                f"(expected manifest {expected_manifest_sha256[:12]}, got {verified.manifest_sha256[:12]}). "
+                "Check for updates again to review and approve the new release."
+            )
+
+        if installed_version is not None and not outcome.should_install:
+            raise UpdateError(
+                f"Verified release version {verified.host_entry.version!r} is not newer than "
+                f"installed version {installed_version!r}."
+            )
+
+        entry = verified.host_entry
+        self.stage("downloading", f"Downloading verified archive {entry.archive_filename}...")
+        asset_url = release_asset_url(self.args.repo, entry.archive_filename, version=entry.version)
+        archive_bytes = self.fetch(asset_url, MAX_ARCHIVE_BYTES)
+        if len(archive_bytes) != entry.archive_size:
+            raise UpdateError(
+                f"Archive {entry.archive_filename} size mismatch: expected {entry.archive_size} bytes, got {len(archive_bytes)}"
+            )
+        actual_sha = hashlib.sha256(archive_bytes).hexdigest()
+        if actual_sha != entry.archive_sha256:
+            raise UpdateError(
+                f"Archive {entry.archive_filename} SHA-256 mismatch: expected {entry.archive_sha256}, got {actual_sha}"
+            )
+
+        staged_root = safe_extract_zip(archive_bytes, Path(self.args.work_dir) / "new")
+        staged_manifest = read_local_manifest(self.args.host, staged_root)
+        if staged_manifest.get("name") != PLUGIN_NAME:
+            raise UpdateError(f"Staged plugin is named {staged_manifest.get('name')!r}, not {PLUGIN_NAME!r}")
+        if staged_manifest.get("version") != entry.version:
+            raise UpdateError(
+                f"Staged plugin version {staged_manifest.get('version')!r} does not match signed manifest version {entry.version!r}"
+            )
+        return verified, staged_root
 
     # -- agy ---------------------------------------------------------------
 
@@ -1279,13 +1669,20 @@ class _Helper:
         except (UpdateError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError, urllib.error.URLError, http.client.HTTPException) as exc:
             self.finish("failed", str(exc))
             return 1
+        except Exception:
+            traceback.print_exc()
+            self.finish("failed", "Update failed due to an unexpected internal error. Check the update log for details.")
+            return 1
         finally:
             helper = Path(__file__).resolve()
             if helper.name == "self_update_helper.py":
-                try:
-                    helper.unlink()
-                except OSError:
-                    pass
+                for fname in ("self_update_helper.py", "release_manifest.py", "signature_verify.py", "trust_state.py"):
+                    try:
+                        (helper.parent / fname).unlink()
+                    except OSError:
+                        pass
+                shutil.rmtree(helper.parent / "_vendor", ignore_errors=True)
+                shutil.rmtree(helper.parent / "__pycache__", ignore_errors=True)
             work = Path(self.args.work_dir)
             shutil.rmtree(work / "new", ignore_errors=True)
             try:
@@ -1308,6 +1705,7 @@ def _parse_helper_args(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--work-dir", required=True)
     p.add_argument("--status-file", required=True)
     p.add_argument("--cli-cwd", default="")
+    p.add_argument("--expected-manifest-sha256", default="")
     return p.parse_args(list(argv))
 
 
@@ -1317,4 +1715,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    # Register this isolated entry script under "self_update" so sibling
+    # modules (e.g. trust_state._load_self_update) reuse it cleanly under -I.
+    sys.modules["self_update"] = sys.modules[__name__]
     sys.exit(main())

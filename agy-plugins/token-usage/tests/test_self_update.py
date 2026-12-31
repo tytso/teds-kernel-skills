@@ -880,9 +880,9 @@ class TestStartUpdate(SelfUpdateTestBase):
         result = self_update.start_update(HOST, self.root, env=self.env, runner=FakeRunner(self.listed), popen=popen)
         self.assertTrue(result["started"], result)
         cmd = launched[0]["cmd"]
-        self.assertIn("-I", cmd)
-        self.assertTrue(cmd[2].endswith("self_update_helper.py"))
-        self.assertTrue(Path(cmd[2]).is_file())
+        self.assertEqual(cmd[1:3], ["-I", "-B"])
+        self.assertTrue(cmd[3].endswith("self_update_helper.py"))
+        self.assertTrue(Path(cmd[3]).is_file())
         self.assertIn("--run-helper", cmd)
         # Only Claude Code needs the MCP server's working directory; agy's is
         # the plugin root, which the update deletes.
@@ -1262,6 +1262,352 @@ class TestHostLocalInstallFixtures(unittest.TestCase):
         self.assertEqual(agy_runner.running_root, agy_root)
         listed_after = json.loads(agy_runner(["agy", "plugin", "list", "--json"]).stdout)
         self.assertEqual(listed_after[0]["path"], str(agy_root))
+
+
+class TestVerifiedHelperAndZipSafety(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+
+    def _make_zip(self, entries: List[tuple]) -> bytes:
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in entries:
+                arcname, data, unix_mode = item
+                zi = zipfile.ZipInfo(arcname)
+                zi.create_system = 3
+                zi.external_attr = unix_mode << 16
+                zf.writestr(zi, data)
+        return buf.getvalue()
+
+    def test_https_only_redirect_handler_blocks_http_downgrade_and_caps_hops(self) -> None:
+        handler = self_update._HttpsOnlyRedirectHandler(max_hops=2)
+        req = urllib.request.Request("https://github.com/tytso/agy-token-usage/releases/latest")
+        with self.assertRaisesRegex(urllib.error.URLError, "non-HTTPS"):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://evil.example/asset.zip")
+
+        handler2 = self_update._HttpsOnlyRedirectHandler(max_hops=1)
+        r1 = handler2.redirect_request(req, None, 302, "Found", {}, "https://objects.githubusercontent.com/a")
+        self.assertIsNotNone(r1)
+        with self.assertRaisesRegex(urllib.error.URLError, "Too many redirects"):
+            handler2.redirect_request(req, None, 302, "Found", {}, "https://objects.githubusercontent.com/b")
+
+        with self.assertRaisesRegex(ValueError, "non-HTTPS"):
+            self_update._fetch_https_only("http://github.com/x", 1024)
+
+    def test_stage_helper_workspace_survives_deleted_original_and_rejects_missing_module(self) -> None:
+        # Copy scripts dir to a disposable location, stage helper workspace, delete original,
+        # and run python -I verifying modules load strictly from the private workspace.
+        orig = self.base / "orig_scripts"
+        shutil.copytree(SCRIPTS_DIR, orig)
+        work = self.base / "work"
+        work.mkdir()
+        helper = self_update._stage_helper_workspace(work, scripts_dir=orig)
+        shutil.rmtree(orig)
+
+        code = (
+            "import importlib.util, sys; "
+            f"spec = importlib.util.spec_from_file_location('h', {str(helper)!r}); "
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+            "rm = mod._load_local_module('release_manifest'); "
+            "ts = mod._load_local_module('trust_state'); "
+            "sv = mod._load_local_module('signature_verify'); "
+            "ok, err = sv.check_verifiers_available(); assert ok, err; print('ISOLATED_OK')"
+        )
+        proc = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertEqual(proc.stdout.strip(), "ISOLATED_OK")
+
+        # Absent module fails cleanly
+        incomplete = self.base / "incomplete"
+        incomplete.mkdir()
+        (incomplete / "self_update.py").write_text("# stub\n", encoding="utf-8")
+        with self.assertRaisesRegex(self_update.UpdateError, "missing"):
+            self_update._stage_helper_workspace(self.base / "w2", scripts_dir=incomplete)
+
+    def test_safe_extract_zip_rejects_bombs_symlinks_collisions_and_restores_exec_bit(self) -> None:
+        import stat as stat_mod
+
+        good_zip = self._make_zip(
+            [
+                ("top/plugin.json", b'{"name":"token-usage","version":"1.7.0"}', 0o100644),
+                ("top/scripts/run.sh", b"#!/bin/sh\n", 0o100755),
+            ]
+        )
+        out = self_update.safe_extract_zip(good_zip, self.base / "good")
+        self.assertTrue((out / "plugin.json").is_file())
+        if hasattr(os, "getuid"):
+            self.assertEqual(stat_mod.S_IMODE((out / "scripts" / "run.sh").stat().st_mode), 0o755)
+            self.assertEqual(stat_mod.S_IMODE((out / "plugin.json").stat().st_mode), 0o644)
+
+        # Case-colliding paths (plugin.json vs PLUGIN.JSON)
+        colliding = self._make_zip(
+            [
+                ("top/plugin.json", b"{}", 0o100644),
+                ("top/PLUGIN.JSON", b"{}", 0o100644),
+            ]
+        )
+        with self.assertRaisesRegex(self_update.UpdateError, "case-colliding"):
+            self_update.safe_extract_zip(colliding, self.base / "col")
+
+        # Unix symlink entry
+        symlink_zip = self._make_zip([("top/link", b"/etc/passwd", 0o120777)])
+        with self.assertRaisesRegex(self_update.UpdateError, "symlink"):
+            self_update.safe_extract_zip(symlink_zip, self.base / "sym")
+
+        # Special permission bit (setuid)
+        setuid_zip = self._make_zip([("top/a", b"x", 0o104755)])
+        with self.assertRaisesRegex(self_update.UpdateError, "special permission"):
+            self_update.safe_extract_zip(setuid_zip, self.base / "suid")
+
+        # Lied-about ZipInfo file_size bomb: compress 200 KiB of zeros, enforce max_bytes=4096
+        bomb_zip = self._make_zip([("top/bomb.bin", b"\x00" * (200 * 1024), 0o100644)])
+        with self.assertRaisesRegex(self_update.UpdateError, "expands to more than"):
+            self_update.safe_extract_zip(bomb_zip, self.base / "bomb", max_bytes=4096)
+
+    def test_helper_verify_and_stage_release_checks_digest_binding_and_variant(self) -> None:
+        import hashlib
+        import release_manifest as rm
+
+        good_zip = self._make_zip(
+            [
+                ("agy-token-usage-1.7.0/plugin.json", b'{"name":"token-usage","version":"1.7.0"}', 0o100644),
+            ]
+        )
+        wrong_variant_zip = self._make_zip(
+            [
+                ("claude-token-usage-1.7.0/.claude-plugin/plugin.json", b'{"name":"token-usage","version":"1.7.0"}', 0o100644),
+            ]
+        )
+        keys = rm.TrustedKeys(1, 1, b"\x11" * 32, b"\x22" * 1952)
+
+        def make_verified(zip_bytes: bytes, ver: str = "1.7.0", m_sha: str = "a" * 64):
+            entry = rm.HostReleaseEntry(
+                host="agy",
+                tree_sha="1" * 40,
+                version=ver,
+                archive_filename="agy-token-usage-1.7.0.zip",
+                archive_size=len(zip_bytes),
+                archive_sha256=hashlib.sha256(zip_bytes).hexdigest(),
+            )
+            return rm.VerifiedRelease(
+                product="token-usage",
+                channel="stable",
+                bootstrap_generation=1,
+                key_epoch=1,
+                release_sequence=42,
+                source_commit="c" * 40,
+                manifest_bytes=b"{}",
+                manifest_sha256=m_sha,
+                hosts={"agy": entry, "claude": entry, "codex": entry},
+                host_entry=entry,
+                active_keys=keys,
+            )
+
+        work = self.base / "hwork"
+        work.mkdir()
+        spath = self.base / "status.json"
+        spath.write_text("{}")
+        trust_path = self.base / "state" / "release-trust.json"
+        args = self_update._parse_helper_args(
+            [
+                "--run-helper",
+                "--host", "agy",
+                "--plugin-root", str(self.base / "root"),
+                "--cli", "/fake/agy",
+                "--repo", "tytso/agy-token-usage",
+                "--work-dir", str(work),
+                "--status-file", str(spath),
+                "--expected-manifest-sha256", "a" * 64,
+            ]
+        )
+        self.assertEqual(args.expected_manifest_sha256, "a" * 64)
+
+        def fetcher_for(archive_data: bytes):
+            def _f(url: str, max_bytes: int) -> bytes:
+                if url.endswith("token-usage-release.json"):
+                    return b"{}"
+                return archive_data
+            return _f
+
+        # 1. Expected manifest digest mismatch advances trust, then stops BEFORE archive fetch
+        fetched_urls: List[str] = []
+
+        def tracking_fetcher(archive_data: bytes):
+            def _f(url: str, max_bytes: int) -> bytes:
+                fetched_urls.append(url)
+                if url.endswith("token-usage-release.json"):
+                    return b"{}"
+                return archive_data
+            return _f
+
+        mismatch_trust = self.base / "mismatch_state" / "release-trust.json"
+        helper = self_update._Helper(args, fetch=tracking_fetcher(good_zip))
+        with mock.patch.object(rm, "verify_release_envelope", return_value=make_verified(good_zip, m_sha="f" * 64)):
+            with self.assertRaisesRegex(self_update.UpdateError, "changed after approval"):
+                helper.verify_and_stage_release(
+                    trusted_keys=keys,
+                    trust_path=mismatch_trust,
+                    expected_manifest_sha256="a" * 64,
+                    installed_version="1.6.1",
+                )
+        # Trust advanced to f*64 even though archive was never fetched
+        import trust_state as ts
+        rec_mm = ts.read_trust_record(mismatch_trust, host="agy")
+        self.assertIsNotNone(rec_mm)
+        self.assertEqual(rec_mm.manifest_sha256, "f" * 64)  # type: ignore[union-attr]
+        self.assertEqual(len(fetched_urls), 1)
+        self.assertTrue(fetched_urls[0].endswith("/releases/latest/download/token-usage-release.json"))
+
+        # 2. Archive SHA-256 mismatch stops before extraction and uses deterministic v{ver} URL
+        fetched_urls.clear()
+        with mock.patch.object(rm, "verify_release_envelope", return_value=make_verified(good_zip)):
+            helper_bad = self_update._Helper(args, fetch=tracking_fetcher(good_zip[:-1] + bytes([good_zip[-1] ^ 1])))
+            with self.assertRaisesRegex(self_update.UpdateError, "SHA-256 mismatch"):
+                helper_bad.verify_and_stage_release(
+                    trusted_keys=keys,
+                    trust_path=trust_path,
+                    expected_manifest_sha256="a" * 64,
+                    installed_version="1.6.1",
+                )
+        self.assertEqual(
+            fetched_urls[1],
+            "https://github.com/tytso/agy-token-usage/releases/download/v1.7.0/agy-token-usage-1.7.0.zip",
+        )
+
+        # 3. Wrong variant archive (missing agy plugin.json) rejected
+        with mock.patch.object(rm, "verify_release_envelope", return_value=make_verified(wrong_variant_zip)):
+            helper_wv = self_update._Helper(args, fetch=fetcher_for(wrong_variant_zip))
+            with self.assertRaises((self_update.UpdateError, OSError)):
+                helper_wv.verify_and_stage_release(
+                    trusted_keys=keys,
+                    trust_path=trust_path,
+                    expected_manifest_sha256="a" * 64,
+                    installed_version="1.6.1",
+                )
+
+        # 4. Valid verified release succeeds and stages plugin.json
+        with mock.patch.object(rm, "verify_release_envelope", return_value=make_verified(good_zip)):
+            helper_ok = self_update._Helper(args, fetch=fetcher_for(good_zip))
+            verified, staged = helper_ok.verify_and_stage_release(
+                trusted_keys=keys,
+                trust_path=trust_path,
+                expected_manifest_sha256="a" * 64,
+                installed_version="1.6.1",
+            )
+            self.assertEqual(verified.host_entry.version, "1.7.0")
+            self.assertTrue((staged / "plugin.json").is_file())
+
+    def test_origin_allowlist_unsupported_zip_and_helper_crash_cleanup(self) -> None:
+        # Cross-origin disallowed redirect blocked
+        handler = self_update._HttpsOnlyRedirectHandler(
+            max_hops=3, allowed_hosts=self_update.GITHUB_ALLOWED_ASSET_HOSTS
+        )
+        req = urllib.request.Request(
+            "https://github.com/tytso/agy-token-usage/releases/latest/download/token-usage-release.json",
+            headers={"Authorization": "Bearer secret", "Cookie": "sid=1"},
+        )
+        with self.assertRaisesRegex(urllib.error.URLError, "disallowed host"):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/asset.zip")
+        redir = handler.redirect_request(
+            req, None, 302, "Found", {}, "https://objects.githubusercontent.com/asset.zip"
+        )
+        assert redir is not None
+        self.assertIsNone(redir.get_header("Authorization"))
+        self.assertIsNone(redir.get_header("Cookie"))
+
+        # thunk.org forbids query string and fragment
+        with self.assertRaisesRegex(ValueError, "query string or fragment"):
+            self_update._fetch_https_only(
+                "https://thunk.org/token-usage/token-usage-release.json?cachebust=1",
+                1024,
+                allowed_hosts=self_update.THUNK_ALLOWED_HOSTS,
+                forbid_query_or_fragment=True,
+            )
+
+        # Deterministic versioned asset URL refuses missing version
+        with self.assertRaises(ValueError):
+            self_update.release_asset_url("tytso/agy-token-usage", "agy-token-usage-1.7.0.zip")
+
+        # Unsupported/RuntimeError ZIP entry yields UpdateError
+        import zipfile
+
+        good_zip = self._make_zip([("top/plugin.json", b"{}", 0o100644)])
+        with mock.patch.object(zipfile.ZipFile, "open", side_effect=NotImplementedError("unsupported method")):
+            with self.assertRaisesRegex(self_update.UpdateError, "unsupported ZIP entry"):
+                self_update.safe_extract_zip(good_zip, self.base / "unsup")
+
+        # Unexpected exception in _Helper.run() writes safe terminal failed status & keeps backup/
+        work = self.base / "crash_work"
+        work.mkdir()
+        backup = work / "backup"
+        backup.mkdir()
+        (backup / "keep.txt").write_text("safe", encoding="utf-8")
+        (work / "new").mkdir()
+        spath = self.base / "crash_status.json"
+        spath.write_text("{}")
+        args = self_update._parse_helper_args(
+            [
+                "--run-helper", "--host", "agy",
+                "--plugin-root", str(self.base / "root"),
+                "--cli", "/fake/agy",
+                "--repo", "tytso/agy-token-usage",
+                "--work-dir", str(work),
+                "--status-file", str(spath),
+            ]
+        )
+        helper = self_update._Helper(args)
+        with mock.patch.object(helper, "run_agy", side_effect=KeyError("internal-boom")):
+            rc = helper.run()
+        self.assertEqual(rc, 1)
+        st = json.loads(spath.read_text(encoding="utf-8"))
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("unexpected internal error", st["message"])
+        self.assertFalse((work / "new").exists())
+        self.assertTrue((backup / "keep.txt").is_file())
+
+    def test_isolated_subprocess_self_update_helper_registers_module_after_orig_deleted(self) -> None:
+        # Stage a private helper workspace, delete the original scripts directory,
+        # and run a fresh `python -I -B` subprocess that loads self_update_helper.py
+        # as __main__ (registered as sys.modules["self_update"]) and exercises
+        # trust_state._load_self_update() -> observe_verified_release().
+        orig = self.base / "orig_scripts_main"
+        shutil.copytree(SCRIPTS_DIR, orig)
+        work = self.base / "work_main"
+        work.mkdir()
+        helper = self_update._stage_helper_workspace(work, scripts_dir=orig)
+        shutil.rmtree(orig)
+        trust_path = self.base / "sub_state" / "release-trust.json"
+
+        code = "\n".join([
+            "import importlib.util, sys",
+            "from pathlib import Path",
+            f"spec = importlib.util.spec_from_file_location('self_update_helper', {str(helper)!r})",
+            "mod = importlib.util.module_from_spec(spec)",
+            "sys.modules['self_update'] = mod",
+            "spec.loader.exec_module(mod)",
+            "ts = mod._load_local_module('trust_state')",
+            "rm = mod._load_local_module('release_manifest')",
+            "assert ts._load_self_update() is mod",
+            "keys = rm.TrustedKeys(1, 1, b'\\x11'*32, b'\\x22'*1952)",
+            "h = {x: rm.HostReleaseEntry(x, 'a'*40, '1.7.0', f'{x}-1.7.0.zip', 10, 'b'*64) for x in rm.KNOWN_HOSTS}",
+            "rel = rm.VerifiedRelease('token-usage', 'stable', 1, 1, 1, 'c'*40, b'm', 'd'*64, h, h['agy'], keys)",
+            f"out = ts.observe_verified_release(Path({str(trust_path)!r}), rel, installed_version='1.6.1')",
+            "assert out.advanced and out.should_install",
+            "print('DETACHED_MAIN_OK')",
+        ])
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertEqual(proc.stdout.strip(), "DETACHED_MAIN_OK")
+        self.assertFalse((work / "__pycache__").exists())
 
 
 class TestSharedModule(unittest.TestCase):
