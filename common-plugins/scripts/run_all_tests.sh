@@ -73,7 +73,7 @@ fi
 cd "$root" || exit 1
 
 variants="agy-plugins/token-usage claude-plugins/token-usage codex-plugins/token-usage"
-shared_files="scripts/self_update.py scripts/signature_verify.py scripts/_vendor/ed25519.py scripts/_vendor/mldsa.py scripts/_vendor/VENDORED.md scripts/cost_attribution.py scripts/unified_rollup.py tests/test_self_update.py tests/test_signature_verify.py tests/test_cost_attribution.py tests/test_unified_rollup.py"
+shared_files="scripts/self_update.py scripts/release_manifest.py scripts/signature_verify.py scripts/_vendor/ed25519.py scripts/_vendor/mldsa.py scripts/_vendor/VENDORED.md scripts/cost_attribution.py scripts/unified_rollup.py tests/test_release_manifest.py tests/test_self_update.py tests/test_signature_verify.py tests/test_cost_attribution.py tests/test_unified_rollup.py"
 
 logdir=$(mktemp -d "${TMPDIR:-/tmp}/run-all-tests.XXXXXX")
 trap 'rm -rf "$logdir"' EXIT
