@@ -11,10 +11,10 @@ sharper, and avoid hitting your 5-hour or weekly usage limits.
 Even if you aren't hitting your usage limits today, many LLM providers
 are very likely subsidizing their subscriptions, and those limits may
 shrink when investors demand a profit.  If your employer provides AI
-tools, it is almost certainly paying per token.  And if you run a local
-LLM on your own hardware, it will tend to be slower than a cloud-hosted
-one, so every wasted token costs you time.  In all of these cases, it
-pays to use LLMs efficiently.  (As a bonus, it's more environmentally
+tools, it may be paying per token.  And if you run a local LLM on your
+own hardware, it will tend to be slower than a cloud-hosted one, so
+every wasted token costs you time.  In all of these cases, it pays to
+use LLMs efficiently.  (As a bonus, it's more environmentally
 friendly as well!)
 
 
@@ -73,15 +73,14 @@ don't have to rediscover them from scratch.
 
 For example, at the end of a conversation you can ask:
 
-> Summarize our coding conventions, documentation preferences, test commands,
-> and key architectural constraints into concise notes I can keep in `CLAUDE.md` (and
-> linked reference files).
-
-(Running `/init` in a new repository produces a good first draft.)
+> Write concise notes for `CLAUDE.md` on the non-obvious things you needed to
+> know: build and test commands, conventions that differ from the usual
+> defaults, and constraints that aren't apparent from the code. Leave out
+> anything you could learn by reading the repository.
 
 Good places to store this knowledge in Claude Code:
 - **Repository-level instructions**: `CLAUDE.md` at your project root for
-  team-shared conventions, build/test commands, and architecture pointers
+  team-shared conventions, build/test commands, and non-obvious constraints
   (checked in), or `CLAUDE.local.md` for notes about the project that are just
   for you.
 - **Personal global instructions**: `~/.claude/CLAUDE.md` for your personal
@@ -96,8 +95,14 @@ Good places to store this knowledge in Claude Code:
 - **Persist lessons as you go**: After correcting Claude or solving a tricky
   setup, ask it to remember the fix (for example, *"remember that the
   integration tests need `make db-up` first"*). Claude Code saves it to its
-  memory or your `CLAUDE.md` so future conversations start out knowing it; run
-  `/memory` to review and edit what has been saved.
+  auto memory for this project, so future conversations can use it.  To share
+  it with your team, say *"add this to `CLAUDE.md`"* instead.  Run `/memory` to
+  review and edit both.
+
+If you use multiple coding harnesses, you may wish to use `AGENTS.md`
+instead of `CLAUDE.md`.  If the repository only contains `AGENTS.md`
+then all of the major code harnesses will read it.  Claude Code will not
+read the `AGENTS.md` file if `CLAUDE.md` exists.
 
 ## 3. Choose When to Compact (`/compact`)
 
@@ -182,9 +187,10 @@ subsequent model call.
 Fixing a wrong implementation can easily cost twice as much as getting it right the first
 time.
 
-- For non-trivial features or refactors, switch to **plan mode** (press
-  **Shift+Tab** until it says plan mode, or ask for a brief step-by-step plan)
-  and confirm the approach before Claude starts editing files.
+- For non-trivial features or refactors, run `/plan` (or ask for a brief
+  step-by-step plan) and confirm the approach before Claude starts editing
+  files.  If `/plan` opens a sidebar, Claude can still edit files while it
+  plans; start with `claude --permission-mode plan` to prevent that.
 - For especially complex plans, ask Claude to write the plan to a file.
   Then ask another LLM, perhaps from another provider (for example,
   Gemini 4 Neon or GPT-6.3 Astra), to review it for gaps or problems, and revise
@@ -209,10 +215,11 @@ agent might be more efficient.
 
 An example of a good use of subagents would be delegating broad,
 read-only codebase exploration to one or more research subagents
-(such as Claude Code's built-in **Explore** agent, which can run on a
-cheaper model).  This keeps all the intermediate search results and file
-reads in the context of the subagent(s) and only returns a concise
-summary to your main thread.
+(such as Claude Code's built-in **Explore** agent).  This keeps all the
+intermediate search results and file reads in the context of the
+subagent(s) and only returns a concise summary to your main thread.
+Explore normally uses your conversation's model; to run it on a cheaper
+one, define your own `Explore` subagent with `model: haiku`.
 
 ## 9. Trim Unused Plugins, Skills, and MCP Servers
 
@@ -276,23 +283,24 @@ more efficiently:
 
 ---
 
-## For Further Reading
+## For Further Reading/Viewing
 
 ### Articles and Guides
 
 - Dex Horthy. [No Vibes Allowed: Solving Hard Problems in Complex Codebases](https://www.youtube.com/watch?v=rmvDxxNubIg). AI Engineer Code Summit (video), December 2, 2025.
 - Sebastian Nilsson. [Optimizing Token Usage for AI Coding Agents in 2026](https://sebnilsson.com/blog/optimizing-token-usage-for-ai-coding-agents-in-2026). September 9, 2026.
 - Stevo Perisic. [Using AI Coding Tools More Efficiently: Practical Ways to Reduce Token Costs and Expand Engineering Capability](https://www.linkedin.com/pulse/using-ai-coding-tools-more-efficiently-practical-ways-stevo-perisic-bv6fe/). June 2, 2026.
+- Philipp Schmid. [Writing a Good AGENTS.md](https://www.philschmid.de/writing-good-agents). February 24, 2026.
 - Prasad MK. [The Swarm Tax: What Multi-Agent Handoffs and Retry Loops Actually Cost You](https://blog.stackademic.com/the-swarm-tax-what-multi-agent-handoffs-and-retry-loops-actually-cost-you-9519894b7df4). August 12, 2026.
 - Subash Palvel. [Agent Handoff and Swarm Architecture: Why Multi-Agent Loops Burn 4x Tokens in Production](https://subashpalvel.medium.com/agent-handoff-and-swarm-architecture-why-multi-agent-loops-burn-4x-tokens-in-production-49700200ca4d). December 2026.
 - Bala Priya C. [The Complete Guide to Multi-Agent Design Patterns](https://machinelearningmastery.com/the-complete-guide-to-multi-agent-design-patterns/). December 22, 2026.
 
 ### Research Papers
 
-- Longju Bai, Zhemin Huang, Huimin Zeng, Xingyao Wang, Jiao Sun, Kai-Wei Chang, Rada Mihalcea, Erik Brynjolfsson, Alex Pentland, and Jiaxin Pei. [How Do AI Agents Spend Your Money? Analyzing and Predicting Token Consumption in Agentic Coding Tasks](https://arxiv.org/abs/2604.22750). April 24, 2026.
 - Kelly Hong, Anton Troynikov, and Jeff Huber. [Context Rot: How Increasing Input Tokens Impacts LLM Performance](https://research.trychroma.com/context-rot). Chroma Technical Report. July 14, 2025.
 - Stefano Rando, Luca Romani, Alessio Sampieri, Luca Franco, John Yang, Yuta Kyuragi, Fabio Galasso, and Tatsunori Hashimoto. [LongCodeBench: Evaluating Coding LLMs at 1M Context Windows](https://arxiv.org/abs/2505.07897). May 12, 2025.
-- Zerui Yang, Miaomiao Dong, Quan Xue, Chaorui Zhang, Xuanyu Zheng, Xiyuan Wang, Haolin Ruan, Xueyan Niu, Guangcheng Song, Weixi Zhang, Wei Han, and Bo Bai. [Context Has a Price: Adding and Removing Context for LLM Coding Agents under Prefix Caching](https://arxiv.org/abs/2611.22238). November 17, 2026.
 - Thibaud Gloaguen, Niels Mündler-Sasahara, Mark Niklas Müller, Veselin Raychev, and Martin Vechev. [Evaluating AGENTS.md: Are Repository-Level Context Files Helpful for Coding Agents?](https://arxiv.org/abs/2602.11988). February 12, 2026.
+- Zerui Yang, Miaomiao Dong, Quan Xue, Chaorui Zhang, Xuanyu Zheng, Xiyuan Wang, Haolin Ruan, Xueyan Niu, Guangcheng Song, Weixi Zhang, Wei Han, and Bo Bai. [Context Has a Price: Adding and Removing Context for LLM Coding Agents under Prefix Caching](https://arxiv.org/abs/2611.22238). November 17, 2026.
 - Hakan Torun and Ali Yılmaz. [Where the Tokens Go: Decision Models and Harness Optimizations in a Production Coding Agent](https://arxiv.org/abs/2612.11850). December 7, 2026.
 - Jongseok Park, Jiaxiang Yu, Eric Zhou, Tony Hong, Sunga Kim, Yusuf Afifi, Ian Wong, Ion Stoica, and Alvin Cheung. [System Optimizations for Cost-Efficient Agent Harnesses](https://arxiv.org/abs/2611.12122). November 9, 2026.
+- Longju Bai, Zhemin Huang, Huimin Zeng, Xingyao Wang, Jiao Sun, Kai-Wei Chang, Rada Mihalcea, Erik Brynjolfsson, Alex Pentland, and Jiaxin Pei. [How Do AI Agents Spend Your Money? Analyzing and Predicting Token Consumption in Agentic Coding Tasks](https://arxiv.org/abs/2604.22750). April 24, 2026.
