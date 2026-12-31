@@ -97,7 +97,11 @@ DEFAULT_REF = "main"
 # The cache lives in memory, so each harness start checks afresh, and the
 # panel's Check button (force=True) bypasses it.
 CHECK_CACHE_TTL_SECONDS = 24 * 60 * 60
+MANAGED_CACHE_TTL_SECONDS = 60
 HTTP_TIMEOUT_SECONDS = 15
+CHECK_HTTP_TIMEOUT_SECONDS = 6
+ARCHIVE_HTTP_TIMEOUT_SECONDS = 300
+ARCHIVE_PER_SOCKET_TIMEOUT_SECONDS = 15
 COMPARE_TIMEOUT_SECONDS = 6
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
@@ -149,6 +153,9 @@ HOSTS: Dict[str, Dict[str, Any]] = {
 }
 
 _check_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_managed_cache: Dict[str, Tuple[float, Tuple[bool, str, Dict[str, Any]]]] = {}
+_FG_SLOT_LOCK = threading.Lock()
+_fg_slot_busy = False
 
 Fetcher = Callable[[str, int], bytes]
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
@@ -157,6 +164,45 @@ Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
+
+
+def _run_in_foreground_slot(
+    fn: Callable[[], Any],
+    timeout: float,
+) -> Tuple[str, Any, Optional[BaseException]]:
+    """Run one foreground check fetch in a single bounded daemon slot.
+
+    Returns ``(status, value, error)`` where status is ``"ok"``, ``"error"``,
+    ``"timeout"``, or ``"busy"``. Never spawns unbounded threads if a prior
+    timed-out DNS or socket call is still draining.
+    """
+    global _fg_slot_busy
+    with _FG_SLOT_LOCK:
+        if _fg_slot_busy:
+            return "busy", None, None
+        _fg_slot_busy = True
+
+    done = threading.Event()
+    box: Dict[str, Any] = {}
+
+    def _runner() -> None:
+        global _fg_slot_busy
+        try:
+            box["value"] = fn()
+        except BaseException as exc:
+            box["error"] = exc
+        finally:
+            with _FG_SLOT_LOCK:
+                _fg_slot_busy = False
+            done.set()
+
+    t = threading.Thread(target=_runner, name="token-usage-check-slot", daemon=True)
+    t.start()
+    if not done.wait(timeout=max(0.05, timeout)):
+        return "timeout", None, None
+    if "error" in box:
+        return "error", None, box["error"]
+    return "ok", box.get("value"), None
 
 
 def enroll_bootstrap_generation_on_startup(
@@ -188,8 +234,9 @@ def enroll_bootstrap_generation_on_startup(
 
 
 def clear_check_cache() -> None:
-    """Forget cached update checks (useful in tests)."""
+    """Forget cached update checks and managed-install checks (useful in tests)."""
     _check_cache.clear()
+    _managed_cache.clear()
 
 
 def _host_config(host: str) -> Dict[str, Any]:
@@ -646,12 +693,22 @@ def _fetch_https_only(
     with opener.open(req, timeout=sock_timeout) as resp:  # noqa: S310
         chunks: List[bytes] = []
         total = 0
+        read_fn = resp.read1 if hasattr(resp, "read1") else resp.read
+        raw_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
         while True:
-            if time.monotonic() >= eff_deadline:
+            rem = eff_deadline - time.monotonic()
+            if rem <= 0:
                 raise TimeoutError("HTTP request deadline exceeded")
-            chunk = resp.read(65536)
+            if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+                try:
+                    raw_sock.settimeout(max(0.05, min(per_socket_timeout, rem)))
+                except OSError:
+                    pass
+            chunk = read_fn(65536)
             if not chunk:
                 break
+            if time.monotonic() > eff_deadline:
+                raise TimeoutError("HTTP request deadline exceeded")
             total += len(chunk)
             if total > max_bytes:
                 raise ValueError(f"Response from {url} exceeds {max_bytes} bytes")
@@ -1003,7 +1060,7 @@ def local_marketplace_dir(host: str, env: Optional[Mapping[str, str]] = None) ->
 
 
 SUPPORTED_MARKETPLACE = "teds-token-usage"
-MANAGED_CHECK_TIMEOUT_SECONDS = 10
+MANAGED_CHECK_TIMEOUT_SECONDS = 5
 
 
 def _extract_json_list(data: Any, *wrapper_keys: str) -> Optional[List[Any]]:
@@ -2015,6 +2072,25 @@ def check_for_update(
     if running_version:
         result["running_version"] = running_version
 
+    # Fast local-only poll while an update helper is actively running: zero CLI
+    # subprocesses and zero network I/O, tolerating a temporarily missing plugin.json.
+    early_status = read_status(host, environ)
+    if not force and not compare_thunk and early_status and early_status.get("state") == "running":
+        try:
+            inst_ver = read_local_manifest(host, root).get("version")
+        except (OSError, ValueError):
+            inst_ver = early_status.get("from_version") or running_version
+        result["installed_version"] = inst_ver
+        result["latest_version"] = early_status.get("to_version")
+        result["update_available"] = False
+        result["ahead_of_signed_release"] = False
+        result["can_update"] = False
+        result["cannot_update_reason"] = "An update is already running."
+        result["last_update"] = early_status
+        result["update_running"] = True
+        result["restart_required"] = False
+        return result
+
     try:
         local = read_local_manifest(host, root)
         result["installed_version"] = local.get("version")
@@ -2097,11 +2173,28 @@ def check_for_update(
                 ts.enroll_bootstrap_generation(tpath, pinned, host=host, env=environ)
                 existing_rec = ts.read_trust_record(tpath, host=host, env=environ)
                 start_keys, known_td = ts.resolve_starting_keys(pinned, existing_rec)
-                raw = (
-                    fetch(url, rm.MAX_ENVELOPE_BYTES)
-                    if fetch is not None
-                    else _fetch_https_only(url, rm.MAX_ENVELOPE_BYTES, allowed_hosts=GITHUB_ALLOWED_ASSET_HOSTS)
-                )
+                if fetch is not None:
+                    raw = fetch(url, rm.MAX_ENVELOPE_BYTES)
+                else:
+                    slot_status, slot_val, slot_err = _run_in_foreground_slot(
+                        lambda: _fetch_https_only(
+                            url,
+                            rm.MAX_ENVELOPE_BYTES,
+                            timeout=CHECK_HTTP_TIMEOUT_SECONDS,
+                            allowed_hosts=GITHUB_ALLOWED_ASSET_HOSTS,
+                        ),
+                        timeout=CHECK_HTTP_TIMEOUT_SECONDS,
+                    )
+                    if slot_status == "busy":
+                        remote_part["check_error"] = (
+                            "A previous update check is still finishing; please retry shortly."
+                        )
+                        raise UpdateLockBusyError("foreground check slot busy")
+                    if slot_status == "timeout":
+                        raise TimeoutError(f"timed out fetching {url} after {CHECK_HTTP_TIMEOUT_SECONDS}s")
+                    if slot_status == "error":
+                        raise slot_err if slot_err is not None else RuntimeError("fetch failed")
+                    raw = slot_val
                 verified = rm.verify_release_envelope(
                     raw,
                     host=host,
@@ -2131,7 +2224,8 @@ def check_for_update(
                 remote_part["latest_version"] = None
                 remote_part["verified"] = False
                 remote_part["busy"] = True
-                remote_part["check_error"] = "Another update or trust check is busy; please retry shortly."
+                if "check_error" not in remote_part:
+                    remote_part["check_error"] = "Another update or trust check is busy; please retry shortly."
             except Exception as exc:
                 remote_part["latest_version"] = None
                 remote_part["verified"] = False
@@ -2165,7 +2259,14 @@ def check_for_update(
         result["can_update"] = False
         result["cannot_update_reason"] = str((result.get("comparison") or {}).get("message") or "Update blocked by comparison.")
     else:
-        ok, reason, _details = managed_install(host, root, environ, runner=runner)
+        mg_key = f"{host}|{sdir}|{root}"
+        mg_cached = _managed_cache.get(mg_key)
+        if not force and runner is None and mg_cached is not None and time.monotonic() - mg_cached[0] < MANAGED_CACHE_TTL_SECONDS:
+            ok, reason, _details = mg_cached[1]
+        else:
+            ok, reason, _details = managed_install(host, root, environ, runner=runner)
+            if runner is None:
+                _managed_cache[mg_key] = (time.monotonic(), (ok, reason, _details))
         result["can_update"] = ok
         if not ok:
             result["cannot_update_reason"] = reason
@@ -2428,14 +2529,22 @@ def _start_update_locked(
     runner: Optional[Runner],
     popen: Optional[Callable[..., Any]],
 ) -> Dict[str, Any]:
+    # Fast lock check first (zero CLI subprocess while another update/trust op holds the lock).
     with _start_lock(sdir, timeout=1.0):
         last = read_status(host, environ)
         if last and last.get("state") == "running":
             return {"started": False, "error": "An update is already running.", "status": last}
 
-        ok, reason, details = managed_install(host, root, environ, runner=runner)
-        if not ok:
-            return {"started": False, "error": reason}
+    # Run the CLI preflight outside _start_lock so slow host CLIs never stall
+    # lock holders; the detached helper re-runs authoritative checks under lock.
+    ok, reason, details = managed_install(host, root, environ, runner=runner)
+    if not ok:
+        return {"started": False, "error": reason}
+
+    with _start_lock(sdir, timeout=1.0):
+        last = read_status(host, environ)
+        if last and last.get("state") == "running":
+            return {"started": False, "error": "An update is already running.", "status": last}
 
         spath = sdir / "status.json"
         log_path = sdir / "update.log"
@@ -2669,7 +2778,17 @@ class _Helper:
         self.args = args
         self.status_file = Path(args.status_file)
         self.fetch = fetch or (
-            lambda url, max_bytes: _fetch_https_only(url, max_bytes, allowed_hosts=GITHUB_ALLOWED_ASSET_HOSTS)
+            lambda url, max_bytes: _fetch_https_only(
+                url,
+                max_bytes,
+                timeout=ARCHIVE_HTTP_TIMEOUT_SECONDS if max_bytes >= MAX_ARCHIVE_BYTES else HTTP_TIMEOUT_SECONDS,
+                per_socket_timeout=(
+                    ARCHIVE_PER_SOCKET_TIMEOUT_SECONDS
+                    if max_bytes >= MAX_ARCHIVE_BYTES
+                    else HTTP_PER_SOCKET_TIMEOUT_SECONDS
+                ),
+                allowed_hosts=GITHUB_ALLOWED_ASSET_HOSTS,
+            )
         )
         self.runner = runner or subprocess.run
         try:

@@ -3234,5 +3234,133 @@ class TestSharedModule(unittest.TestCase):
                     self.assertTrue(copy.is_file(), f"{copy} is missing")
                     self.assertEqual(copy.read_bytes(), here.read_bytes(), f"{copy} differs from {here}")
 
+
+class TestPollingAndTimeouts(SelfUpdateTestBase):
+    def test_active_update_poll_is_local_only_and_tolerates_missing_manifest(self) -> None:
+        sdir = Path(self.env["TOKEN_USAGE_UPDATE_STATE_DIR"])
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "status.json").write_text(
+            json.dumps({"state": "running", "stage": "installing", "from_version": "1.4.0", "to_version": "1.7.0"}),
+            encoding="utf-8",
+        )
+        # Simulate mid-swap missing plugin.json
+        (self.root / MANIFEST).unlink()
+        runner = FakeRunner()
+        called_fetch = []
+
+        def fetch_should_not_run(url: str, max_bytes: int) -> bytes:
+            called_fetch.append(url)
+            raise AssertionError("network fetch must not run during active update poll")
+
+        t0 = time.monotonic()
+        rep = self_update.check_for_update(
+            HOST, self.root, force=False, env=self.env, fetch=fetch_should_not_run, runner=runner
+        )
+        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertEqual(called_fetch, [])
+        self.assertEqual(runner.calls, [])
+        self.assertTrue(rep["update_running"])
+        self.assertEqual(rep["installed_version"], "1.4.0")
+        self.assertEqual(rep["latest_version"], "1.7.0")
+        self.assertFalse(rep["update_available"])
+
+    def test_slow_drip_read1_respects_deadline_and_single_slot_prevents_thread_leak(self) -> None:
+        import threading
+
+        class SlowDripResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read1(self, n: int) -> bytes:
+                time.sleep(0.08)
+                return b"x"
+
+            def read(self, n: int) -> bytes:
+                raise AssertionError("expected read1() to be used")
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                return SlowDripResp()
+
+        t0 = time.monotonic()
+        with mock.patch.object(urllib.request, "build_opener", return_value=FakeOpener()):
+            with self.assertRaises(TimeoutError):
+                self_update._fetch_https_only(
+                    "https://github.com/tytso/agy-token-usage/releases/latest/download/token-usage-release.json",
+                    65536,
+                    timeout=0.2,
+                    allowed_hosts=self_update.GITHUB_ALLOWED_ASSET_HOSTS,
+                )
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # Single bounded foreground slot returns "busy" while a prior timed-out job is draining.
+        release_evt = threading.Event()
+        st1, _, _ = self_update._run_in_foreground_slot(lambda: release_evt.wait(2.0), timeout=0.05)
+        self.assertEqual(st1, "timeout")
+        st2, _, _ = self_update._run_in_foreground_slot(lambda: "should-not-run", timeout=0.05)
+        self.assertEqual(st2, "busy")
+        release_evt.set()
+        # Wait briefly for daemon slot to clear
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            st3, val3, _ = self_update._run_in_foreground_slot(lambda: "ok", timeout=0.2)
+            if st3 == "ok":
+                self.assertEqual(val3, "ok")
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("foreground slot did not release after background job exited")
+
+    def test_helper_archive_download_uses_generous_budget_and_start_releases_lock_during_cli(self) -> None:
+        recorded: List[tuple] = []
+
+        def fake_fetch_https(url, max_bytes, timeout=None, per_socket_timeout=None, **kwargs):
+            recorded.append((max_bytes, timeout, per_socket_timeout))
+            return b""
+
+        work = Path(self.tmp.name) / "work-budget"
+        work.mkdir()
+        sp = Path(self.tmp.name) / "status-budget.json"
+        sp.write_text("{}")
+        ns = self_update._parse_helper_args(
+            [
+                "--run-helper", "--host", "agy", "--plugin-root", str(self.root),
+                "--cli", "/fake/agy", "--repo", "tytso/agy-token-usage",
+                "--work-dir", str(work), "--status-file", str(sp),
+            ]
+        )
+        helper = self_update._Helper(ns)
+        with mock.patch.object(self_update, "_fetch_https_only", side_effect=fake_fetch_https):
+            helper.fetch("https://github.com/a/b", 256 * 1024)
+            helper.fetch("https://github.com/a/b.zip", self_update.MAX_ARCHIVE_BYTES)
+        self.assertEqual(recorded[0][1], self_update.HTTP_TIMEOUT_SECONDS)
+        self.assertEqual(recorded[1][1], self_update.ARCHIVE_HTTP_TIMEOUT_SECONDS)
+        self.assertEqual(recorded[1][2], self_update.ARCHIVE_PER_SOCKET_TIMEOUT_SECONDS)
+
+        # Verify start_update() does NOT hold _start_lock while running managed_install() CLI check.
+        sdir = Path(self.env["TOKEN_USAGE_UPDATE_STATE_DIR"])
+        lock_acquired_during_cli = []
+
+        def runner_checks_lock(cmd, **kwargs):
+            try:
+                with self_update._start_lock(sdir, nonblocking=True):
+                    lock_acquired_during_cli.append(True)
+            except self_update.UpdateLockBusyError:
+                lock_acquired_during_cli.append(False)
+            return _completed(list(cmd), out=json.dumps(self.listed))
+
+        class FakeProc:
+            pid = 4242
+
+        res = self_update.start_update(
+            HOST, self.root, env=self.env, runner=runner_checks_lock, popen=lambda *a, **kw: FakeProc()
+        )
+        self.assertTrue(res["started"], res)
+        self.assertEqual(lock_acquired_during_cli, [True])
+
+
 if __name__ == "__main__":
     unittest.main()
