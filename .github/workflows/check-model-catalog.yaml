@@ -11,6 +11,7 @@ on:
       - 'claude-plugins/token-usage/**'
       - 'codex-plugins/token-usage/**'
       - '.github/workflows/check-model-catalog.yaml'
+      - '.github/workflows/mirror-token-usage-release.yaml'
   push:
     branches:
       - main
@@ -21,6 +22,7 @@ on:
       - 'claude-plugins/token-usage/**'
       - 'codex-plugins/token-usage/**'
       - '.github/workflows/check-model-catalog.yaml'
+      - '.github/workflows/mirror-token-usage-release.yaml'
 
 permissions:
   contents: read

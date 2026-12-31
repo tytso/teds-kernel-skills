@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Theodore Y. Ts'o <tytso@mit.edu>
+"""Offline unit tests for common-plugins/scripts/mirror_release_assets.py and its workflow."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import sys
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = SCRIPTS_DIR.parent.parent
+PLUGIN_SCRIPTS_DIR = REPO_ROOT / "agy-plugins" / "token-usage" / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+if str(PLUGIN_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_SCRIPTS_DIR))
+
+import mirror_release_assets as mra  # noqa: E402
+import release_manifest as rm  # noqa: E402
+import signature_verify  # noqa: E402
+
+_FIXTURE_KEYS = rm.TrustedKeys(1, 1, b"\x11" * 32, b"\x22" * 1952)
+
+
+class FakeReleaseService:
+    """In-memory GitHub Releases & Commits service for offline mirror tests."""
+
+    def __init__(self) -> None:
+        self.releases: Dict[tuple, Dict[str, Any]] = {}
+        self.releases_by_id: Dict[tuple, Dict[str, Any]] = {}
+        self.latest_by_repo: Dict[str, Dict[str, Any]] = {}
+        self.tag_trees: Dict[tuple, str] = {}
+        self.assets_data: Dict[str, bytes] = {}
+        self.commits: Dict[str, List[List[Dict[str, Any]]]] = {}
+        self.upload_calls: List[tuple] = []
+        self.publish_calls: List[tuple] = []
+        self.next_id = 1
+        self.fail_upload_for: Optional[str] = None
+        self.corrupt_upload_for: Optional[str] = None
+
+    def seed_source_release(
+        self,
+        repo: str,
+        tag: str,
+        files: Dict[str, bytes],
+        *,
+        draft: bool = False,
+        prerelease: bool = False,
+    ) -> None:
+        assets = []
+        for name, data in files.items():
+            url = f"fake://{repo}/{tag}/{name}"
+            self.assets_data[url] = data
+            assets.append({"name": name, "size": len(data), "url": url})
+        rel = {
+            "id": self.next_id,
+            "tag_name": tag,
+            "draft": draft,
+            "prerelease": prerelease,
+            "assets": assets,
+        }
+        self.next_id += 1
+        self.releases[(repo, tag)] = rel
+        self.releases_by_id[(repo, rel["id"])] = rel
+
+    def seed_draft_release(self, repo: str, tag: str, tree_sha: str, files: Dict[str, bytes]) -> int:
+        rid = self.next_id
+        self.next_id += 1
+        assets = []
+        for name, data in files.items():
+            url = f"fake://{repo}/draft-{rid}/{name}"
+            self.assets_data[url] = data
+            assets.append({"name": name, "size": len(data), "url": url})
+        rel = {
+            "id": rid,
+            "tag_name": tag,
+            "draft": True,
+            "prerelease": False,
+            "assets": assets,
+        }
+        self.releases[(repo, tag)] = rel
+        self.releases_by_id[(repo, rid)] = rel
+        self.tag_trees[(repo, tag)] = tree_sha
+        return rid
+
+    def set_commit_polls(self, repo: str, polls: List[List[Dict[str, Any]]]) -> None:
+        self.commits[repo] = list(polls)
+
+    def get_release_by_tag(self, repo: str, tag: str) -> Optional[Dict[str, Any]]:
+        return self.releases.get((repo, tag))
+
+    def get_latest_release(self, repo: str) -> Optional[Dict[str, Any]]:
+        return self.latest_by_repo.get(repo)
+
+    def get_tag_commit_tree(self, repo: str, tag: str) -> Optional[str]:
+        return self.tag_trees.get((repo, tag))
+
+    def download_asset(self, url: str) -> bytes:
+        return self.assets_data[url]
+
+    def list_recent_commits(self, repo: str, branch: str = "main", per_page: int = 20) -> List[Dict[str, Any]]:
+        polls = self.commits.get(repo, [])
+        if not polls:
+            return []
+        if len(polls) > 1:
+            return polls.pop(0)
+        return polls[0]
+
+    def create_draft_release(
+        self, repo: str, *, tag_name: str, target_commitish: str, name: str, body: str
+    ) -> Dict[str, Any]:
+        rid = self.next_id
+        self.next_id += 1
+        rel = {
+            "id": rid,
+            "tag_name": tag_name,
+            "target_commitish": target_commitish,
+            "name": name,
+            "body": body,
+            "draft": True,
+            "assets": [],
+        }
+        self.releases[(repo, tag_name)] = rel
+        self.releases_by_id[(repo, rid)] = rel
+        return rel
+
+    def upload_asset(
+        self, repo: str, release_id: Any, filename: str, data: bytes, content_type: str
+    ) -> Dict[str, Any]:
+        self.upload_calls.append((repo, release_id, filename))
+        if self.fail_upload_for == f"{repo}:{filename}":
+            raise RuntimeError("simulated upload failure")
+        stored = (
+            data[:-1] + bytes([data[-1] ^ 0xFF])
+            if self.corrupt_upload_for == f"{repo}:{filename}"
+            else data
+        )
+        url = f"fake://{repo}/rel-{release_id}/{filename}"
+        self.assets_data[url] = stored
+        asset = {"name": filename, "size": len(stored), "url": url}
+        self.releases_by_id[(repo, release_id)]["assets"].append(asset)
+        return asset
+
+    def list_release_assets(self, repo: str, release_id: Any) -> List[Dict[str, Any]]:
+        return list(self.releases_by_id[(repo, release_id)]["assets"])
+
+    def publish_release(self, repo: str, release_id: Any, *, make_latest: str = "true") -> Dict[str, Any]:
+        self.publish_calls.append((repo, release_id, make_latest))
+        rel = self.releases_by_id[(repo, release_id)]
+        rel["draft"] = False
+        self.releases[(repo, rel["tag_name"])] = rel
+        if make_latest == "true":
+            self.latest_by_repo[repo] = rel
+        return rel
+
+
+def _make_source_bundle(version: str = "1.7.0", seq: int = 42, host_versions: Optional[Dict[str, str]] = None):
+    hvers = host_versions or {"agy": version, "claude": version, "codex": version}
+    zips = {
+        "agy": (f"agy-token-usage-{hvers['agy']}.zip", f"PK\x03\x04agy-{hvers['agy']}".encode(), hvers["agy"], "1" * 40),
+        "claude": (f"claude-token-usage-{hvers['claude']}.zip", f"PK\x03\x04claude-{hvers['claude']}".encode(), hvers["claude"], "2" * 40),
+        "codex": (f"codex-token-usage-{hvers['codex']}.zip", f"PK\x03\x04codex-{hvers['codex']}".encode(), hvers["codex"], "3" * 40),
+    }
+    manifest = {
+        "format": rm.MANIFEST_FORMAT,
+        "product": rm.PRODUCT_NAME,
+        "channel": rm.DEFAULT_CHANNEL,
+        "bootstrap_generation": 1,
+        "key_epoch": 1,
+        "release_sequence": seq,
+        "source_commit": "a" * 40,
+        "transitions_sha256": hashlib.sha256(b"").hexdigest(),
+        "hosts": {
+            h: {
+                "tree_sha": tsha,
+                "version": ver,
+                "archive_filename": fname,
+                "archive_size": len(data),
+                "archive_sha256": hashlib.sha256(data).hexdigest(),
+            }
+            for h, (fname, data, ver, tsha) in zips.items()
+        },
+    }
+    envelope = {
+        "format": rm.ENVELOPE_FORMAT,
+        "manifest_b64": base64.b64encode(json.dumps(manifest).encode("utf-8")).decode("ascii"),
+        "signatures": {
+            "ed25519": base64.b64encode(b"\x01" * 64).decode("ascii"),
+            "ml-dsa-65": base64.b64encode(b"\x02" * 3309).decode("ascii"),
+        },
+        "key_transitions": [],
+    }
+    envelope_bytes = (json.dumps(envelope, indent=2) + "\n").encode("utf-8")
+    files = {mra.ENVELOPE_FILENAME: envelope_bytes}
+    for fname, data, _ver, _tsha in zips.values():
+        files[fname] = data
+    return files, envelope_bytes, zips
+
+
+def _verified_sigs():
+    return (
+        mock.patch.object(signature_verify, "verify_ed25519", return_value=True),
+        mock.patch.object(signature_verify, "verify_ml_dsa_65", return_value=True),
+    )
+
+
+class TestMirrorReleaseAssets(unittest.TestCase):
+    def test_unrelated_and_prerelease_tags_skipped(self) -> None:
+        svc = FakeReleaseService()
+        res = mra.mirror_release(svc, "v0.1.0-other", trusted_keys=_FIXTURE_KEYS)
+        self.assertTrue(res["skipped"])
+
+        files, _, _ = _make_source_bundle("1.7.0", 42)
+        svc.seed_source_release(mra.SOURCE_REPO, "token-usage-v1.7.0", files, prerelease=True)
+        res_pre = mra.mirror_release(svc, "token-usage-v1.7.0", trusted_keys=_FIXTURE_KEYS)
+        self.assertTrue(res_pre["skipped"])
+
+    def test_unified_tags_upgrade_and_delayed_older_release_no_latest_regression(self) -> None:
+        svc = FakeReleaseService()
+        f170, env170, z170 = _make_source_bundle("1.7.0", 42)
+        f171, env171, z171 = _make_source_bundle("1.7.1", 43)
+        svc.seed_source_release(mra.SOURCE_REPO, "token-usage-v1.7.0", f170)
+        svc.seed_source_release(mra.SOURCE_REPO, "token-usage-v1.7.1", f171)
+
+        for host, repo in mra.MIRROR_REPOS.items():
+            svc.set_commit_polls(repo, [[{"sha": "aa" * 20, "commit": {"tree": {"sha": z170[host][3]}}}]])
+
+        p1, p2 = _verified_sigs()
+        with p1, p2:
+            # 1.7.0 -> 1.7.1 promotes latest on each mirror
+            out1 = mra.mirror_release(svc, "token-usage-v1.7.0", sleeper=lambda _: None, trusted_keys=_FIXTURE_KEYS)
+            for h in mra.MIRROR_REPOS:
+                self.assertEqual(out1["mirrors"][h]["make_latest"], "true")
+            out2 = mra.mirror_release(svc, "token-usage-v1.7.1", sleeper=lambda _: None, trusted_keys=_FIXTURE_KEYS)
+            for h in mra.MIRROR_REPOS:
+                self.assertEqual(out2["mirrors"][h]["make_latest"], "true")
+
+            # Idempotent rerun of 1.7.1
+            rerun = mra.mirror_release(svc, "token-usage-v1.7.1", sleeper=lambda _: None, trusted_keys=_FIXTURE_KEYS)
+            for h in mra.MIRROR_REPOS:
+                self.assertEqual(rerun["mirrors"][h]["status"], "already_published")
+
+            # Delayed 1.7.0 published after 1.7.1 on a fresh mirror MUST pass make_latest="false"
+            svc_delay = FakeReleaseService()
+            svc_delay.seed_source_release(mra.SOURCE_REPO, "token-usage-v1.7.0", f170)
+            svc_delay.seed_source_release(mra.SOURCE_REPO, "token-usage-v1.7.1", f171)
+            for host, repo in mra.MIRROR_REPOS.items():
+                svc_delay.set_commit_polls(repo, [[{"sha": "aa" * 20, "commit": {"tree": {"sha": z171[host][3]}}}]])
+            mra.mirror_release(svc_delay, "token-usage-v1.7.1", sleeper=lambda _: None, trusted_keys=_FIXTURE_KEYS)
+            out_delayed = mra.mirror_release(
+                svc_delay, "token-usage-v1.7.0", sleeper=lambda _: None, trusted_keys=_FIXTURE_KEYS
+            )
+            for h in mra.MIRROR_REPOS:
+                self.assertEqual(out_delayed["mirrors"][h]["make_latest"], "false")
+
+    def test_mismatched_source_tag_wrong_tree_and_partial_draft_resume(self) -> None:
+        svc = FakeReleaseService()
+        f170, env170, z170 = _make_source_bundle("1.7.0", 42)
+        svc.seed_source_release(mra.SOURCE_REPO, "token-usage-v9.9.9", f170)
+        p1, p2 = _verified_sigs()
+        with p1, p2:
+            with self.assertRaisesRegex(mra.MirrorReleaseError, "Source tag"):
+                mra.mirror_release(svc, "token-usage-v9.9.9", trusted_keys=_FIXTURE_KEYS)
+
+            # Wrong-tree existing tag refused
+            svc2 = FakeReleaseService()
+            svc2.seed_source_release(mra.SOURCE_REPO, "token-usage-v1.7.0", f170)
+            svc2.tag_trees[("tytso/agy-token-usage", "v1.7.0")] = "f" * 40
+            for host, repo in mra.MIRROR_REPOS.items():
+                svc2.set_commit_polls(repo, [[{"sha": "aa" * 20, "commit": {"tree": {"sha": z170[host][3]}}}]])
+            with self.assertRaisesRegex(mra.MirrorReleaseError, "points to tree"):
+                mra.mirror_release(svc2, "token-usage-v1.7.0", sleeper=lambda _: None, trusted_keys=_FIXTURE_KEYS)
+
+            # Partial draft resume uploads only missing .zip and publishes cleanly
+            svc3 = FakeReleaseService()
+            svc3.seed_source_release(mra.SOURCE_REPO, "token-usage-v1.7.0", f170)
+            svc3.seed_draft_release(
+                "tytso/agy-token-usage", "v1.7.0", z170["agy"][3], {mra.ENVELOPE_FILENAME: env170}
+            )
+            for host, repo in mra.MIRROR_REPOS.items():
+                svc3.set_commit_polls(repo, [[{"sha": "aa" * 20, "commit": {"tree": {"sha": z170[host][3]}}}]])
+            res3 = mra.mirror_release(svc3, "token-usage-v1.7.0", sleeper=lambda _: None, trusted_keys=_FIXTURE_KEYS)
+            self.assertEqual(res3["mirrors"]["agy"]["status"], "resumed_draft")
+            agy_uploads = [u[2] for u in svc3.upload_calls if u[0] == "tytso/agy-token-usage"]
+            self.assertEqual(agy_uploads, [z170["agy"][0]])
+
+    def test_cross_origin_redirect_strips_auth_and_bounded_reads(self) -> None:
+        handler = mra._SafeMirrorRedirectHandler(allowed_hosts=mra.ALLOWED_ASSET_REDIRECT_HOSTS)
+        req = urllib.request.Request("https://api.github.com/repos/tytso/agy-token-usage/releases/assets/1")
+        req.add_unredirected_header("Authorization", "Bearer top-secret")
+        req.add_header("Cookie", "session=abc")
+        redir = handler.redirect_request(
+            req, None, 302, "Found", {}, "https://objects.githubusercontent.com/blob/123"
+        )
+        assert redir is not None
+        self.assertIsNone(redir.get_header("Authorization"))
+        self.assertIsNone(redir.get_header("Cookie"))
+
+        with self.assertRaisesRegex(urllib.error.URLError, "disallowed host"):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/steal")
+
+        # Initial disallowed origin refused
+        with self.assertRaisesRegex(mra.MirrorReleaseError, "disallowed host"):
+            mra.GitHubReleaseService("tok", api_base="https://evil.example")
+
+        # Bounded read rejects oversized stream
+        with self.assertRaisesRegex(mra.MirrorReleaseError, "exceeds maximum size"):
+            mra._read_bounded(io.BytesIO(b"x" * 100), 50, "test asset")
+
+    def test_workflow_hardening_and_ci_path_filter(self) -> None:
+        wf = (REPO_ROOT / ".github" / "workflows" / "mirror-token-usage-release.yaml").read_text(encoding="utf-8")
+        self.assertIn("contents: read", wf)
+        self.assertIn("concurrency:", wf)
+        self.assertIn("github.event.release.draft == false", wf)
+        self.assertIn("github.event.release.prerelease == false", wf)
+        self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", wf)
+        self.assertIn("actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97", wf)
+        self.assertIn("MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}", wf)
+        self.assertNotIn("x-access-token:${MIRROR_TOKEN}", wf)
+        ci_wf = (REPO_ROOT / ".github" / "workflows" / "check-model-catalog.yaml").read_text(encoding="utf-8")
+        self.assertIn(".github/workflows/mirror-token-usage-release.yaml", ci_wf)
+
+
+if __name__ == "__main__":
+    unittest.main()
