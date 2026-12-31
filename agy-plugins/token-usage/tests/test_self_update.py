@@ -3004,6 +3004,106 @@ class TestThunkOrgComparison(SelfUpdateTestBase):
         self.assertFalse(rep5["update_available"])
         self.assertIsNone(ts.read_trust_record(tpath, host=HOST).conflict)  # type: ignore[union-attr]
 
+    def test_sole_site_outage_persists_observation_repeat_lag_cache_fail_closed_and_io_error(self) -> None:
+        import trust_state as ts
+
+        tpath = self_update.trust_state_path(HOST, self.env)
+
+        # 1. thunk.org returns valid seq 50 while GitHub fails -> persisted, incomplete, no install offer.
+        def fetch_gh_down(url: str, max_bytes: int) -> bytes:
+            if "thunk.org" in url:
+                return self._payload("1.9.5", 50, salt="th50")
+            raise OSError("github down")
+
+        rep = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=fetch_gh_down, runner=FakeRunner(self.listed), compare_thunk=True
+        )
+        self.assertEqual(rep["comparison"]["status"], "incomplete")
+        self.assertEqual(rep["observed_release_sequence"], 50)
+        self.assertFalse(rep["update_available"])
+        self.assertEqual(ts.read_trust_record(tpath, host=HOST).highest_release_sequence, 50)  # type: ignore[union-attr]
+
+        # Subsequent comparison while GitHub serves older seq 45 and thunk.org serves 50 reports github_behind.
+        def fetch_lag(url: str, max_bytes: int) -> bytes:
+            if "thunk.org" in url:
+                return self._payload("1.9.5", 50, salt="th50")
+            return self._payload("1.9.0", 45, salt="gh45")
+
+        rep_lag1 = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=fetch_lag, runner=FakeRunner(self.listed), compare_thunk=True
+        )
+        self.assertEqual(rep_lag1["comparison"]["status"], "github_behind")
+        rep_lag2 = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=fetch_lag, runner=FakeRunner(self.listed), compare_thunk=True
+        )
+        self.assertEqual(rep_lag2["comparison"]["status"], "github_behind")
+
+        # Routine check against lagging GitHub reports github_behind (not generic unverified error).
+        rep_routine_lag = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env,
+            fetch=lambda u, m: self._payload("1.9.0", 45, salt="gh45"),
+            runner=FakeRunner(self.listed),
+        )
+        self.assertTrue(rep_routine_lag.get("github_behind"))
+        self.assertFalse(rep_routine_lag["update_available"])
+
+        # 2. Storage I/O TrustStateError during comparison maps to "error", NOT "conflict".
+        with mock.patch.object(ts, "observe_verified_release", side_effect=ts.TrustStateError("ENOSPC")):
+            rep_io = self_update.check_for_update(
+                HOST, self.root, force=True, env=self.env,
+                fetch=lambda u, m: self._payload("1.9.6", 51, salt="io51"),
+                runner=FakeRunner(self.listed),
+                compare_thunk=True,
+            )
+        self.assertEqual(rep_io["comparison"]["status"], "error")
+        self.assertNotEqual(rep_io["comparison"]["status"], "conflict")
+
+        # 3. _check_cache fails closed on corrupt release-trust.json AND on persisted conflict.
+        self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env,
+            fetch=lambda u, m: self._payload("1.9.6", 51, salt="ok51"),
+            runner=FakeRunner(self.listed),
+        )
+        self.assertTrue(self_update._check_cache)
+        tpath.write_text("{corrupt", encoding="utf-8")
+        rep_corrupt = self_update.check_for_update(
+            HOST, self.root, force=False, env=self.env,
+            fetch=lambda u, m: self._payload("1.9.6", 51, salt="ok51"),
+            runner=FakeRunner(self.listed),
+        )
+        self.assertIn("check_error", rep_corrupt)
+        self.assertFalse(rep_corrupt["update_available"])
+        self.assertEqual(self_update._check_cache, {})
+
+        # Persisted conflict evicts cache even when sequences match.
+        tpath.unlink()
+        self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env,
+            fetch=lambda u, m: self._payload("1.9.6", 51, salt="ok51"),
+            runner=FakeRunner(self.listed),
+        )
+        ts.record_conflict(tpath, host=HOST, kind="key_fork", reason="fork", sequence=51)
+        rep_conf = self_update.check_for_update(
+            HOST, self.root, force=False, env=self.env,
+            fetch=lambda u, m: self._payload("1.9.6", 51, salt="ok51"),
+            runner=FakeRunner(self.listed),
+        )
+        self.assertIn("check_error", rep_conf)
+        self.assertFalse(rep_conf["update_available"])
+
+        # 4. Failed lazy sibling module import pops sys.modules so retry can succeed.
+        bad_dir = Path(self.tmp.name) / "bad-mod"
+        bad_dir.mkdir()
+        mod_file = bad_dir / "temp_lazy_probe.py"
+        mod_file.write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            self_update._load_local_module("temp_lazy_probe", bad_dir)
+        self.assertNotIn("temp_lazy_probe", sys.modules)
+        mod_file.write_text("VALUE = 123\n", encoding="utf-8")
+        loaded = self_update._load_local_module("temp_lazy_probe", bad_dir)
+        self.assertEqual(loaded.VALUE, 123)
+        sys.modules.pop("temp_lazy_probe", None)
+
     def test_dual_site_comparison_fetches_concurrently(self) -> None:
         # Both sites sleep 0.15s; concurrent execution should finish well under 0.28s (sequential would be >= 0.30s).
         def slow_fetch(url: str, max_bytes: int) -> bytes:

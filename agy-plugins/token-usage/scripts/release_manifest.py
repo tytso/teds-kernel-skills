@@ -336,7 +336,11 @@ def _load_signature_verify() -> Any:
             raise ImportError(f"Could not locate signature_verify.py at {path}")
         module = importlib.util.module_from_spec(spec)
         sys.modules[mod_name] = module
-        spec.loader.exec_module(module)
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(mod_name, None)
+            raise
         return module
 
 
@@ -423,6 +427,7 @@ def verify_key_transitions(
     known = dict(known_transition_digests or {})
     seen_epochs: set = set()
     observed: Dict[int, str] = {}
+    prev_skipped_to: Optional[int] = None
 
     for idx, raw_item in enumerate(transitions):
         item = _require_dict(
@@ -492,10 +497,17 @@ def verify_key_transitions(
 
         if to_epoch <= active.key_epoch:
             # Already superseded by a newer trusted epoch in this generation;
-            # validate contiguous numbering and known-digest match, but never
-            # persist unverified skipped digests into observed.
+            # validate contiguous numbering relative to the chain sequence and
+            # known-digest match, but never persist unverified skipped digests
+            # into observed.
             if from_epoch + 1 != to_epoch:
                 raise ManifestError(f"Non-contiguous key transition {from_epoch} -> {to_epoch}")
+            if prev_skipped_to is not None and from_epoch != prev_skipped_to:
+                raise ManifestError(
+                    f"Out-of-order skipped key transition {from_epoch} -> {to_epoch}; "
+                    f"expected from_epoch {prev_skipped_to}"
+                )
+            prev_skipped_to = to_epoch
             continue
 
         if from_epoch != active.key_epoch or to_epoch != active.key_epoch + 1:

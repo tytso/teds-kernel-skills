@@ -62,6 +62,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import unicodedata
@@ -671,28 +672,41 @@ def _stage_helper_workspace(work_dir: Path, scripts_dir: Optional[Path] = None) 
     return helper
 
 
+_LOAD_LOCAL_LOCK = threading.RLock()
+
+
 def _load_local_module(module_name: str, base_dir: Optional[Path] = None) -> Any:
     """Load a trusted sibling module by absolute path (safe under python -I)."""
     root = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parent
     path = (root / f"{module_name}.py").resolve()
     if not path.is_file():
         raise UpdateError(f"Trusted module {module_name!r} is missing at {path}")
-    existing = sys.modules.get(module_name)
-    if existing is not None:
-        ex_file = getattr(existing, "__file__", None)
-        if isinstance(ex_file, str):
-            try:
-                if Path(ex_file).resolve() == path:
-                    return existing
-            except OSError:
-                pass
-    spec = importlib.util.spec_from_file_location(module_name, str(path))
-    if spec is None or spec.loader is None:
-        raise UpdateError(f"Could not load trusted module {module_name!r} from {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    with _LOAD_LOCAL_LOCK:
+        existing = sys.modules.get(module_name)
+        if existing is not None:
+            ex_file = getattr(existing, "__file__", None)
+            if isinstance(ex_file, str):
+                try:
+                    if Path(ex_file).resolve() == path:
+                        return existing
+                except OSError:
+                    pass
+        spec = importlib.util.spec_from_file_location(module_name, str(path))
+        if spec is None or spec.loader is None:
+            raise UpdateError(f"Could not load trusted module {module_name!r} from {path}")
+        mod = importlib.util.module_from_spec(spec)
+        had_prev = module_name in sys.modules
+        prev_mod = sys.modules.get(module_name)
+        sys.modules[module_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if had_prev:
+                sys.modules[module_name] = prev_mod  # type: ignore[assignment]
+            else:
+                sys.modules.pop(module_name, None)
+            raise
+        return mod
 
 
 def _now_iso() -> str:
@@ -1706,6 +1720,8 @@ def _compare_with_thunk(
     remote_part: Dict[str, Any] = {"checked_at": _now_iso(), "comparison": comp}
 
     if gh_ver is None or th_ver is None:
+        sole = gh_ver if gh_ver is not None else th_ver
+        sole_label = "GitHub" if gh_ver is not None else "thunk.org"
         missing = []
         if gh_ver is None:
             missing.append(f"GitHub ({gh_err})")
@@ -1716,6 +1732,35 @@ def _compare_with_thunk(
         remote_part["verified"] = False
         remote_part["latest_version"] = None
         remote_part["check_error"] = comp["message"]
+        if sole is not None:
+            # Persist a sole authenticated newer observation even during peer outage
+            # so a withholding mirror cannot evade rollback protection via errors.
+            try:
+                ts.observe_verified_release(tpath, sole, installed_version=installed_version, env=environ)
+                remote_part["observed_version"] = sole.host_entry.version
+                remote_part["observed_release_sequence"] = sole.release_sequence
+                remote_part["observed_source"] = sole_label
+                remote_part["release_sequence"] = sole.release_sequence
+                remote_part["manifest_sha256"] = sole.manifest_sha256
+            except ts.TrustRollbackError:
+                cur_rec = ts.read_trust_record(tpath, host=host, env=environ)
+                comp["message"] += (
+                    f" {sole_label} serves older authenticated release {sole.release_sequence}"
+                    + (
+                        f" (behind previously verified release {cur_rec.highest_release_sequence})."
+                        if cur_rec is not None
+                        else "."
+                    )
+                )
+                remote_part["check_error"] = comp["message"]
+            except ts.TrustConflictError as exc:
+                comp["status"] = "conflict"
+                comp["message"] = f"Trust history rejected {sole_label} release {sole.release_sequence}: {exc}"
+                remote_part["check_error"] = comp["message"]
+            except ts.TrustStateError as exc:
+                comp["status"] = "error"
+                comp["message"] = f"Trust state storage error while recording {sole_label} release {sole.release_sequence}: {exc}"
+                remote_part["check_error"] = comp["message"]
         return remote_part
 
     # Compare authenticated transition_digests at shared epochs BEFORE ranking sequences.
@@ -1735,6 +1780,7 @@ def _compare_with_thunk(
                 sequence=max(gh_ver.release_sequence, th_ver.release_sequence),
                 bootstrap_generation=gh_ver.bootstrap_generation,
                 key_epoch=start_keys.key_epoch,
+                active_keys=start_keys,
                 env=environ,
             )
             comp["status"] = "conflict"
@@ -1758,6 +1804,7 @@ def _compare_with_thunk(
                 sequence=gh_ver.release_sequence,
                 bootstrap_generation=gh_ver.bootstrap_generation,
                 key_epoch=gh_ver.key_epoch,
+                active_keys=gh_ver.active_keys,
                 env=environ,
             )
             comp["status"] = "conflict"
@@ -1768,9 +1815,26 @@ def _compare_with_thunk(
             return remote_part
         try:
             ts.observe_verified_release(tpath, gh_ver, installed_version=installed_version, env=environ)
-        except ts.TrustStateError as exc:
+        except ts.TrustRollbackError as exc:
+            comp["status"] = "github_behind"
+            comp["message"] = (
+                f"Both sites serve authenticated release {gh_ver.release_sequence}, "
+                f"which is behind previously verified history ({exc})."
+            )
+            remote_part["verified"] = False
+            remote_part["latest_version"] = None
+            remote_part["check_error"] = comp["message"]
+            return remote_part
+        except ts.TrustConflictError as exc:
             comp["status"] = "conflict"
             comp["message"] = f"Trust history rejected release {gh_ver.release_sequence}: {exc}"
+            remote_part["verified"] = False
+            remote_part["latest_version"] = None
+            remote_part["check_error"] = comp["message"]
+            return remote_part
+        except ts.TrustStateError as exc:
+            comp["status"] = "error"
+            comp["message"] = f"Trust state storage error for release {gh_ver.release_sequence}: {exc}"
             remote_part["verified"] = False
             remote_part["latest_version"] = None
             remote_part["check_error"] = comp["message"]
@@ -1797,9 +1861,26 @@ def _compare_with_thunk(
     if th_ver.release_sequence > gh_ver.release_sequence:
         try:
             ts.observe_verified_release(tpath, th_ver, installed_version=installed_version, env=environ)
-        except ts.TrustStateError as exc:
+        except ts.TrustRollbackError as exc:
+            comp["status"] = "github_behind"
+            comp["message"] = (
+                f"GitHub ({gh_ver.release_sequence}) and thunk.org ({th_ver.release_sequence}) "
+                f"are behind previously verified history ({exc})."
+            )
+            remote_part["verified"] = False
+            remote_part["latest_version"] = None
+            remote_part["check_error"] = comp["message"]
+            return remote_part
+        except ts.TrustConflictError as exc:
             comp["status"] = "conflict"
             comp["message"] = f"Trust history rejected thunk.org release {th_ver.release_sequence}: {exc}"
+            remote_part["verified"] = False
+            remote_part["latest_version"] = None
+            remote_part["check_error"] = comp["message"]
+            return remote_part
+        except ts.TrustStateError as exc:
+            comp["status"] = "error"
+            comp["message"] = f"Trust state storage error for thunk.org release {th_ver.release_sequence}: {exc}"
             remote_part["verified"] = False
             remote_part["latest_version"] = None
             remote_part["check_error"] = comp["message"]
@@ -1824,9 +1905,25 @@ def _compare_with_thunk(
     # GitHub is ahead of thunk.org: retain the newer authenticated GitHub record.
     try:
         ts.observe_verified_release(tpath, gh_ver, installed_version=installed_version, env=environ)
-    except ts.TrustStateError as exc:
+    except ts.TrustRollbackError as exc:
+        comp["status"] = "github_behind"
+        comp["message"] = (
+            f"GitHub release {gh_ver.release_sequence} is behind previously verified history ({exc})."
+        )
+        remote_part["verified"] = False
+        remote_part["latest_version"] = None
+        remote_part["check_error"] = comp["message"]
+        return remote_part
+    except ts.TrustConflictError as exc:
         comp["status"] = "conflict"
         comp["message"] = f"Trust history rejected GitHub release {gh_ver.release_sequence}: {exc}"
+        remote_part["verified"] = False
+        remote_part["latest_version"] = None
+        remote_part["check_error"] = comp["message"]
+        return remote_part
+    except ts.TrustStateError as exc:
+        comp["status"] = "error"
+        comp["message"] = f"Trust state storage error for GitHub release {gh_ver.release_sequence}: {exc}"
         remote_part["verified"] = False
         remote_part["latest_version"] = None
         remote_part["check_error"] = comp["message"]
@@ -1927,26 +2024,38 @@ def check_for_update(
     else:
         cached = _check_cache.get(cache_key)
         cache_valid = False
+        cache_trust_error: Optional[str] = None
         if not force and cached is not None and time.monotonic() - cached[0] < CHECK_CACHE_TTL_SECONDS:
             cand = cached[1]
             try:
                 ts = _load_local_module("trust_state")
                 on_disk = ts.read_trust_record(trust_state_path(host, environ), host=host, env=environ)
-            except Exception:
-                on_disk = None
-            # Validate cached entry against on-disk release-trust.json on every hit.
-            if on_disk is None:
-                cache_valid = True
-            elif (
-                cand.get("bootstrap_generation") == on_disk.bootstrap_generation
-                and cand.get("key_epoch") == on_disk.current_key_epoch
-                and cand.get("release_sequence") == on_disk.highest_release_sequence
-                and cand.get("manifest_sha256") == on_disk.manifest_sha256
-            ):
-                cache_valid = True
-            else:
+            except Exception as exc:
                 _check_cache.pop(cache_key, None)
-        if cache_valid and cached is not None:
+                cache_trust_error = f"Could not validate cached update check against release-trust.json: {exc}"
+                on_disk = None
+            else:
+                # Fail closed when release-trust.json has a persisted conflict or diverged.
+                if on_disk is None:
+                    cache_valid = True
+                elif (
+                    on_disk.conflict is None
+                    and cand.get("bootstrap_generation") == on_disk.bootstrap_generation
+                    and cand.get("key_epoch") == on_disk.current_key_epoch
+                    and cand.get("release_sequence") == on_disk.highest_release_sequence
+                    and cand.get("manifest_sha256") == on_disk.manifest_sha256
+                ):
+                    cache_valid = True
+                else:
+                    _check_cache.pop(cache_key, None)
+        if cache_trust_error is not None:
+            remote_part = {
+                "checked_at": _now_iso(),
+                "latest_version": None,
+                "verified": False,
+                "check_error": cache_trust_error,
+            }
+        elif cache_valid and cached is not None:
             remote_part = dict(cached[1])
         else:
             remote_part = {"checked_at": _now_iso()}
@@ -1998,7 +2107,15 @@ def check_for_update(
             except Exception as exc:
                 remote_part["latest_version"] = None
                 remote_part["verified"] = False
-                remote_part["check_error"] = f"Could not verify signed release from {url}: {exc}"
+                # Map authenticated rollback (lagging mirror) distinctly from verification failures.
+                ts_mod = sys.modules.get("trust_state")
+                if ts_mod is not None and isinstance(exc, getattr(ts_mod, "TrustRollbackError", ())):
+                    remote_part["github_behind"] = True
+                    remote_part["check_error"] = (
+                        f"GitHub serves an older authenticated release that is behind previously verified history: {exc}"
+                    )
+                else:
+                    remote_part["check_error"] = f"Could not verify signed release from {url}: {exc}"
             if "check_error" not in remote_part:
                 _check_cache[cache_key] = (time.monotonic(), remote_part)
             else:

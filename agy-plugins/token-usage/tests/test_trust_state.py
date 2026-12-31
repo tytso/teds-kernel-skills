@@ -578,6 +578,67 @@ class TestTrustStatePersistence(unittest.TestCase):
                     pass
             self.assertNotIsInstance(io_ctx.exception, self_update.UpdateLockBusyError)
 
+    def test_saved_floor_separated_from_transition_floor_and_conflict_merging(self) -> None:
+        # 1. Delayed key rotation: observe old-key seq 44, then resolve_starting_keys keeps
+        #    transition floor at 1 (NOT 44), allowing a transition with not_before_release_seq=43.
+        rel44 = _make_release(host="agy", seq=44, version="1.7.0", key_epoch=1)
+        ts.observe_verified_release(self.trust_path, rel44, installed_version="1.6.1")
+        rec44 = ts.read_trust_record(self.trust_path, host="agy")
+        assert rec44 is not None
+        baked = rm.TrustedKeys(1, 1, b"\x11" * 32, b"\x22" * 1952, min_release_sequence=1)
+        start, _ = ts.resolve_starting_keys(baked, rec44)
+        self.assertEqual(start.min_release_sequence, 1)
+
+        # Release 45 carrying epoch 2 with transition floor 43 succeeds;
+        # afterwards transition floor becomes 43 (NOT 45), while rollback rejects seq 44.
+        ep2_keys = rm.TrustedKeys(1, 2, b"\x33" * 32, b"\x44" * 1952, min_release_sequence=43)
+        hosts = {h: rm.HostReleaseEntry(h, "a" * 40, "1.7.1", f"{h}-1.7.1.zip", 10, "b" * 64) for h in rm.KNOWN_HOSTS}
+        rel45 = rm.VerifiedRelease(
+            "token-usage", "stable", 1, 2, 45, "c" * 40, b"m45", "e" * 64, hosts, hosts["agy"], ep2_keys,
+            transition_digests=((2, "f" * 64),),
+        )
+        ts.observe_verified_release(self.trust_path, rel45, installed_version="1.7.0")
+        rec45 = ts.read_trust_record(self.trust_path, host="agy")
+        assert rec45 is not None
+        self.assertEqual(rec45.last_transition_floor, 43)
+        start2, _ = ts.resolve_starting_keys(baked, rec45)
+        self.assertEqual(start2.min_release_sequence, 43)
+        self.assertEqual(start2.key_epoch, 2)
+        with self.assertRaises(ts.TrustRollbackError):
+            ts.observe_verified_release(self.trust_path, rel44, installed_version="1.7.0")
+
+        # 2. Conflict merging: key_fork is never downgraded by manifest_collision (both orders).
+        p_a = self.base / "conflict-a" / "release-trust.json"
+        ts.record_conflict(p_a, host="agy", kind="key_fork", reason="fork", sequence=45)
+        ts.record_conflict(p_a, host="agy", kind="manifest_collision", reason="coll", sequence=43)
+        ra = ts.read_trust_record(p_a, host="agy")
+        assert ra is not None and ra.conflict is not None
+        self.assertEqual(ra.conflict["kind"], "key_fork")
+        self.assertEqual(ra.conflict["sequence"], 45)
+
+        p_b = self.base / "conflict-b" / "release-trust.json"
+        ts.record_conflict(p_b, host="agy", kind="manifest_collision", reason="coll", sequence=43)
+        ts.record_conflict(p_b, host="agy", kind="key_fork", reason="fork", sequence=41)
+        rb = ts.read_trust_record(p_b, host="agy")
+        assert rb is not None and rb.conflict is not None
+        self.assertEqual(rb.conflict["kind"], "key_fork")
+        self.assertEqual(rb.conflict["sequence"], 43)
+
+        # Stale-generation writer rejected.
+        p_gen = self.base / "conflict-gen" / "release-trust.json"
+        ts.record_conflict(p_gen, host="agy", kind="manifest_collision", reason="g2", sequence=10, bootstrap_generation=2)
+        with self.assertRaises(ts.TrustRollbackError):
+            ts.record_conflict(p_gen, host="agy", kind="key_fork", reason="g1", sequence=20, bootstrap_generation=1)
+
+        # Fresh profile rotated collision (key_epoch > 1, no active_keys) stores epoch=1 so reads work.
+        p_fresh = self.base / "conflict-fresh" / "release-trust.json"
+        ts.record_conflict(p_fresh, host="agy", kind="manifest_collision", reason="fresh", sequence=50, key_epoch=3)
+        rf = ts.read_trust_record(p_fresh, host="agy")
+        assert rf is not None
+        self.assertEqual(rf.current_key_epoch, 1)
+        start_f, _ = ts.resolve_starting_keys(baked, rf)
+        self.assertEqual(start_f.key_epoch, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

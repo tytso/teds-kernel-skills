@@ -29,6 +29,7 @@ import os
 import re
 import stat
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -64,6 +65,7 @@ class TrustRecord:
     active_ed25519_public_key_b64: Optional[str] = None
     active_ml_dsa_65_public_key_b64: Optional[str] = None
     transition_digests: Tuple[Tuple[int, str], ...] = ()
+    last_transition_floor: Optional[int] = None
     conflict: Optional[Dict[str, Any]] = None
 
 
@@ -439,6 +441,10 @@ def _entry_to_record(key: str, entry: Any) -> TrustRecord:
             raise TrustStateError("Corrupt transition_digests entry in trust state")
         td_items.append((int(k), v))
     td_items.sort()
+    raw_ltf = entry.get("last_transition_floor")
+    last_transition_floor: Optional[int] = None
+    if raw_ltf is not None:
+        last_transition_floor = _validate_int(raw_ltf, "last_transition_floor", 1)
     raw_conflict = entry.get("conflict")
     if raw_conflict is not None:
         if (
@@ -458,6 +464,7 @@ def _entry_to_record(key: str, entry: Any) -> TrustRecord:
         active_ed25519_public_key_b64=ed_b64,
         active_ml_dsa_65_public_key_b64=ml_b64,
         transition_digests=tuple(td_items),
+        last_transition_floor=last_transition_floor,
         conflict=dict(raw_conflict) if raw_conflict is not None else None,
     )
 
@@ -478,6 +485,8 @@ def _record_to_entry(rec: TrustRecord) -> Dict[str, Any]:
         out["active_ml_dsa_65_public_key_b64"] = rec.active_ml_dsa_65_public_key_b64
     if rec.transition_digests:
         out["transition_digests"] = {str(k): v for k, v in rec.transition_digests}
+    if rec.last_transition_floor is not None:
+        out["last_transition_floor"] = rec.last_transition_floor
     if rec.conflict is not None:
         out["conflict"] = dict(rec.conflict)
     return out
@@ -505,21 +514,29 @@ def read_trust_record(
     return _entry_to_record(key, entries[key])
 
 
+_LOAD_SU_LOCK = threading.RLock()
+
+
 def _load_self_update() -> Any:
     import importlib.util
     import sys
 
-    existing = sys.modules.get("self_update")
-    if existing is not None:
-        return existing
-    path = Path(__file__).resolve().parent / "self_update.py"
-    spec = importlib.util.spec_from_file_location("self_update", str(path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not locate self_update.py at {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["self_update"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    with _LOAD_SU_LOCK:
+        existing = sys.modules.get("self_update")
+        if existing is not None:
+            return existing
+        path = Path(__file__).resolve().parent / "self_update.py"
+        spec = importlib.util.spec_from_file_location("self_update", str(path))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not locate self_update.py at {path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["self_update"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop("self_update", None)
+            raise
+        return mod
 
 
 def _decode_persisted_pubkey(b64_val: str, label: str, expected_len: int) -> bytes:
@@ -553,20 +570,21 @@ def resolve_starting_keys(baked_root_keys: Any, trust_record: Optional[TrustReco
             f"Refusing downgrade to older bootstrap_generation "
             f"({baked_root_keys.bootstrap_generation} < {trust_record.bootstrap_generation})"
         )
-    saved_floor = max(
-        getattr(baked_root_keys, "min_release_sequence", 1),
-        trust_record.highest_release_sequence,
-        1,
-    )
+    # Keep transition floor separate from highest_release_sequence so delayed
+    # key rotations (not_before_release_seq <= highest_release_sequence) and
+    # authenticated lag reporting work without weakening rollback enforcement
+    # inside observe_verified_release().
+    baked_floor = max(getattr(baked_root_keys, "min_release_sequence", 1), 1)
     if baked_root_keys.bootstrap_generation > trust_record.bootstrap_generation:
         recov = type(baked_root_keys)(
             bootstrap_generation=baked_root_keys.bootstrap_generation,
             key_epoch=baked_root_keys.key_epoch,
             ed25519_public_key=baked_root_keys.ed25519_public_key,
             ml_dsa_65_public_key=baked_root_keys.ml_dsa_65_public_key,
-            min_release_sequence=saved_floor,
+            min_release_sequence=baked_floor,
         )
         return recov, {}
+    transition_floor = max(baked_floor, trust_record.last_transition_floor or 0)
     known_digests = dict(trust_record.transition_digests)
     if trust_record.current_key_epoch > baked_root_keys.key_epoch:
         if not trust_record.active_ed25519_public_key_b64 or not trust_record.active_ml_dsa_65_public_key_b64:
@@ -583,7 +601,7 @@ def resolve_starting_keys(baked_root_keys: Any, trust_record: Optional[TrustReco
                 key_epoch=trust_record.current_key_epoch,
                 ed25519_public_key=ed_pub,
                 ml_dsa_65_public_key=ml_pub,
-                min_release_sequence=saved_floor,
+                min_release_sequence=transition_floor,
             )
         except ValueError as exc:
             raise TrustStateError(f"Corrupt persisted active keys: {exc}") from None
@@ -593,7 +611,7 @@ def resolve_starting_keys(baked_root_keys: Any, trust_record: Optional[TrustReco
         key_epoch=baked_root_keys.key_epoch,
         ed25519_public_key=baked_root_keys.ed25519_public_key,
         ml_dsa_65_public_key=baked_root_keys.ml_dsa_65_public_key,
-        min_release_sequence=saved_floor,
+        min_release_sequence=transition_floor,
     )
     return carried, known_digests
 
@@ -656,6 +674,34 @@ def enroll_bootstrap_generation(
         return True
 
 
+def _merge_conflict(
+    existing: Optional[Dict[str, Any]],
+    incoming: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Merge conflicts monotonically: never let manifest_collision downgrade key_fork."""
+    if existing is None:
+        return dict(incoming)
+    ex_kind = existing.get("kind")
+    in_kind = incoming.get("kind")
+    ex_seq = existing.get("sequence") if isinstance(existing.get("sequence"), int) else None
+    in_seq = incoming.get("sequence") if isinstance(incoming.get("sequence"), int) else None
+    max_seq = max(s for s in (ex_seq, in_seq) if s is not None) if (ex_seq is not None or in_seq is not None) else None
+    if ex_kind == "key_fork" and in_kind != "key_fork":
+        merged = dict(existing)
+        if max_seq is not None:
+            merged["sequence"] = max_seq
+        return merged
+    if in_kind == "key_fork" and ex_kind != "key_fork":
+        merged = dict(incoming)
+        if max_seq is not None:
+            merged["sequence"] = max_seq
+        return merged
+    merged = dict(incoming if (in_seq or 0) >= (ex_seq or 0) else existing)
+    if max_seq is not None:
+        merged["sequence"] = max_seq
+    return merged
+
+
 def record_conflict(
     trust_path: Path,
     *,
@@ -666,13 +712,17 @@ def record_conflict(
     sequence: Optional[int] = None,
     bootstrap_generation: int = 1,
     key_epoch: int = 1,
+    active_keys: Optional[Any] = None,
     lock_timeout: float = 1.5,
     env: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Persist an authenticated conflict under lock (key_fork or manifest_collision).
 
     Call ONLY for cryptographically verified conflicts, never for unverified or
-    incomplete network responses.
+    incomplete network responses. Merges conflicts so ``key_fork`` is never
+    overwritten by ``manifest_collision``, retains the highest collision
+    sequence, rejects stale-generation writers, and never stores an advanced
+    ``current_key_epoch`` on a fresh profile without authenticated active keys.
     """
     if kind not in ("manifest_collision", "key_fork"):
         raise ValueError(f"Unsupported conflict kind: {kind!r}")
@@ -687,17 +737,32 @@ def record_conflict(
         if sequence is not None:
             conflict_doc["sequence"] = int(sequence)
         if existing is None:
+            has_keys = active_keys is not None and hasattr(active_keys, "ed25519_public_key") and hasattr(active_keys, "ml_dsa_65_public_key")
+            stored_epoch = key_epoch if (key_epoch <= 1 or has_keys) else 1
+            ed_b64 = base64.b64encode(active_keys.ed25519_public_key).decode("ascii") if has_keys else None
+            ml_b64 = base64.b64encode(active_keys.ml_dsa_65_public_key).decode("ascii") if has_keys else None
             rec = TrustRecord(
                 host=host,
                 channel=channel,
                 bootstrap_generation=bootstrap_generation,
-                current_key_epoch=key_epoch,
+                current_key_epoch=stored_epoch,
                 highest_release_sequence=0,
                 manifest_sha256="",
                 last_observed_host_version="",
+                active_ed25519_public_key_b64=ed_b64,
+                active_ml_dsa_65_public_key_b64=ml_b64,
                 conflict=conflict_doc,
             )
         else:
+            if bootstrap_generation < existing.bootstrap_generation:
+                raise TrustRollbackError(
+                    f"Refusing conflict write from stale bootstrap_generation "
+                    f"({bootstrap_generation} < {existing.bootstrap_generation})"
+                )
+            merged_conflict = _merge_conflict(
+                existing.conflict if bootstrap_generation == existing.bootstrap_generation else None,
+                conflict_doc,
+            )
             rec = TrustRecord(
                 host=existing.host,
                 channel=existing.channel,
@@ -709,13 +774,14 @@ def record_conflict(
                 active_ed25519_public_key_b64=existing.active_ed25519_public_key_b64,
                 active_ml_dsa_65_public_key_b64=existing.active_ml_dsa_65_public_key_b64,
                 transition_digests=existing.transition_digests,
-                conflict=conflict_doc,
+                last_transition_floor=existing.last_transition_floor,
+                conflict=merged_conflict,
             )
         entries[key] = _record_to_entry(rec)
         payload = (
             json.dumps({"format": TRUST_STATE_FORMAT, "entries": entries}, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
-        _write_hardened_atomic(trust_path, payload)
+        _write_hardened_atomic(trust_path, payload, env=env)
 
 
 def observe_verified_release_locked(
@@ -800,6 +866,14 @@ def observe_verified_release_locked(
                 raise TrustConflictError(f"Forked key transition record for epoch {ep}")
             merged_td[ep] = dig
 
+    cand_floor = max(int(getattr(verified_release.active_keys, "min_release_sequence", 1) or 1), 1)
+    if existing is not None and new_gen == existing.bootstrap_generation and existing.last_transition_floor is not None:
+        new_transition_floor: Optional[int] = max(existing.last_transition_floor, cand_floor)
+    else:
+        new_transition_floor = cand_floor if (transition_digests or cand_floor > 1) else (
+            existing.last_transition_floor if (existing is not None and new_gen == existing.bootstrap_generation) else None
+        )
+
     is_retry = (
         existing is not None
         and existing.bootstrap_generation == new_gen
@@ -812,6 +886,7 @@ def observe_verified_release_locked(
         or new_epoch > existing.current_key_epoch
         or new_seq > existing.highest_release_sequence
         or tuple(sorted(merged_td.items())) != existing.transition_digests
+        or new_transition_floor != existing.last_transition_floor
         or pending_conflict != existing.conflict
     )
 
@@ -830,6 +905,7 @@ def observe_verified_release_locked(
             verified_release.active_keys.ml_dsa_65_public_key
         ).decode("ascii"),
         transition_digests=tuple(sorted(merged_td.items())),
+        last_transition_floor=new_transition_floor,
         conflict=pending_conflict,
     )
     if advanced or existing is None:
@@ -837,7 +913,7 @@ def observe_verified_release_locked(
         payload = (
             json.dumps({"format": TRUST_STATE_FORMAT, "entries": entries}, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
-        _write_hardened_atomic(trust_path, payload)
+        _write_hardened_atomic(trust_path, payload, env=env)
 
     should_install = False
     if installed_version is not None:

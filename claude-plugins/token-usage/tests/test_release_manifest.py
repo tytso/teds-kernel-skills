@@ -2356,15 +2356,19 @@ class TestKeyTransitionsAndRecovery(unittest.TestCase):
             self.assertEqual(recov_keys.bootstrap_generation, 2)
             self.assertEqual(recov_td, {})
 
-            # resolve_starting_keys carries the saved sequence floor (50), so
-            # verify_release_envelope rejects s49 before even reaching trust_state.
-            with self.assertRaises(rm.ManifestError):
-                rm.verify_release_envelope(
-                    self._build_env("env_g2_s49_rollback", []),
-                    host="agy",
-                    trusted_keys=recov_keys,
-                )
-            # Even if verified against raw gen2_root, observe_verified_release rejects rollback.
+            # resolve_starting_keys keeps highest_release_sequence (50) separate from
+            # the transition floor so delayed rotations and authenticated lag reporting
+            # work; verify_release_envelope authenticates s49, and
+            # observe_verified_release rejects the rollback with TrustRollbackError.
+            self.assertEqual(recov_keys.min_release_sequence, max(getattr(self.gen2_root, "min_release_sequence", 1), 1))
+            rel_g2_old_recov = rm.verify_release_envelope(
+                self._build_env("env_g2_s49_rollback", []),
+                host="agy",
+                trusted_keys=recov_keys,
+            )
+            with self.assertRaises(ts.TrustRollbackError):
+                ts.observe_verified_release(trust_path, rel_g2_old_recov, installed_version="1.8.0")
+            # Raw gen2_root behaves identically.
             rel_g2_old = rm.verify_release_envelope(
                 self._build_env("env_g2_s49_rollback", []),
                 host="agy",
