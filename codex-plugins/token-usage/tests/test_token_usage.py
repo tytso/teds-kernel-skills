@@ -3483,8 +3483,9 @@ class TestCodexAdminCleanup(unittest.TestCase):
             )
             self.assertEqual(proc2.returncode, 0, proc2.stderr or proc2.stdout)
             out2 = json.loads(proc2.stdout)
-            self.assertTrue(out2.get("local_marketplace_removed"))
-            self.assertFalse(live_mp.exists())
+            self.assertFalse(out2.get("local_marketplace_removed"))
+            self.assertTrue((live_mp / "sentinel.txt").is_file())
+            self.assertTrue(any("local marketplace" in w.lower() for w in out2.get("warnings", [])))
 
 
 class TestSelfUpdatePanelUi(unittest.TestCase):

@@ -275,18 +275,55 @@ def _atomic_write_text(path: Path, text: str) -> bool:
         return False
 
 
-def _read_prev_statusline(prefs_paths: List[Path]) -> Any:
+def _read_statusline_meta(prefs_paths: List[Path]) -> Tuple[Any, Optional[str]]:
     for p in prefs_paths:
         try:
             st = os.lstat(str(p))
             if _is_link(st) or not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
                 continue
             data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and "_previous_statusline" in data:
-                return data["_previous_statusline"]
+            if isinstance(data, dict) and ("_previous_statusline" in data or "_statusline_command" in data):
+                saved_cmd = data.get("_statusline_command")
+                return data.get("_previous_statusline"), saved_cmd if isinstance(saved_cmd, str) else None
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
-    return None
+    return None, None
+
+
+def _read_prev_statusline(prefs_paths: List[Path]) -> Any:
+    prev, _ = _read_statusline_meta(prefs_paths)
+    return prev
+
+
+_CTL_STATUSLINE_PATH_RE = re.compile(
+    r"(?:^|/)(?:teds-token-usage/(?:releases/[^/]+|token-usage/[^/]+)|(?:claude|agy|codex)-token-usage-[^/]+|token-usage)/scripts/statusline\.py$"
+)
+_CTL_SHELL_META_RE = re.compile(r"[|;&\n\r`<>]|\$\(")
+_CTL_PYTHON_BIN_RE = re.compile(r"^python(?:3(?:\.\d+)?)?(?:\.exe)?$", re.IGNORECASE)
+
+
+def _is_owned_statusline_command(command: Any, saved_command: Optional[str] = None) -> bool:
+    import shlex
+
+    if not isinstance(command, str) or not command.strip():
+        return False
+    stripped = command.strip()
+    if isinstance(saved_command, str) and saved_command.strip() and stripped == saved_command.strip():
+        return True
+    if _CTL_SHELL_META_RE.search(stripped):
+        return False
+    try:
+        tokens = shlex.split(stripped, posix=(os.name != "nt"))
+    except ValueError:
+        return False
+    if len(tokens) != 2:
+        return False
+    exe_base = os.path.basename(tokens[0].replace("\\", "/"))
+    if not _CTL_PYTHON_BIN_RE.fullmatch(exe_base):
+        return False
+    target = tokens[1].strip('"').strip("'")
+    norm_target = os.path.normcase(os.path.normpath(target)).replace("\\", "/")
+    return bool(_CTL_STATUSLINE_PATH_RE.search(norm_target))
 
 
 def _cleanup_json_settings(
@@ -294,6 +331,7 @@ def _cleanup_json_settings(
     *,
     remove_claude_allow: bool = False,
     prev_statusline: Any = None,
+    saved_command: Optional[str] = None,
 ) -> bool:
     try:
         st = os.lstat(str(settings_path))
@@ -306,14 +344,12 @@ def _cleanup_json_settings(
         return False
     changed = False
     sl = data.get("statusLine")
-    if isinstance(sl, dict):
-        cmd = str(sl.get("command") or "").replace("\\", "/")
-        if "token-usage/scripts/statusline.py" in cmd:
-            if isinstance(prev_statusline, dict) and prev_statusline:
-                data["statusLine"] = prev_statusline
-            else:
-                data.pop("statusLine", None)
-            changed = True
+    if isinstance(sl, dict) and _is_owned_statusline_command(sl.get("command"), saved_command=saved_command):
+        if isinstance(prev_statusline, dict) and prev_statusline:
+            data["statusLine"] = prev_statusline
+        else:
+            data.pop("statusLine", None)
+        changed = True
     if remove_claude_allow and isinstance(data.get("permissions"), dict):
         allow = data["permissions"].get("allow")
         if isinstance(allow, list):
@@ -517,17 +553,37 @@ def _standalone_cleanup(*, yes: bool) -> int:
         print(f"  Cleaned Antigravity statusLine in {agy_settings}")
 
     claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or str(HOME / ".claude"))
-    claude_prev = _read_prev_statusline([
+    claude_prev, claude_saved_cmd = _read_statusline_meta([
         claude_dir / "plugins" / "data" / "token-usage-teds-token-usage" / "preferences.json",
         claude_dir / "plugins" / "data" / "token-usage" / "preferences.json",
     ])
-    if _cleanup_json_settings(claude_dir / "settings.json", remove_claude_allow=True, prev_statusline=claude_prev):
+    if _cleanup_json_settings(
+        claude_dir / "settings.json",
+        remove_claude_allow=True,
+        prev_statusline=claude_prev,
+        saved_command=claude_saved_cmd,
+    ):
         print(f"  Cleaned Claude Code settings in {claude_dir / 'settings.json'}")
 
     codex_dir = Path(os.environ.get("CODEX_HOME") or str(HOME / ".codex"))
     codex_prev = _read_prev_statusline([codex_dir / "plugins" / "data" / "token-usage" / "preferences.json"])
     if _cleanup_codex_toml(codex_dir / "config.toml", prev_statusline=codex_prev):
         print(f"  Cleaned Codex statusline in {codex_dir / 'config.toml'}")
+
+    # Clean orphaned local-marketplaces/teds-token-usage directories now that host plugins are removed.
+    import shutil
+    for mp_dir in (
+        claude_dir / "plugins" / "local-marketplaces" / "teds-token-usage",
+        codex_dir / "plugins" / "local-marketplaces" / "teds-token-usage",
+    ):
+        if os.path.lexists(str(mp_dir)):
+            try:
+                mst = os.lstat(str(mp_dir))
+                if not _is_link(mst) and stat.S_ISDIR(mst.st_mode) and (not hasattr(os, "getuid") or mst.st_uid == os.getuid()):
+                    shutil.rmtree(mp_dir)
+                    print(f"  Removed orphaned local marketplace {mp_dir}")
+            except OSError as exc:
+                print(f"  Note: could not remove orphaned local marketplace {mp_dir}: {exc}", file=sys.stderr)
 
     removed_rollups = _cleanup_rollups()
     print(f"  Removed {removed_rollups} rollup/archive file(s).")
@@ -866,6 +922,13 @@ def _other_harnesses_installed(env: Mapping[str, str]) -> bool:
                 return True
         except OSError:
             pass
+    claude_local_mp = claude_base / "plugins" / "local-marketplaces" / "teds-token-usage" / "releases"
+    if claude_local_mp.is_dir():
+        try:
+            if any((c / "scripts" / "token_usage_admin.py").is_file() for c in claude_local_mp.iterdir() if c.is_dir()):
+                return True
+        except OSError:
+            pass
     codex_base = Path(env.get("CODEX_HOME") or str(home / ".codex"))
     codex_cache = codex_base / "plugins" / "cache" / "teds-token-usage" / "token-usage"
     if codex_cache.is_dir():
@@ -874,6 +937,8 @@ def _other_harnesses_installed(env: Mapping[str, str]) -> bool:
                 return True
         except OSError:
             pass
+    if (codex_base / "plugins" / "local-marketplaces" / "teds-token-usage" / "scripts" / "token_usage_admin.py").is_file():
+        return True
     return False
 
 
@@ -1542,6 +1607,17 @@ def _cmd_prepare_uninstall(args: argparse.Namespace, env: Dict[str, str]) -> int
         summary["state_dir_removed"] = removed_state
         if state_err:
             summary["errors"].append(f"state_dir: {state_err}")
+        # Also remove confirmed legacy direct-CLI update state dir when default profile matches.
+        legacy_update = preferences._resolve_home_dir(env=env) / ".gemini" / "config" / "token-usage-update"
+        if (
+            os.path.lexists(str(legacy_update))
+            and not _is_forbidden_state_dir(legacy_update, env)
+            and not (env.get("TOKEN_USAGE_UPDATE_STATE_DIR") or "").strip()
+        ):
+            leg_removed, leg_err = _remove_owned_state_dir(legacy_update, env)
+            summary["legacy_update_dir_removed"] = leg_removed
+            if leg_err:
+                summary["errors"].append(f"legacy_update_dir: {leg_err}")
 
     if getattr(args, "format", "text") == "json":
         print(json.dumps(summary, indent=2))

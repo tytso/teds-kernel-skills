@@ -76,6 +76,7 @@ SECURITY_SETTING_KEYS = frozenset(
 )
 HOST_CONFIG_KEYS = frozenset({"cli_bin", "disable_self_update", "model_catalog"})
 PREVIOUS_STATUSLINE_META_KEY = "_previous_statusline"
+STATUSLINE_COMMAND_META_KEY = "_statusline_command"
 PANEL_PERMISSIONS_VERSION_KEY = "_panel_permissions_version"
 PANEL_PERMISSIONS_NOTICE_KEY = "_panel_permissions_notice"
 PANEL_PERMISSIONS_OPT_IN_KEY = "_panel_permissions_opt_in"
@@ -855,30 +856,80 @@ def build_statusline_command(
 
 
 _CLAUDE_STATUSLINE_PATH_RE = re.compile(
-    r"teds-token-usage/(?:releases/[^/\"'\s]+|token-usage/[^/\"'\s]+)/scripts/statusline\.py"
+    r"(?:^|/)(?:teds-token-usage/(?:releases/[^/]+|token-usage/[^/]+)|(?:claude|agy|codex)-token-usage-[^/]+|token-usage)/scripts/statusline\.py$"
 )
+_SHELL_META_RE = re.compile(r"[|;&\n\r`<>]|\$\(")
+_PYTHON_BIN_RE = re.compile(r"^python(?:3(?:\.\d+)?)?(?:\.exe)?$", re.IGNORECASE)
 
 
-def _is_our_statusline_command(command: Any, script_path: Path) -> bool:
+def _is_our_statusline_command(
+    command: Any,
+    script_path: Path,
+    *,
+    saved_command: Optional[str] = None,
+) -> bool:
+    """Return True only when command is strictly this plugin's own statusLine command.
+
+    Matches either the exact persisted ``_statusline_command`` or a complete
+    two-token ``python[3] <managed-or-reviewed-statusline.py>`` invocation
+    with no shell pipelines, chaining, or wrappers.
+    """
     if not isinstance(command, str) or not command.strip():
         return False
-    norm_cmd = os.path.normcase(command.strip())
-    if os.path.normcase(str(script_path)) in norm_cmd:
+    stripped = command.strip()
+    if isinstance(saved_command, str) and saved_command.strip() and stripped == saved_command.strip():
         return True
-    slash_cmd = norm_cmd.replace("\\", "/")
-    return "token-usage/scripts/statusline.py" in slash_cmd or bool(
-        _CLAUDE_STATUSLINE_PATH_RE.search(slash_cmd)
+    if _SHELL_META_RE.search(stripped):
+        return False
+    try:
+        tokens = shlex.split(stripped, posix=(os.name != "nt"))
+    except ValueError:
+        return False
+    if len(tokens) != 2:
+        return False
+    exe_base = os.path.basename(tokens[0].replace("\\", "/"))
+    if not _PYTHON_BIN_RE.fullmatch(exe_base):
+        return False
+    target = tokens[1].strip('"').strip("'")
+    norm_target = os.path.normcase(os.path.normpath(target)).replace("\\", "/")
+    norm_script = os.path.normcase(os.path.normpath(str(script_path))).replace("\\", "/")
+    if norm_target == norm_script:
+        return True
+    return bool(_CLAUDE_STATUSLINE_PATH_RE.search(norm_target))
+
+
+def _is_active_managed_claude_root(
+    plugin_root: Optional[Path],
+    env: Mapping[str, str],
+) -> bool:
+    """Return True only when plugin_root is inside Claude's managed cache or local marketplace."""
+    try:
+        root = get_plugin_root(plugin_root=plugin_root, env=env).resolve()
+        cfg = get_claude_config_dir(env=env).resolve()
+    except (OSError, ValueError):
+        return False
+    managed_bases = (
+        cfg / "plugins" / "cache" / "teds-token-usage" / "token-usage",
+        cfg / "plugins" / "local-marketplaces" / "teds-token-usage" / "releases",
     )
+    for base in managed_bases:
+        try:
+            root.relative_to(base.resolve())
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def ensure_claude_statusline_synced(
     plugin_root: Optional[Path] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Re-point an existing token-usage statusLine to the active plugin root on startup.
+    """Re-point an existing token-usage statusLine to the active managed plugin root on startup.
 
     Honors ``TOKEN_USAGE_DISABLE_PREFS_WRITE``, ``get_profile_isolation_warning()``,
-    custom user statusLine commands, and saved previous settings under ``_settings_lock()``.
+    custom user statusLine commands/pipelines, and saved previous settings under
+    ``_settings_lock()``. Refuses to let ``--plugin-dir`` dev sessions hijack statusLine.
     """
     environ = env if env is not None else os.environ
     if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
@@ -886,6 +937,8 @@ def ensure_claude_statusline_synced(
     iso_warn = get_profile_isolation_warning(env=environ)
     if iso_warn is not None:
         return {"synced": False, "changed": False, "skipped": "profile_isolation", "error": iso_warn}
+    if not _is_active_managed_claude_root(plugin_root, environ):
+        return {"synced": True, "changed": False, "skipped": "unmanaged_plugin_root", "error": None}
     try:
         with _settings_lock(env=environ):
             settings_path = get_claude_settings_path(env=environ)
@@ -894,20 +947,33 @@ def ensure_claude_statusline_synced(
                 return {"synced": True, "changed": False, "skipped": "no_settings", "error": None}
             current = raw.get("statusLine")
             script_path = get_statusline_script_path(plugin_root=plugin_root, env=environ)
+            stored, _ = _read_stored_checked(get_preferences_path(env=environ))
+            saved_cmd = stored.get(STATUSLINE_COMMAND_META_KEY) if isinstance(stored, Mapping) else None
             if not isinstance(current, Mapping) or not _is_our_statusline_command(
-                current.get("command"), script_path
+                current.get("command"), script_path, saved_command=saved_cmd if isinstance(saved_cmd, str) else None
             ):
-                # Never overwrite a custom user statusLine command on startup.
+                # Never overwrite a custom user statusLine command or pipeline on startup.
                 return {"synced": True, "changed": False, "skipped": "custom_or_absent", "error": None}
             prefs = load_preferences(env=environ)
             if not prefs.get("statusline"):
                 return {"synced": True, "changed": False, "skipped": "disabled", "error": None}
-            return sync_claude_statusline(
+            sync_res = sync_claude_statusline(
                 True,
                 plugin_root=plugin_root,
                 env=environ,
                 previous_statusline=prefs.get("previous_statusline"),
+                saved_command=saved_cmd if isinstance(saved_cmd, str) else None,
             )
+            if sync_res.get("synced") and sync_res.get("changed") and isinstance(sync_res.get("command"), str):
+                cur_disk = dict(stored) if isinstance(stored, Mapping) else {}
+                cur_disk[STATUSLINE_COMMAND_META_KEY] = sync_res["command"]
+                _atomic_write_json(
+                    get_preferences_path(env=environ),
+                    cur_disk,
+                    file_mode=0o600,
+                    restrict_parent_dir=_is_own_state_dir(get_preferences_path(env=environ).parent, environ),
+                )
+            return sync_res
     except (OSError, PermissionError, TimeoutError, ValueError) as exc:
         return {"synced": False, "changed": False, "error": str(exc)}
 
@@ -1006,6 +1072,7 @@ def sync_claude_statusline(
     plugin_root: Optional[Path] = None,
     env: Optional[Mapping[str, str]] = None,
     previous_statusline: Any = None,
+    saved_command: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Add or remove this plugin's `statusLine` entry in Claude Code's settings.
 
@@ -1044,7 +1111,7 @@ def sync_claude_statusline(
 
         current = raw.get("statusLine")
         current_is_ours = isinstance(current, Mapping) and _is_our_statusline_command(
-            current.get("command"), script_path
+            current.get("command"), script_path, saved_command=saved_command
         )
         if target:
             new_sl: Dict[str, Any] = dict(current) if current_is_ours else {}
@@ -1580,18 +1647,24 @@ def _save_preferences_locked(
     current.update(parsed_updates)
 
     statusline_sync: Optional[Dict[str, Any]] = None
+    saved_cmd = stored.get(STATUSLINE_COMMAND_META_KEY) if isinstance(stored, Mapping) else None
     if "statusline" in parsed_updates:
         statusline_sync = sync_claude_statusline(
             current["statusline"],
             plugin_root=plugin_root,
             env=environ,
             previous_statusline=previous_statusline,
+            saved_command=saved_cmd if isinstance(saved_cmd, str) else None,
         )
         if statusline_sync.get("synced"):
             if isinstance(statusline_sync.get("saved_previous"), Mapping):
                 previous_statusline = dict(statusline_sync["saved_previous"])
             elif statusline_sync.get("clear_previous"):
                 previous_statusline = None
+            if current["statusline"] and isinstance(statusline_sync.get("command"), str):
+                current[STATUSLINE_COMMAND_META_KEY] = statusline_sync["command"]
+            elif not current["statusline"]:
+                current.pop(STATUSLINE_COMMAND_META_KEY, None)
         else:
             # Keep the stored preference in step with what is on disk.
             current["statusline"] = not current["statusline"]

@@ -4165,9 +4165,15 @@ class TestStatuslineMigrationAndAdminCleanup(unittest.TestCase):
             data.mkdir()
             env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(cfg), "CLAUDE_PLUGIN_DATA": str(data)}
 
-            new_root = base / "new-plugin"
+            # Managed release root inside local-marketplaces/teds-token-usage/releases/
+            new_root = cfg / "plugins" / "local-marketplaces" / "teds-token-usage" / "releases" / "11-1.7.0"
             (new_root / "scripts").mkdir(parents=True)
             (new_root / "scripts" / "statusline.py").write_text("# new\n", encoding="utf-8")
+
+            # Unmanaged dev --plugin-dir checkout must NOT hijack statusLine
+            dev_root = base / "dev checkout"
+            (dev_root / "scripts").mkdir(parents=True)
+            (dev_root / "scripts" / "statusline.py").write_text("# dev\n", encoding="utf-8")
 
             # Enable statusline pref pointing to an old release path
             preferences.save_preferences({"statusline": True}, env=env)
@@ -4183,12 +4189,30 @@ class TestStatuslineMigrationAndAdminCleanup(unittest.TestCase):
             self.assertEqual(res_guarded.get("skipped"), "prefs_write_disabled")
             self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8"))["statusLine"]["command"], old_cmd)
 
-            # Migrates old teds-token-usage/releases/... path to active root
+            # Dev checkout (--plugin-dir) refuses to hijack statusLine
+            res_dev = preferences.ensure_claude_statusline_synced(plugin_root=dev_root, env=env)
+            self.assertEqual(res_dev.get("skipped"), "unmanaged_plugin_root")
+            self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8"))["statusLine"]["command"], old_cmd)
+
+            # Migrates old teds-token-usage/releases/... path to active managed root
             res_ok = preferences.ensure_claude_statusline_synced(plugin_root=new_root, env=env)
             self.assertTrue(res_ok.get("synced"))
             self.assertTrue(res_ok.get("changed"))
             updated_cmd = json.loads(settings_path.read_text(encoding="utf-8"))["statusLine"]["command"]
             self.assertIn(str(new_root / "scripts" / "statusline.py"), updated_cmd)
+
+            # Reviewed-install path (claude-token-usage-1.7.0/scripts/statusline.py) is recognized
+            reviewed_cmd = f'python3 "{base}/my reviewed dir/claude-token-usage-1.7.0/scripts/statusline.py"'
+            settings_path.write_text(json.dumps({"statusLine": {"type": "command", "command": reviewed_cmd}}), encoding="utf-8")
+            res_rev = preferences.ensure_claude_statusline_synced(plugin_root=new_root, env=env)
+            self.assertTrue(res_rev.get("changed"))
+
+            # Custom user pipeline wrapping our script is NEVER overwritten
+            pipe_cmd = f"{old_cmd} | jq -r '.text'"
+            settings_path.write_text(json.dumps({"statusLine": {"type": "command", "command": pipe_cmd}}), encoding="utf-8")
+            res_pipe = preferences.ensure_claude_statusline_synced(plugin_root=new_root, env=env)
+            self.assertEqual(res_pipe.get("skipped"), "custom_or_absent")
+            self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8"))["statusLine"]["command"], pipe_cmd)
 
             # Custom user statusLine command is never overwritten on startup
             custom_cmd = "my-custom-statusline --color"
@@ -4220,15 +4244,32 @@ class TestStatuslineMigrationAndAdminCleanup(unittest.TestCase):
             self.assertEqual(proc1.returncode, 0, proc1.stderr or proc1.stdout)
             self.assertTrue((live_mp / "sentinel.txt").is_file())
 
-            # Normal profile-scoped prepare-uninstall --yes --remove-state removes live_mp cleanly
+            # Normal profile-scoped prepare-uninstall --yes --remove-state ALSO preserves local-marketplaces/
+            # while Claude may still run in place; orphaned copies are cleaned by token-usage-ctl.
             proc2 = subprocess.run(
                 [sys.executable, str(admin_script), "prepare-uninstall", "--yes", "--remove-state", "--format", "json"],
                 env=env, capture_output=True, text=True, timeout=20,
             )
             self.assertEqual(proc2.returncode, 0, proc2.stderr or proc2.stdout)
             out2 = json.loads(proc2.stdout)
-            self.assertTrue(out2.get("local_marketplace_removed"))
-            self.assertFalse(live_mp.exists())
+            self.assertFalse(out2.get("local_marketplace_removed"))
+            self.assertTrue((live_mp / "sentinel.txt").is_file())
+            self.assertTrue(any("local marketplace" in w.lower() for w in out2.get("warnings", [])))
+
+            # Launcher _cleanup_json_settings cleans versioned releases/... paths and preserves pipelines
+            import token_usage_admin as tua
+            rendered = tua._LAUNCHER_TEMPLATE.replace("__DEFAULT_HARNESS__", json.dumps("claude")).replace("__HINT_SCRIPTS__", "[]")
+            ns: Dict[str, Any] = {}
+            exec(rendered, ns)  # noqa: S102
+            sfile = cfg / "settings.json"
+            v_cmd = f"python3 {cfg}/plugins/local-marketplaces/teds-token-usage/releases/10-1.6.0/scripts/statusline.py"
+            sfile.write_text(json.dumps({"statusLine": {"type": "command", "command": v_cmd}}), encoding="utf-8")
+            self.assertTrue(ns["_cleanup_json_settings"](sfile))
+            self.assertNotIn("statusLine", json.loads(sfile.read_text(encoding="utf-8")))
+            p_cmd = f"{v_cmd} | jq ."
+            sfile.write_text(json.dumps({"statusLine": {"type": "command", "command": p_cmd}}), encoding="utf-8")
+            self.assertFalse(ns["_cleanup_json_settings"](sfile))
+            self.assertEqual(json.loads(sfile.read_text(encoding="utf-8"))["statusLine"]["command"], p_cmd)
 
 
 class TestSelfUpdatePanelUi(unittest.TestCase):
