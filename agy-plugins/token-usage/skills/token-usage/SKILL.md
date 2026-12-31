@@ -12,8 +12,8 @@ description: >-
   cross-session and optional unified cross-harness leaderboards (ranking
   heaviest conversations across all time or any window, or combining opted-in
   Antigravity, Claude Code, and Codex profiles), a per-tool cost breakdown with
-  the turns and calls where cost spiked, and the remaining 5-hour and weekly
-  rolling quota. Also enables or disables the agy TUI live status line and
+  the turns and calls where cost spiked, and the remaining rolling quota
+  (such as 5-hour, 20-hour, and weekly buckets). Also enables or disables the agy TUI live status line and
   other token-usage plugin preferences, or prints setup/uninstall commands. Use
   when the user invokes /token-usage or asks how many tokens, how much it cost,
   how fast the model is generating (tok/s), which conversations used the most
@@ -31,7 +31,8 @@ Report exact token consumption, generation speed telemetry (effective tok/s),
 estimated API-equivalent USD cost (with cache savings), every model consumed by
 the current Antigravity conversation from its `transcript.jsonl` log (plus
 accessible subagent transcripts), historical cross-session leaderboards, and
-remaining 5-hour / weekly rolling quota from `agy usage --json`.
+remaining rolling quota (5-hour, 20-hour, weekly, or other duration buckets)
+from `agy usage --json`.
 
 In the **Antigravity App**, calling `get_conversation_token_usage` opens (or
 updates) the interactive **Token Usage** side panel (`aux_pane`, with a
@@ -72,7 +73,8 @@ the **Artifacts** side pane.
      user asks for heaviest conversations, top sessions, all-time/30d/7d spend
      or token rankings, or combined usage across harnesses/profiles) —
      Call `get_token_usage_leaderboard`, passing:
-     - `window`: `"all"` (default), `"30d"`, `"7d"`, `"24h"`, `"5h"`, or `"weekly"`
+     - `window`: `"all"` (default), `"30d"`, `"7d"`, `"24h"`, `"5h"`, `"weekly"`,
+       `"bucket:<dur>"` (e.g. `"bucket:20h"`), or `"<N>-hour"` (e.g. `"20-hour"`)
      - `quota_bucket`: optional harness quota bucket ID (e.g. `"gemini-5h"`,
        `"gemini-weekly"`, `"3p-5h"`, `"3p-weekly"`) to filter conversations and
        usage to that rolling bucket (`scope="harness"` only)

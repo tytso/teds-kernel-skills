@@ -502,7 +502,8 @@ LEADERBOARD_TOOL_DEFINITION: Dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "'all' (default), '<N>d' such as '7d' or '30d', a number of hours "
-                    "or '<N>h', '5h' (current 5-hour quota bucket), or 'weekly'. Ignored when quota_bucket is set."
+                    "or '<N>h', or a rolling quota bucket ('5h', 'weekly', 'bucket:<dur>', "
+                    "or '<N>-hour'). Ignored when quota_bucket is set."
                 ),
                 "default": "all",
             },
@@ -1282,6 +1283,7 @@ def _handle_leaderboard_tool(params: Mapping[str, Any], arguments: Mapping[str, 
                 f"Enable it in Preferences or run: {cmd}"
             )
 
+    parsed_window: Optional[Dict[str, Any]] = None
     try:
         validated_app_dir = (
             token_usage.validate_app_data_dir(app_data_dir)
@@ -1289,11 +1291,18 @@ def _handle_leaderboard_tool(params: Mapping[str, Any], arguments: Mapping[str, 
             else None
         )
         if quota_bucket is None:
-            token_usage.parse_time_window_spec(window)
+            parsed_window = token_usage.parse_time_window_spec(window)
     except ValueError as exc:
         return _tool_error(str(exc))
 
-    need_quota = bool(flags["include_quota"] or quota_bucket is not None)
+    explicit_no_quota = "include_quota" in arguments and arguments["include_quota"] is False
+    want_window_quota = bool(
+        scope == "harness"
+        and not explicit_no_quota
+        and parsed_window is not None
+        and parsed_window.get("is_quota_window")
+    )
+    need_quota = bool(flags["include_quota"] or quota_bucket is not None or want_window_quota)
     quota_data = (
         _get_quota_cached(force_refresh=flags["force_refresh_quota"])
         if need_quota

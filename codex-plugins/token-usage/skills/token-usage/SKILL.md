@@ -110,7 +110,7 @@ Only when the user asks for an artifact, dashboard, or HTML page:
 
 When the user asks about usage across threads, run the script with the
 requested window: a number of hours (default 24), a number of days such as
-`30d`, `5h`, `weekly`, or `all` for all time.
+`30d`, `5h`, `weekly`, `bucket:<dur>` / `<N>-hour`, or `all` for all time.
 
 ```bash
 python3 "<plugin>/scripts/token_usage.py" --all 24 --format markdown
@@ -130,8 +130,8 @@ fastest threads, all-time / 30-day / 7-day rankings, or combined totals across
 harnesses / profiles:
 
 1. Call `get_token_usage_leaderboard` with:
-   - `window`: `"all"` (default), `"30d"`, `"7d"`, a number of hours, `"5h"`, or
-     `"weekly"`
+   - `window`: `"all"` (default), `"30d"`, `"7d"`, a number of hours, `"5h"`,
+     `"weekly"`, `"bucket:<dur>"` (e.g. `"bucket:30d"`), or `"<N>-hour"`
    - `quota_bucket`: optional harness quota bucket ID (e.g. `"codex-5h"`,
      `"codex-weekly"`) to filter threads and usage to that rolling bucket
      (`scope="harness"` only)

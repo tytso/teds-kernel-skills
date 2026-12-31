@@ -5126,5 +5126,315 @@ class TestAdminWizardErrorVisibility(unittest.TestCase):
             self.assertIn(f"host.json         : {host_path} (not created)", text)
 
 
+class TestArbitraryRollingQuotaWindows(unittest.TestCase):
+    def _multi_window_quota(self, now: datetime) -> dict:
+        return token_usage.parse_agy_usage_json(
+            {
+                "status": "SUCCESS",
+                "response": "Fallback summary text",
+                "command": {
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Shared Pool",
+                                "description": "No direct buckets.",
+                                "buckets": [],
+                            },
+                            {
+                                "name": "Gemini Pro Models",
+                                "description": "Models within this group: Gemini Pro",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-pro-other",
+                                        "name": "Custom Tier Limit",
+                                        "window": "other",
+                                        "remaining_fraction": 0.5,
+                                        "reset_time": (now + timedelta(hours=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    },
+                                    {
+                                        "id": "gemini-pro-30d",
+                                        "name": "Thirty Day Limit Remaining",
+                                        "window": "30d",
+                                        "remaining_fraction": 0.92,
+                                        "reset_time": (now + timedelta(days=25)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    },
+                                    {
+                                        "id": "gemini-pro-20h",
+                                        "name": "Twenty Hour Limit Remaining",
+                                        "window": "20h",
+                                        "remaining_fraction": 0.85,
+                                        "reset_time": (now + timedelta(hours=18)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    },
+                                    {
+                                        "id": "gemini-pro-8h",
+                                        "name": "Eight Hour Limit Remaining",
+                                        "window": "8h",
+                                        "remaining_fraction": 0.70,
+                                        "reset_time": (now + timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    },
+                                ],
+                            },
+                            {
+                                "name": "Third-Party Models",
+                                "description": "Models within this group: Claude, GPT",
+                                "buckets": [
+                                    {
+                                        "id": "partner-20h",
+                                        "name": "Twenty Hour Limit Remaining",
+                                        "window": "20h",
+                                        "remaining_fraction": 0.60,
+                                        "reset_time": (now + timedelta(hours=15)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    },
+                                ],
+                            },
+                        ]
+                    }
+                },
+            },
+            now=now,
+        )
+
+    def test_parse_labels_sorting_and_extract_buckets(self) -> None:
+        now = datetime(2026, 12, 31, 12, 0, 0, tzinfo=timezone.utc)
+        quota = self._multi_window_quota(now)
+        pro_group = quota["groups"][1]
+        self.assertEqual(
+            [b["id"] for b in pro_group["buckets"]],
+            ["gemini-pro-8h", "gemini-pro-20h", "gemini-pro-30d", "gemini-pro-other"],
+        )
+        self.assertEqual(
+            [b["window_label"] for b in pro_group["buckets"]],
+            ["8-Hour", "20-Hour", "30-Day", "Custom Tier Limit"],
+        )
+        self.assertEqual(pro_group["buckets"][1]["name"], "Twenty Hour Limit Remaining")
+
+        # window_minutes fallback when window is empty/other.
+        mins_quota = token_usage.parse_agy_usage_json(
+            {
+                "status": "SUCCESS",
+                "command": {
+                    "data": {
+                        "groups": [
+                            {"name": "Empty", "buckets": []},
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {
+                                        "id": "gem-10h",
+                                        "name": "Ten Hour Limit Remaining",
+                                        "window": "",
+                                        "window_minutes": 600,
+                                        "remaining_fraction": 0.8,
+                                        "reset_time": (now + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    }
+                                ],
+                            },
+                        ]
+                    }
+                },
+            },
+            now=now,
+        )
+        self.assertEqual(mins_quota["groups"][1]["buckets"][0]["window_label"], "10-Hour")
+        # Only one non-empty group -> pill label does not add a redundant group prefix.
+        single_extracted = token_usage.extract_quota_buckets(mins_quota)
+        self.assertEqual(len(single_extracted), 1)
+        self.assertEqual(single_extracted[0]["label"], "10h")
+        self.assertEqual(single_extracted[0]["max_hours"], 10.0)
+
+        extracted = token_usage.extract_quota_buckets(quota)
+        self.assertEqual(
+            [b["id"] for b in extracted],
+            ["gemini-pro-8h", "gemini-pro-20h", "gemini-pro-30d", "partner-20h"],
+        )
+        self.assertEqual(
+            [b["label"] for b in extracted],
+            ["Gemini Pro 8h", "Gemini Pro 20h", "Gemini Pro 30d", "Third-Party 20h"],
+        )
+        self.assertEqual([b["max_hours"] for b in extracted], [8.0, 20.0, 720.0, 20.0])
+
+        # Third-Party Models group maps to Claude + GPT even without a 3p- bucket ID.
+        partner_bucket = next(b for b in extracted if b["id"] == "partner-20h")
+        pred = token_usage.build_quota_bucket_model_filter(partner_bucket)
+        assert pred is not None
+        self.assertTrue(pred("claude-opus-5-5"))
+        self.assertTrue(pred("gpt-5"))
+        self.assertFalse(pred("gemini-3.5-flash"))
+
+        # Unrecognized window_label does not get " Rolling Bucket" appended.
+        w_info, _, _, _ = token_usage.resolve_quota_bucket_window("gemini-pro-20h", quota, now=now)
+        self.assertEqual(w_info["label"], "Gemini Pro Models · 20-Hour Rolling Bucket")
+        self.assertEqual(history_index._select_heatmap_granularity(w_info), "15m")
+
+    def test_option_a_window_specs_and_mcp_auto_quota(self) -> None:
+        now = datetime(2026, 12, 31, 12, 0, 0, tzinfo=timezone.utc)
+        quota = self._multi_window_quota(now)
+
+        # Bare <N>h stays trailing even when a matching quota bucket exists.
+        for spec, expected_h in (("8h", 8.0), ("10h", 10.0), ("20h", 20.0), ("24h", 24.0)):
+            parsed = token_usage.parse_time_window_spec(spec)
+            self.assertEqual(parsed["mode"], "hours")
+            self.assertFalse(parsed.get("is_quota_window"))
+            w, since_dt, until_dt = token_usage.resolve_time_window(spec, quota_data=quota, now=now)
+            self.assertEqual(w["mode"], "hours")
+            self.assertEqual(w["label"], f"Last {expected_h:g} hours")
+            self.assertEqual(w["bucket_groups"], [])
+            self.assertAlmostEqual((until_dt - since_dt).total_seconds() / 3600.0, expected_h, places=4)
+
+        # Explicit bucket:<dur> and <N>-hour align to matching quota buckets and round-trip.
+        for raw, exp_mode, exp_spec, exp_label, exp_elapsed in (
+            ("bucket:20h", "20h", "bucket:20h", "Current 20-Hour Rolling Bucket", 5.0),
+            ("20-hour", "20h", "bucket:20h", "Current 20-Hour Rolling Bucket", 5.0),
+            ("bucket:8h", "8h", "bucket:8h", "Current 8-Hour Rolling Bucket", 2.0),
+            ("8-hour", "8h", "bucket:8h", "Current 8-Hour Rolling Bucket", 2.0),
+            ("bucket:30d", "30d", "bucket:30d", "Current 30-Day Rolling Bucket", 120.0),
+            ("bucket:5h", "5h", "5h", "Current 5-Hour Rolling Bucket", 5.0),
+        ):
+            parsed = token_usage.parse_time_window_spec(raw)
+            self.assertEqual((parsed["mode"], parsed["spec"]), (exp_mode, exp_spec))
+            self.assertTrue(parsed.get("is_quota_window"))
+            # Round-trip idempotency.
+            self.assertEqual(token_usage.parse_time_window_spec(parsed["spec"]), parsed)
+            w, _, _ = token_usage.resolve_time_window(raw, quota_data=quota, now=now)
+            self.assertEqual(w["label"], exp_label)
+            self.assertAlmostEqual(w["hours"], exp_elapsed, delta=0.05)
+
+        # Missing bucket window falls back cleanly with a Window Note.
+        w_miss, _, _ = token_usage.resolve_time_window("bucket:10h", quota_data=quota, now=now)
+        self.assertEqual(w_miss["label"], "Current 10-Hour Rolling Bucket")
+        self.assertIn("no 10h quota bucket reported", w_miss["fallback_reason"])
+        self.assertEqual(history_index._select_heatmap_granularity({"mode": "20h"}), "15m")
+        self.assertEqual(history_index._select_heatmap_granularity({"mode": "30d"}), "6h")
+
+        for bad in ("bucket:", "bucket:0h", "bucket:-5h", "bucket:9999d", "0-hour", "-8-hour"):
+            with self.assertRaises(ValueError, msg=bad):
+                token_usage.parse_time_window_spec(bad)
+
+        # MCP auto-fetches quota for bucket:<dur> unless include_quota=False; never for trailing 24h.
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / ".gemini" / "antigravity"
+            app_dir.mkdir(parents=True)
+            test_env = {"HOME": tmp, "ANTIGRAVITY_APP_DATA_DIR": str(app_dir)}
+            with mock.patch.dict(os.environ, test_env, clear=False):
+                with mock.patch.object(mcp_server, "_get_quota_cached", return_value=quota) as mq:
+                    res = mcp_server._handle_leaderboard_tool(
+                        {"window": "bucket:20h", "app_data_dir": str(app_dir), "use_cache": False}
+                    )
+                    self.assertFalse(res.get("isError"), res)
+                    self.assertEqual(mq.call_count, 1)
+                    self.assertEqual(res["structuredContent"]["window"]["label"], "Current 20-Hour Rolling Bucket")
+                    self.assertIsNone(res["structuredContent"]["window"]["fallback_reason"])
+                with mock.patch.object(mcp_server, "_get_quota_cached", return_value=quota) as mq:
+                    res_optout = mcp_server._handle_leaderboard_tool(
+                        {
+                            "window": "bucket:20h",
+                            "include_quota": False,
+                            "app_data_dir": str(app_dir),
+                            "use_cache": False,
+                        }
+                    )
+                    self.assertFalse(res_optout.get("isError"), res_optout)
+                    self.assertEqual(mq.call_count, 0)
+                with mock.patch.object(mcp_server, "_get_quota_cached", return_value=quota) as mq:
+                    res_fixed = mcp_server._handle_leaderboard_tool(
+                        {"window": "24h", "app_data_dir": str(app_dir), "use_cache": False}
+                    )
+                    self.assertFalse(res_fixed.get("isError"), res_fixed)
+                    self.assertEqual(mq.call_count, 0)
+
+    def test_ui_quota_card_labels_empty_groups_and_20h_pills_in_node(self) -> None:
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            if os.environ.get("TOKEN_USAGE_REQUIRE_NODE") == "1":
+                self.fail("node is required when TOKEN_USAGE_REQUIRE_NODE=1")
+            self.skipTest("node is not installed")
+        app_html = Path(__file__).resolve().parent.parent / "ui" / "app.html"
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const js = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]).join('\n');
+function mkEl(tag) {
+  return {
+    tagName: String(tag || 'DIV').toUpperCase(), className: '', textContent: '', value: '', checked: false,
+    disabled: false, hidden: false, readOnly: false, style: { setProperty() {} }, attrs: {}, children: [], listeners: {}, parentElement: null,
+    classList: { _s: new Set(), toggle(c, f) { if (f === undefined) { this._s.has(c) ? this._s.delete(c) : this._s.add(c); } else if (f) this._s.add(c); else this._s.delete(c); }, contains(c) { return this._s.has(c); } },
+    appendChild(ch) { if (ch && typeof ch === 'object') ch.parentElement = this; this.children.push(ch); return ch; },
+    removeChild(ch) { const i = this.children.indexOf(ch); if (i >= 0) this.children.splice(i, 1); },
+    get firstChild() { return this.children[0] || null; },
+    setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; },
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+    click() { (this.listeners.click || []).forEach(fn => fn({ stopPropagation() {}, preventDefault() {} })); },
+    focus() {}, select() {}, getBoundingClientRect() { return { width: 800, height: 600 }; }
+  };
+}
+const ids = ['tab-session','tab-breakdown','tab-leaderboard','conv-chip','subagents-toggle','live-btn','refresh-btn','settings-btn','settings-panel','notice','banner','content','updated-at'];
+const byId = {}; ids.forEach(id => { byId[id] = mkEl(id === 'subagents-toggle' ? 'INPUT' : 'DIV'); });
+const sent = []; let onMsg = null;
+const win = { innerWidth: 800, parent: { postMessage(msg) { sent.push(msg); } }, addEventListener(ev, fn) { if (ev === 'message') onMsg = fn; }, requestAnimationFrame(fn) { fn(); return 1; } };
+const doc = { documentElement: mkEl('HTML'), body: mkEl('BODY'), hidden: false, visibilityState: 'visible', getElementById(id) { return byId[id] || null; }, createElement(t) { return mkEl(t); }, createElementNS(_ns, t) { return mkEl(t); }, createTextNode(t) { return { textContent: String(t), children: [] }; }, addEventListener() {} };
+vm.runInNewContext(js, { window: win, document: doc, navigator: {}, console, Date, Math, Number, String, Array, Object, Boolean, JSON, Map, Set, Promise, RegExp, isNaN, isFinite, setTimeout, clearTimeout, setInterval, clearInterval });
+const flush = () => new Promise(r => setImmediate(r));
+const findAll = (n, pred, out = []) => { if (!n) return out; if (pred(n)) out.push(n); (n.children || []).forEach(c => findAll(c, pred, out)); return out; };
+(async () => {
+  const initReq = sent.find(m => m.method === 'ui/initialize');
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: initReq.id, result: { hostCapabilities: { serverTools: {} }, hostContext: {} } } });
+  await flush();
+  // Session view with empty group, 20-Hour bucket, 8-Hour bucket, and unrecognized fallback name.
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: {
+    structuredContent: {
+      conversation_id: '11111111-1111-4111-8111-111111111111',
+      totals: { total_tokens: 1000, input_tokens: 500, cache_read_tokens: 0, output_tokens: 500, calls: 1, model_count: 1, cost_usd: 0.01, unpriced_calls: 0 },
+      models: [{ model: 'gemini-3.5-flash', calls: 1, total_tokens: 1000, input_tokens: 500, cache_read_tokens: 0, output_tokens: 500, cost_usd: 0.01 }],
+      quota: {
+        available: true, fetched_at: '2026-12-31T12:00:00Z',
+        groups: [
+          { name: 'Empty Pool', description: 'Should be skipped', buckets: [] },
+          {
+            name: 'Gemini Pro Models', description: 'Models within this group: Gemini Pro',
+            buckets: [
+              { id: 'gem-20h', window: '20h', window_label: '20-Hour', name: 'Twenty Hour Limit Remaining', remaining_percent: 97.5, used_percent: 2.5, resets_in: '18h', reset_time: '2027-01-01T06:00:00Z' },
+              { id: 'gem-8h', window: '8h', window_label: '8-Hour', name: 'Eight Hour Limit Remaining', remaining_percent: 80.0, used_percent: 20.0, resets_in: '5h', reset_time: '2026-12-31T17:00:00Z' },
+              { id: 'gem-custom', window: 'other', window_label: 'Custom Limit Remaining', name: 'Custom Limit Remaining', remaining_percent: 50.0, used_percent: 50.0, resets_in: '2h', reset_time: '2026-12-31T14:00:00Z' }
+            ]
+          }
+        ]
+      }
+    }
+  } } });
+  await flush();
+  const groupTitles = findAll(byId.content, n => n.className === 'quota-group-name');
+  assert.deepStrictEqual(groupTitles.map(n => n.textContent), ['Gemini Pro Models']);
+  assert.strictEqual(groupTitles[0].getAttribute('title'), 'Models within this group: Gemini Pro');
+  const labels = findAll(byId.content, n => n.className === 'bucket-label').map(n => n.textContent);
+  assert.deepStrictEqual(labels, ['20-Hour Rolling', '8-Hour Rolling', 'Custom Limit Remaining']);
+  const resetSpans = findAll(byId.content, n => n.parentElement && n.parentElement.className === 'bucket-meta' && n.textContent.startsWith('Resets in'));
+  assert.strictEqual(resetSpans[0].getAttribute('title'), 'UTC: 2027-01-01T06:00:00Z');
+
+  // All-empty groups fall back to summary_text instead of rendering empty headers.
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: {
+    structuredContent: {
+      conversation_id: '11111111-1111-4111-8111-111111111111',
+      totals: { total_tokens: 1000, input_tokens: 500, cache_read_tokens: 0, output_tokens: 500, calls: 1, model_count: 1, cost_usd: 0.01, unpriced_calls: 0 },
+      models: [],
+      quota: { available: true, summary_text: 'Summary fallback line', groups: [{ name: 'Empty Only', buckets: [] }] }
+    }
+  } } });
+  await flush();
+  assert.strictEqual(findAll(byId.content, n => n.className === 'quota-group-name').length, 0);
+  const pre = findAll(byId.content, n => n.className === 'summary-pre');
+  assert.strictEqual(pre.length, 1);
+  assert.strictEqual(pre[0].textContent, 'Summary fallback line');
+  console.log('AGY_20H_QUOTA_UI_OK');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-e", script, str(app_html)], capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        self.assertIn("AGY_20H_QUOTA_UI_OK", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

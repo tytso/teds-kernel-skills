@@ -3679,5 +3679,163 @@ class TestAdminWizardErrorVisibility(unittest.TestCase):
             self.assertIn(f"host.json         : {host_path} (not created)", text)
 
 
+class TestArbitraryRollingQuotaWindows(unittest.TestCase):
+    def test_option_a_window_specs_duration_matching_and_sorting(self) -> None:
+        now = datetime(2026, 12, 31, 12, 0, 0, tzinfo=timezone.utc)
+        quota = token_usage.quota_from_rate_limits(
+            [
+                {
+                    "limit_id": "codex",
+                    "limit_name": "Codex",
+                    "primary": {
+                        "used_percent": 25.0,
+                        "window_minutes": 1200,  # 20-Hour window
+                        "resets_at": (now + timedelta(hours=14)).timestamp(),
+                    },
+                    "secondary": {
+                        "used_percent": 10.0,
+                        "window_minutes": 43200,  # 30-Day window
+                        "resets_at": (now + timedelta(days=28)).timestamp(),
+                    },
+                }
+            ],
+            observed_at=now,
+            now=now,
+        )
+        buckets = quota["groups"][0]["buckets"]
+        self.assertEqual([b["window_label"] for b in buckets], ["20-Hour", "30-Day"])
+        extracted = token_usage.extract_quota_buckets(quota)
+        self.assertEqual([b["label"] for b in extracted], ["20h", "30d"])
+        self.assertEqual([b["max_hours"] for b in extracted], [20.0, 720.0])
+
+        # Bare 20h stays trailing even when a 20h Codex limit exists.
+        w_trail, _, _ = token_usage.resolve_time_window("20h", quota_data=quota, now=now)
+        self.assertEqual(w_trail["mode"], "hours")
+        self.assertEqual(w_trail["label"], "Last 20 hours")
+
+        # bucket:20h / 20-hour / bucket:30d align against Codex window_minutes buckets.
+        for raw, exp_spec, exp_label, exp_elapsed in (
+            ("bucket:20h", "bucket:20h", "Current 20-Hour Rolling Bucket", 6.0),
+            ("20-hour", "bucket:20h", "Current 20-Hour Rolling Bucket", 6.0),
+            ("bucket:30d", "bucket:30d", "Current 30-Day Rolling Bucket", 48.0),
+        ):
+            parsed = token_usage.parse_time_window_spec(raw)
+            self.assertEqual(parsed["spec"], exp_spec)
+            self.assertEqual(token_usage.parse_time_window_spec(parsed["spec"]), parsed)
+            w, _, _ = token_usage.resolve_time_window(raw, quota_data=quota, now=now)
+            self.assertEqual(w["label"], exp_label)
+            self.assertAlmostEqual(w["hours"], exp_elapsed, delta=0.05)
+            self.assertIsNone(w["fallback_reason"])
+
+        self.assertEqual(history_index._select_heatmap_granularity({"mode": "20h"}), "15m")
+        self.assertEqual(history_index._select_heatmap_granularity({"mode": "30d"}), "6h")
+
+        # MCP auto-fetches quota for bucket:20h unless include_quota=False; never for trailing 24h.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / ".codex"
+            home.mkdir()
+            test_env = {"HOME": tmp, "CODEX_HOME": str(home)}
+            with mock.patch.dict(os.environ, test_env, clear=False):
+                with mock.patch.object(mcp_server, "_get_quota_cached", return_value=quota) as mq:
+                    res = mcp_server._handle_leaderboard_tool(
+                        {}, {"window": "bucket:20h", "app_data_dir": str(home), "use_cache": False}
+                    )
+                    self.assertFalse(res.get("isError"), res)
+                    self.assertEqual(mq.call_count, 1)
+                with mock.patch.object(mcp_server, "_get_quota_cached", return_value=quota) as mq:
+                    res_optout = mcp_server._handle_leaderboard_tool(
+                        {},
+                        {
+                            "window": "bucket:20h",
+                            "include_quota": False,
+                            "app_data_dir": str(home),
+                            "use_cache": False,
+                        },
+                    )
+                    self.assertFalse(res_optout.get("isError"), res_optout)
+                    self.assertEqual(mq.call_count, 0)
+                with mock.patch.object(mcp_server, "_get_quota_cached", return_value=quota) as mq:
+                    res_fixed = mcp_server._handle_leaderboard_tool(
+                        {}, {"window": "24h", "app_data_dir": str(home), "use_cache": False}
+                    )
+                    self.assertFalse(res_fixed.get("isError"), res_fixed)
+                    self.assertEqual(mq.call_count, 0)
+
+    def test_ui_quota_card_label_guard_and_empty_groups_in_node(self) -> None:
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            if os.environ.get("TOKEN_USAGE_REQUIRE_NODE") == "1":
+                self.fail("node is required when TOKEN_USAGE_REQUIRE_NODE=1")
+            self.skipTest("node is not installed")
+        app_html = Path(__file__).resolve().parent.parent / "ui" / "app.html"
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const m = html.match(/<script>([\s\S]*?)<\/script>/);
+const byId = {};
+function makeNode(tag, id) {
+  const n = {
+    tagName: tag.toUpperCase(), id: id || '', className: '', textContent: '', value: '', checked: false,
+    hidden: false, disabled: false, style: { setProperty() {} }, attrs: {}, children: [], listeners: {}, parentElement: null,
+    classList: { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); }, toggle(c, f) { if (f === undefined) { this._s.has(c) ? this._s.delete(c) : this._s.add(c); } else if (f) this._s.add(c); else this._s.delete(c); }, contains(c) { return this._s.has(c); } },
+    setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; },
+    appendChild(c) { if (c && typeof c === 'object') c.parentElement = this; this.children.push(c); return c; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+    get firstChild() { return this.children[0] || null; },
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+    click() { (this.listeners.click || []).forEach(fn => fn()); },
+    focus() {}, select() {}, getBoundingClientRect() { return { width: 720, height: 480 }; }
+  };
+  if (id) byId[id] = n;
+  return n;
+}
+['conv-chip','subagents-toggle','subagents-label','expand-btn','refresh-btn','view-tabs','tab-session',
+ 'tab-breakdown','tab-leaderboard','live-btn','settings-btn','settings-panel','footer-note','notice','banner','content','updated-at'
+].forEach(id => makeNode(id === 'subagents-toggle' ? 'input' : 'div', id));
+const sent = []; let onMsg = null;
+const win = { innerWidth: 720, parent: { postMessage(p) { sent.push(p); } }, addEventListener(ev, fn) { if (ev === 'message') onMsg = fn; }, matchMedia() { return { matches: false }; }, requestAnimationFrame(fn) { fn(); return 1; } };
+const doc = { hidden: false, visibilityState: 'visible', documentElement: makeNode('html'), body: makeNode('body'), getElementById(id) { return byId[id] || null; }, createElement(t) { return makeNode(t); }, createElementNS(_ns, t) { return makeNode(t); }, createTextNode(t) { return { nodeType: 3, textContent: String(t), children: [] }; }, addEventListener() {}, execCommand() { return true; } };
+vm.runInNewContext(m[1], { window: win, document: doc, navigator: {}, console, setTimeout, clearTimeout, setInterval, clearInterval, Date, Math, Map, Set, WeakMap, Promise, JSON, Number, String, Boolean, Array, Object, RegExp, Error, isNaN, isFinite });
+const flush = () => new Promise(r => setImmediate(r));
+const findAll = (n, pred, acc = []) => { if (!n) return acc; if (pred(n)) acc.push(n); (n.children || []).forEach(c => findAll(c, pred, acc)); return acc; };
+(async () => {
+  const initReq = sent.find(x => x.method === 'ui/initialize');
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', id: initReq.id, result: { hostCapabilities: { serverTools: {} }, hostContext: {} } } });
+  await flush();
+  onMsg({ source: win.parent, origin: 'https://host', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: {
+    structuredContent: {
+      conversation_id: '11111111-1111-4111-8111-111111111111',
+      totals: { total_tokens: 1000, input_tokens: 500, cache_read_tokens: 0, output_tokens: 500, calls: 1, model_count: 1, cost_usd: 0.01, unpriced_calls: 0 },
+      models: [],
+      quota: {
+        available: true, fetched_at: '2026-12-31T12:00:00Z',
+        groups: [
+          { name: 'Empty Group', buckets: [] },
+          { name: 'Codex', buckets: [
+            { window: 'other', window_label: '20-Hour', name: '20-Hour', remaining_percent: 75.0, used_percent: 25.0, resets_in: '14h' },
+            { window: 'other', window_label: '30-Day', name: '30-Day', remaining_percent: 90.0, used_percent: 10.0, resets_in: '28d' },
+            { window: 'other', window_label: 'Limit', name: 'Limit', remaining_percent: 50.0, used_percent: 50.0 }
+          ] }
+        ]
+      }
+    }
+  } } });
+  await flush();
+  const groupNames = findAll(byId.content, n => n.className === 'quota-group-name').map(n => n.textContent);
+  assert.deepStrictEqual(groupNames, ['Codex']);
+  const labels = findAll(byId.content, n => n.className === 'bucket-label').map(n => n.textContent);
+  assert.deepStrictEqual(labels, ['20-Hour Window', '30-Day Window', 'Limit']);
+  console.log('CODEX_QUOTA_CARD_GUARD_OK');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-e", script, str(app_html)], capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        self.assertIn("CODEX_QUOTA_CARD_GUARD_OK", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

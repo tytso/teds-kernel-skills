@@ -156,7 +156,7 @@ below); the panel calls it whenever ⚙ Preferences is open.
   `series_tools` the tool names, and `series_cut_turns` the turns that lost
   calls to the cap.
 - **`get_token_usage_leaderboard`**: `window` (`"all"`, `"<N>d"`, hours,
-  `"5h"`, `"weekly"`), `scope` (`"harness"` default, or `"unified"` when opted
+  `"5h"`, `"weekly"`, `"bucket:<dur>"`, `"<N>-hour"`), `scope` (`"harness"` default, or `"unified"` when opted
   in without an explicit `app_data_dir`), `sort_by` (`tokens`, `cost`, `output`,
   `calls`, `cache_savings`, `speed`, `recent`), `limit` (1–100), `app_data_dir`,
   `include_subagents` (must be `true` in Unified mode; passing `false` with

@@ -341,7 +341,7 @@ TOOL_DEFINITION: Dict[str, Any] = {
         "telemetry (effective tok/s across steps and models), estimated API-equivalent "
         "USD cost (with cache savings and unpriced call tracking), every model used by "
         "the current Antigravity conversation (optionally including spawned subagents), "
-        "and the remaining 5-hour and weekly rolling quota from `agy usage --json`. "
+        "and the remaining rolling quota from `agy usage --json`. "
         "Pass conversation_id and App Data Directory (app_data_dir) from your system "
         "prompt's user information block (such as <user_information>), or transcript_path, "
         "for exact scoping. In the Antigravity App, this tool also opens/updates the "
@@ -379,7 +379,7 @@ TOOL_DEFINITION: Dict[str, Any] = {
             "include_quota": {
                 "type": "boolean",
                 "description": (
-                    "Fetch 5-hour and weekly rolling quota remaining via `agy usage --json` "
+                    "Fetch rolling quota remaining via `agy usage --json` "
                     "(default: true; cached for 30s)."
                 ),
                 "default": True,
@@ -598,7 +598,8 @@ def _build_leaderboard_tool_definition(show_sidebar_entrypoint: bool) -> Dict[st
         "name": LEADERBOARD_TOOL_NAME,
         "description": (
             "Rank past Antigravity conversations across a time window ('all', '30d', "
-            "'7d', '24h', '5h', 'weekly', or positive hours) by total tokens, estimated "
+            "'7d', '24h', '5h', 'weekly', 'bucket:<dur>', '<N>-hour', or positive hours) "
+            "by total tokens, estimated "
             "USD cost, output tokens, model calls, cache savings, or recency. Returns "
             "historical KPIs (total tokens, cost, active days, streak, peak day, daily "
             "activity series for heatmap) and the Top-N heaviest sessions using an "
@@ -616,7 +617,9 @@ def _build_leaderboard_tool_definition(show_sidebar_entrypoint: bool) -> Dict[st
                     "type": "string",
                     "description": (
                         "Time window: 'all' (default), '<N>d' (e.g. '7d', '30d', '90d'), "
-                        "'5h', 'weekly', or positive hours (e.g. '24h'). Ignored when quota_bucket is set."
+                        "positive hours (e.g. '24h'), or a rolling quota bucket ('5h', "
+                        "'weekly', 'bucket:<dur>' such as 'bucket:20h', or '<N>-hour'). "
+                        "Ignored when quota_bucket is set."
                     ),
                     "default": "all",
                 },
@@ -660,7 +663,7 @@ def _build_leaderboard_tool_definition(show_sidebar_entrypoint: bool) -> Dict[st
                 },
                 "include_quota": {
                     "type": "boolean",
-                    "description": "Include 5-hour/weekly quota summary (default: false).",
+                    "description": "Include rolling quota summary (default: false; auto-enabled for quota-bucket windows unless explicitly false).",
                     "default": False,
                 },
                 "force_refresh_quota": {
@@ -1097,13 +1100,21 @@ def _handle_leaderboard_tool(arguments: Mapping[str, Any]) -> Dict[str, Any]:
         except ValueError as exc:
             return _tool_error(str(exc))
 
+    parsed_window: Optional[Dict[str, Any]] = None
     if quota_bucket is None:
         try:
-            token_usage.parse_time_window_spec(window)
+            parsed_window = token_usage.parse_time_window_spec(window)
         except ValueError as exc:
             return _tool_error(str(exc))
 
-    need_quota = bool(include_quota or quota_bucket is not None)
+    explicit_no_quota = "include_quota" in arguments and arguments["include_quota"] is False
+    want_window_quota = bool(
+        scope == "harness"
+        and not explicit_no_quota
+        and parsed_window is not None
+        and parsed_window.get("is_quota_window")
+    )
+    need_quota = bool(include_quota or quota_bucket is not None or want_window_quota)
     quota_data = _get_quota_cached(force_refresh=force_refresh_quota) if need_quota else None
 
     try:

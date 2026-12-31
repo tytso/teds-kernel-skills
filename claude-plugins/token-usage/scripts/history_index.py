@@ -27,6 +27,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -920,6 +921,31 @@ def refresh_index(
     return {"hits": hits, "misses": misses, "budget_exceeded": budget_exceeded}
 
 
+_WINDOW_MODE_DUR_RE = re.compile(r"^(?:bucket:)?(\d+(?:\.\d+)?)(m|h|d)$", re.IGNORECASE)
+
+
+def _window_mode_fallback_hours(mode: str) -> Optional[float]:
+    key = (mode or "").strip().lower()
+    if key.startswith("bucket:"):
+        key = key[len("bucket:") :].strip()
+    if key in ("weekly", "week"):
+        return 168.0
+    if key in ("daily", "day"):
+        return 24.0
+    m = _WINDOW_MODE_DUR_RE.match(key)
+    if not m:
+        return None
+    val = float(m.group(1))
+    if not math.isfinite(val) or val <= 0:
+        return None
+    unit = m.group(2).lower()
+    if unit == "m":
+        return val / 60.0
+    if unit == "h":
+        return val
+    return val * 24.0
+
+
 def _select_heatmap_granularity(
     window_info: Mapping[str, Any],
     since_dt: Optional[datetime] = None,
@@ -941,7 +967,7 @@ def _select_heatmap_granularity(
         if diff > 0:
             span_hours = diff
     if span_hours is None:
-        span_hours = {"5h": 5.0, "weekly": 168.0}.get(mode)
+        span_hours = _window_mode_fallback_hours(mode)
     if span_hours is None:
         return "1d"
     if span_hours <= HEATMAP_15M_MAX_HOURS:

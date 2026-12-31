@@ -149,7 +149,7 @@ The local stdio server exposes nine tools and one UI resource:
   - `transcript_path` *(string, optional)*: Explicit `transcript.jsonl` path.
   - `app_data_dir` *(string, optional)*: Override Antigravity app data root.
   - `include_subagents` *(boolean, default `true`)*: Aggregate subagent usage.
-  - `include_quota` *(boolean, default `true`)*: Query 5-hour/weekly quota via
+  - `include_quota` *(boolean, default `true`)*: Query rolling quota via
     `agy usage --json` (cached in-memory for 30s).
   - `force_refresh_quota` *(boolean, default `false`)*: Bypass the 30s quota
     cache.
@@ -176,7 +176,8 @@ The local stdio server exposes nine tools and one UI resource:
   consent flow) for the target conversation and root.
 - **`get_token_usage_leaderboard`**
   - `window` *(string, default `"all"`)*: `"all"`, `"<N>d"` (`"7d"`, `"30d"`,
-    `"90d"`), `"24h"`, `"5h"`, `"weekly"`, or positive hours.
+    `"90d"`), positive hours (`"24h"`), or a rolling quota bucket (`"5h"`,
+    `"weekly"`, `"bucket:<dur>"` such as `"bucket:20h"`, or `"<N>-hour"`).
   - `scope` *(`"harness"` | `"unified"`, default `"harness"`)*: `"harness"` for
     this Antigravity profile only; `"unified"` to combine opted-in local
     profiles and harnesses (requires `unified_rollup` opt-in and cannot be

@@ -188,7 +188,8 @@ The panel calls the latter whenever ⚙ Preferences is open.
 
 - **`get_token_usage_leaderboard`**
   - `window` *(string, default `"all"`)*: `"all"`, `"<N>d"` (`"7d"`, `"30d"`),
-    hours (`"48"` or `"48h"`), `"5h"`, or `"weekly"`.
+    hours (`"48"` or `"48h"`), or a rolling quota bucket (`"5h"`, `"weekly"`,
+    `"bucket:<dur>"`, or `"<N>-hour"`).
   - `scope` *(`"harness"` | `"unified"`, default `"harness"`)*: `"harness"` for
     this Claude Code profile only; `"unified"` to combine opted-in local
     profiles and harnesses (requires `unified_rollup` opt-in and cannot be

@@ -2262,6 +2262,17 @@
         return grid;
       }
 
+      function formatQuotaBucketLabel(b) {
+        var lbl = b && b.window_label ? String(b.window_label).trim() : "";
+        if (lbl) {
+          if (/^(?:\d+(?:\.\d+)?-(?:Minute|Hour|Day)|Daily|Weekly|Monthly)$/i.test(lbl)) {
+            return lbl + " Rolling";
+          }
+          return lbl;
+        }
+        return (b && b.name) ? String(b.name) : "Quota";
+      }
+
       function renderQuotaCard(quota) {
         var card = makeEl("div", "card");
         var hdr = makeEl("div", "card-header");
@@ -2294,8 +2305,11 @@
         }
 
         var groupList = makeEl("div", "quota-groups");
+        var renderedGroups = 0;
         for (var i = 0; i < groups.length; i++) {
           var group = groups[i];
+          var buckets = Array.isArray(group.buckets) ? group.buckets : [];
+          if (buckets.length === 0) continue;
           var groupEl = makeEl("div", "quota-group");
           var gTitle = makeEl("div", "quota-group-name", group.name || "Quota");
           if (group.description) {
@@ -2303,7 +2317,6 @@
           }
           groupEl.appendChild(gTitle);
 
-          var buckets = Array.isArray(group.buckets) ? group.buckets : [];
           var bucketsWrap = makeEl("div", "quota-buckets");
           for (var j = 0; j < buckets.length; j++) {
             var b = buckets[j];
@@ -2312,7 +2325,7 @@
 
             var bEl = makeEl("div", "bucket");
             var top = makeEl("div", "bucket-top");
-            var labelText = b.window_label ? b.window_label + " Rolling" : (b.name || "Quota");
+            var labelText = formatQuotaBucketLabel(b);
             top.appendChild(makeEl("span", "bucket-label", labelText));
             top.appendChild(makeEl("span", "bucket-pct " + tone, fmtPct(pct)));
             bEl.appendChild(top);
@@ -2337,6 +2350,15 @@
           }
           groupEl.appendChild(bucketsWrap);
           groupList.appendChild(groupEl);
+          renderedGroups += 1;
+        }
+        if (renderedGroups === 0) {
+          if (quota.summary_text) {
+            card.appendChild(makeEl("pre", "summary-pre", quota.summary_text));
+          } else {
+            card.appendChild(makeEl("div", "muted-notice", "No rolling quota buckets returned for this account."));
+          }
+          return card;
         }
 
         card.appendChild(groupList);

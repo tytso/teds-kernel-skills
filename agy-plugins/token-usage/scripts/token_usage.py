@@ -81,6 +81,22 @@ BUCKET_DURATIONS: Dict[str, timedelta] = {
     "5h": timedelta(hours=5),
     "weekly": timedelta(days=7),
 }
+_MAX_QUOTA_WINDOW_DAYS = 366.0
+_QUOTA_WINDOW_DURATION_RE = re.compile(
+    r"^(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$",
+    re.IGNORECASE,
+)
+_QUOTA_HOUR_BUCKET_ALIAS_RE = re.compile(
+    r"^(?P<num>\d+(?:\.\d+)?)(?:\s*-\s*|\s*)(?:hr|hrs|hour|hours)$",
+    re.IGNORECASE,
+)
+_SHORT_DURATION_WINDOW_LABEL_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)?-(?:Minute|Hour|Day)|Daily|Weekly|Monthly)$",
+    re.IGNORECASE,
+)
+_WINDOW_SPEC_HELP = (
+    "expected hours, '<N>h', '<N>d', '5h', 'weekly', 'bucket:<dur>', '<N>-hour', or 'all'"
+)
 PBTXT_TITLE_RE = re.compile(r'(?:^|\s)title\s*:\s*"((?:[^"\\]|\\.)*)"')
 
 CONTEXT_WARNING_PERCENT = 80.0
@@ -1065,37 +1081,179 @@ def _parse_reset_time(raw_ts: Any, now: datetime) -> Tuple[Optional[str], Option
     return formatted, resets_in
 
 
+def _parse_quota_window_duration(window: str) -> Optional[timedelta]:
+    """Parse a rolling quota window string ('5h', '20h', 'weekly', '<N>m|h|d') into a timedelta."""
+    lowered = (window or "").strip().lower()
+    if not lowered:
+        return None
+    if lowered in ("weekly", "week"):
+        return timedelta(days=7)
+    if lowered in ("daily", "day"):
+        return timedelta(days=1)
+    known = BUCKET_DURATIONS.get(lowered)
+    if known is not None:
+        return known
+    m = _QUOTA_WINDOW_DURATION_RE.match(lowered)
+    if not m:
+        return None
+    try:
+        val = float(m.group("num"))
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    unit = m.group("unit").lower()
+    if unit.startswith("m"):
+        seconds = val * 60.0
+    elif unit.startswith("h"):
+        seconds = val * 3600.0
+    else:
+        seconds = val * 86400.0
+    if not math.isfinite(seconds) or seconds <= 0 or seconds > _MAX_QUOTA_WINDOW_DAYS * 86400.0:
+        return None
+    return timedelta(seconds=seconds)
+
+
+def _duration_to_canonical_window(dur: timedelta, raw_window: str = "") -> str:
+    """Format a parsed quota window duration as a compact canonical key ('5h', '20h', 'weekly', '30d')."""
+    raw = (raw_window or "").strip().lower()
+    if raw in ("weekly", "week"):
+        return "weekly"
+    if raw in ("daily", "day"):
+        return "daily"
+    m = _QUOTA_WINDOW_DURATION_RE.match(raw) if raw else None
+    if m:
+        val = float(m.group("num"))
+        unit = m.group("unit").lower()[0]
+        return f"{val:g}{unit}"
+    secs = dur.total_seconds()
+    if abs(secs - 7 * 86400.0) < 1e-6:
+        return "weekly"
+    if secs >= 86400.0 and abs(secs % 86400.0) < 1e-6:
+        return f"{secs / 86400.0:g}d"
+    if secs >= 3600.0 and abs(secs % 3600.0) < 1e-6:
+        return f"{secs / 3600.0:g}h"
+    return f"{secs / 60.0:g}m"
+
+
+def _format_duration_window_label(
+    window: str,
+    window_minutes: Optional[float] = None,
+) -> Optional[str]:
+    """Format a recognized quota window duration into a display label ('5-Hour', '20-Hour', 'Weekly')."""
+    raw = (window or "").strip().lower()
+    if raw in ("weekly", "week"):
+        return "Weekly"
+    if raw in ("daily", "day"):
+        return "Daily"
+    if raw and _parse_quota_window_duration(raw) is not None:
+        m = _QUOTA_WINDOW_DURATION_RE.match(raw)
+        if m:
+            val = float(m.group("num"))
+            unit = m.group("unit").lower()[0]
+            if unit == "h":
+                return f"{val:g}-Hour"
+            if unit == "d":
+                return f"{val:g}-Day"
+            return f"{val:g}-Minute"
+    if (
+        isinstance(window_minutes, (int, float))
+        and not isinstance(window_minutes, bool)
+        and math.isfinite(float(window_minutes))
+        and 0 < float(window_minutes) <= _MAX_QUOTA_WINDOW_DAYS * 1440.0
+    ):
+        mins = float(window_minutes)
+        if abs(mins - 300.0) < 1e-6:
+            return "5-Hour"
+        if abs(mins - 10080.0) < 1e-6:
+            return "Weekly"
+        if mins >= 1440.0 and abs(mins % 1440.0) < 1e-6:
+            return f"{mins / 1440.0:g}-Day"
+        if mins >= 60.0 and abs(mins % 60.0) < 1e-6:
+            return f"{mins / 60.0:g}-Hour"
+        return f"{mins:g}-Minute"
+    return None
+
+
+def _is_short_duration_window_label(label: str) -> bool:
+    return bool(_SHORT_DURATION_WINDOW_LABEL_RE.match((label or "").strip()))
+
+
+def _format_duration_prose(dur: timedelta, mode: str = "") -> str:
+    """Format a bucket duration for fallback window notes ('5 hours', '20 hours', '7 days (168 hours)')."""
+    secs = dur.total_seconds()
+    if mode == "weekly" or abs(secs - 7 * 86400.0) < 1e-6:
+        return "7 days (168 hours)"
+    if secs >= 86400.0 and abs(secs % 86400.0) < 1e-6:
+        days = secs / 86400.0
+        hours = secs / 3600.0
+        d_unit = "day" if days == 1.0 else "days"
+        return f"{days:g} {d_unit} ({hours:g} hours)"
+    if secs >= 3600.0 and abs(secs % 3600.0) < 1e-6:
+        hours = secs / 3600.0
+        h_unit = "hour" if hours == 1.0 else "hours"
+        return f"{hours:g} {h_unit}"
+    mins = secs / 60.0
+    m_unit = "minute" if mins == 1.0 else "minutes"
+    return f"{mins:g} {m_unit}"
+
+
 def parse_time_window_spec(raw: Optional[str]) -> Dict[str, Any]:
-    """Parse a CLI time window spec (positive hours, '<N>d', '5h', 'weekly', or 'all')."""
+    """Parse a CLI/MCP time window spec (hours, '<N>h', '<N>d', '5h', 'weekly', 'bucket:<dur>', '<N>-hour', or 'all')."""
     if raw is None or raw == _ALL_DEFAULT_SENTINEL:
         return {"mode": "hours", "spec": "24", "hours": DEFAULT_ALL_HOURS}
     if not isinstance(raw, str):
-        raise ValueError(
-            f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
-        )
+        raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.")
     text = raw.strip()
     if not text:
-        raise ValueError(
-            f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
-        )
+        raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.")
     lowered = text.lower()
     if lowered in ("all", "all-time", "alltime", "ever"):
         return {"mode": "all", "spec": "all", "hours": None}
     if lowered in BUCKET_WINDOW_ALIASES:
         canonical = BUCKET_WINDOW_ALIASES[lowered]
         hours = BUCKET_DURATIONS[canonical].total_seconds() / 3600.0
-        return {"mode": canonical, "spec": canonical, "hours": hours}
+        return {"mode": canonical, "spec": canonical, "hours": hours, "is_quota_window": True}
+    if lowered.startswith("bucket:"):
+        inner = lowered[len("bucket:") :].strip()
+        if inner in BUCKET_WINDOW_ALIASES:
+            canonical = BUCKET_WINDOW_ALIASES[inner]
+            hours = BUCKET_DURATIONS[canonical].total_seconds() / 3600.0
+            return {"mode": canonical, "spec": canonical, "hours": hours, "is_quota_window": True}
+        hm = _QUOTA_HOUR_BUCKET_ALIAS_RE.match(inner)
+        if hm:
+            inner = f"{hm.group('num')}h"
+        dur = _parse_quota_window_duration(inner)
+        if dur is None:
+            raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.")
+        canonical = _duration_to_canonical_window(dur, raw_window=inner)
+        spec = canonical if canonical in BUCKET_DURATIONS else f"bucket:{canonical}"
+        return {
+            "mode": canonical,
+            "spec": spec,
+            "hours": dur.total_seconds() / 3600.0,
+            "is_quota_window": True,
+        }
+    hm = _QUOTA_HOUR_BUCKET_ALIAS_RE.match(lowered)
+    if hm:
+        dur = _parse_quota_window_duration(f"{hm.group('num')}h")
+        if dur is None:
+            raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.")
+        canonical = _duration_to_canonical_window(dur, raw_window=f"{hm.group('num')}h")
+        spec = canonical if canonical in BUCKET_DURATIONS else f"bucket:{canonical}"
+        return {
+            "mode": canonical,
+            "spec": spec,
+            "hours": dur.total_seconds() / 3600.0,
+            "is_quota_window": True,
+        }
     if lowered.endswith("d") and len(lowered) > 1:
         try:
             days_val = float(lowered[:-1])
         except ValueError as exc:
-            raise ValueError(
-                f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
-            ) from exc
+            raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.") from exc
         if not math.isfinite(days_val) or days_val <= 0:
-            raise ValueError(
-                f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
-            )
+            raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.")
         return {
             "mode": "hours",
             "spec": f"{days_val:g}d",
@@ -1106,24 +1264,16 @@ def parse_time_window_spec(raw: Optional[str]) -> Dict[str, Any]:
         try:
             hours_val = float(lowered[:-1])
         except ValueError as exc:
-            raise ValueError(
-                f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
-            ) from exc
+            raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.") from exc
         if not math.isfinite(hours_val) or hours_val <= 0:
-            raise ValueError(
-                f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
-            )
+            raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.")
         return {"mode": "hours", "spec": f"{hours_val:g}h", "hours": hours_val}
     try:
         val = float(text)
     except ValueError as exc:
-        raise ValueError(
-            f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
-        ) from exc
+        raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.") from exc
     if not math.isfinite(val) or val <= 0:
-        raise ValueError(
-            f"Invalid time window {raw!r}: expected hours, '<N>d', '5h', 'weekly', or 'all'."
-        )
+        raise ValueError(f"Invalid time window {raw!r}: {_WINDOW_SPEC_HELP}.")
     return {"mode": "hours", "spec": f"{val:g}", "hours": val}
 
 
@@ -1182,13 +1332,11 @@ def resolve_time_window(
             until_dt,
         )
 
-    duration = BUCKET_DURATIONS[mode]
-    duration_label = "5 hours" if mode == "5h" else "7 days (168 hours)"
-    label = (
-        "Current 5-Hour Rolling Bucket"
-        if mode == "5h"
-        else "Current Weekly Rolling Bucket"
-    )
+    duration = BUCKET_DURATIONS.get(mode) or _parse_quota_window_duration(mode)
+    if duration is None:
+        raise ValueError(f"Invalid time window {spec!r}: {_WINDOW_SPEC_HELP}.")
+    duration_label = _format_duration_prose(duration, mode=mode)
+    label = f"Current {_window_label(mode, mode)} Rolling Bucket"
 
     all_matching: List[Dict[str, Any]] = []
     active_matching: List[Dict[str, Any]] = []
@@ -1200,7 +1348,8 @@ def resolve_time_window(
             for bucket in group.get("buckets") or []:
                 if not isinstance(bucket, Mapping):
                     continue
-                if str(bucket.get("window") or "").strip().lower() != mode:
+                bucket_dur = _bucket_duration(bucket)
+                if bucket_dur is None or abs(bucket_dur.total_seconds() - duration.total_seconds()) > 1.0:
                     continue
                 reset_dt = _parse_iso_timestamp(bucket.get("reset_time"))
                 if reset_dt is None:
@@ -1292,13 +1441,33 @@ def _slugify_bucket_part(text: str) -> str:
     return slug or "bucket"
 
 
-def _bucket_max_hours(bucket: Mapping[str, Any]) -> Optional[float]:
+def _bucket_duration(bucket: Mapping[str, Any]) -> Optional[timedelta]:
     raw_mins = bucket.get("window_minutes")
-    if isinstance(raw_mins, (int, float)) and not isinstance(raw_mins, bool) and raw_mins > 0:
-        return round(float(raw_mins) / 60.0, 2)
+    if (
+        isinstance(raw_mins, (int, float))
+        and not isinstance(raw_mins, bool)
+        and math.isfinite(float(raw_mins))
+        and 0 < float(raw_mins) <= _MAX_QUOTA_WINDOW_DAYS * 1440.0
+    ):
+        return timedelta(minutes=float(raw_mins))
     win = str(bucket.get("window") or "").strip().lower()
-    dur = BUCKET_DURATIONS.get(win)
+    dur = _parse_quota_window_duration(win)
     if dur is not None:
+        return dur
+    raw_hours = bucket.get("max_hours")
+    if (
+        isinstance(raw_hours, (int, float))
+        and not isinstance(raw_hours, bool)
+        and math.isfinite(float(raw_hours))
+        and 0 < float(raw_hours) <= _MAX_QUOTA_WINDOW_DAYS * 24.0
+    ):
+        return timedelta(hours=float(raw_hours))
+    return None
+
+
+def _bucket_max_hours(bucket: Mapping[str, Any]) -> Optional[float]:
+    dur = _bucket_duration(bucket)
+    if dur is not None and dur.total_seconds() > 0:
         return round(dur.total_seconds() / 3600.0, 2)
     return None
 
@@ -1313,10 +1482,22 @@ def _short_quota_group_label(group_name: str) -> str:
 
 def _short_quota_window_label(bucket: Mapping[str, Any]) -> str:
     win = str(bucket.get("window") or "").strip().lower()
-    if win == "5h":
-        return "5h"
-    if win == "weekly":
+    if win in ("weekly", "week"):
         return "Weekly"
+    if win in ("daily", "day"):
+        return "Daily"
+    dur = _parse_quota_window_duration(win)
+    if dur is not None:
+        return _duration_to_canonical_window(dur, raw_window=win)
+    raw_mins = bucket.get("window_minutes")
+    if (
+        isinstance(raw_mins, (int, float))
+        and not isinstance(raw_mins, bool)
+        and math.isfinite(float(raw_mins))
+        and 0 < float(raw_mins) <= _MAX_QUOTA_WINDOW_DAYS * 1440.0
+    ):
+        canon = _duration_to_canonical_window(timedelta(minutes=float(raw_mins)))
+        return "Weekly" if canon == "weekly" else canon
     return str(bucket.get("window_label") or bucket.get("name") or win or "Quota").strip()
 
 
@@ -1325,23 +1506,43 @@ def extract_quota_buckets(quota_data: Optional[Mapping[str, Any]]) -> List[Dict[
     if not isinstance(quota_data, Mapping) or not quota_data.get("available"):
         return []
     groups = [g for g in (quota_data.get("groups") or []) if isinstance(g, Mapping)]
-    multi_group = len(groups) > 1
-    out: List[Dict[str, Any]] = []
-    seen_ids: Set[str] = set()
-
+    grouped_valid: List[Tuple[Mapping[str, Any], List[Tuple[Mapping[str, Any], float]]]] = []
     for group in groups:
-        group_name = str(group.get("name") or "Quota").strip() or "Quota"
-        raw_gdesc = group.get("description")
-        group_desc = raw_gdesc.strip() if isinstance(raw_gdesc, str) and raw_gdesc.strip() else None
-        short_group = _short_quota_group_label(group_name)
+        valid_buckets: List[Tuple[Mapping[str, Any], float]] = []
         for bucket in group.get("buckets") or []:
             if not isinstance(bucket, Mapping):
                 continue
             max_hours = _bucket_max_hours(bucket)
             if max_hours is None or max_hours <= 0:
                 continue
+            valid_buckets.append((bucket, max_hours))
+        if valid_buckets:
+            grouped_valid.append((group, valid_buckets))
+
+    multi_group = len(grouped_valid) > 1
+    out: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+
+    for group, valid_buckets in grouped_valid:
+        group_name = str(group.get("name") or "Quota").strip() or "Quota"
+        raw_gdesc = group.get("description")
+        group_desc = raw_gdesc.strip() if isinstance(raw_gdesc, str) and raw_gdesc.strip() else None
+        short_group = _short_quota_group_label(group_name)
+        for bucket, max_hours in valid_buckets:
             win = str(bucket.get("window") or "other").strip().lower() or "other"
-            win_label = str(bucket.get("window_label") or _window_label(win, str(bucket.get("name") or ""))).strip()
+            raw_mins = bucket.get("window_minutes")
+            win_mins = (
+                float(raw_mins)
+                if isinstance(raw_mins, (int, float))
+                and not isinstance(raw_mins, bool)
+                and math.isfinite(float(raw_mins))
+                and float(raw_mins) > 0
+                else None
+            )
+            win_label = str(
+                bucket.get("window_label")
+                or _window_label(win, str(bucket.get("name") or ""), window_minutes=win_mins)
+            ).strip()
             raw_id = bucket.get("id")
             if isinstance(raw_id, str) and raw_id.strip():
                 base_id = raw_id.strip()
@@ -1432,7 +1633,10 @@ def build_quota_bucket_model_filter(
         target_families.add("claude")
     if "gpt" in group or "openai" in group:
         target_families.add("gpt")
-    if bid.startswith("3p-") and not target_families:
+    if (
+        (bid.startswith("3p-") or "third-party" in group or "third party" in group)
+        and not target_families
+    ):
         target_families.update({"claude", "gpt"})
     if not target_families and gdesc:
         if "gemini" in gdesc:
@@ -1558,7 +1762,11 @@ def resolve_quota_bucket_window(
         "reset_time": reset_time,
         "resets_in": resets_in,
     }
-    label = f"{chosen['group']} · {chosen['window_label']} Rolling Bucket"
+    wlabel = str(chosen["window_label"] or "").strip()
+    if _is_short_duration_window_label(wlabel):
+        label = f"{chosen['group']} · {wlabel} Rolling Bucket"
+    else:
+        label = f"{chosen['group']} · {wlabel or 'Quota'}"
     window_info: Dict[str, Any] = {
         "spec": chosen["id"],
         "mode": "quota_bucket",
@@ -1584,21 +1792,33 @@ def resolve_quota_bucket_window(
     return window_info, since_dt, until_dt, chosen
 
 
-def _window_sort_key(window: str, idx: int) -> Tuple[int, int]:
-    lowered = window.lower()
-    if lowered == "5h":
-        return (0, idx)
-    if lowered == "weekly":
-        return (1, idx)
-    return (2, idx)
+def _window_sort_key(
+    window: str,
+    idx: int,
+    window_minutes: Optional[float] = None,
+) -> Tuple[int, float, int]:
+    dur = _parse_quota_window_duration(window)
+    if (
+        dur is None
+        and isinstance(window_minutes, (int, float))
+        and not isinstance(window_minutes, bool)
+        and math.isfinite(float(window_minutes))
+        and 0 < float(window_minutes) <= _MAX_QUOTA_WINDOW_DAYS * 1440.0
+    ):
+        dur = timedelta(minutes=float(window_minutes))
+    if dur is not None:
+        return (0, dur.total_seconds(), idx)
+    return (1, 0.0, idx)
 
 
-def _window_label(window: str, fallback_name: str) -> str:
-    lowered = window.lower()
-    if lowered == "5h":
-        return "5-Hour"
-    if lowered == "weekly":
-        return "Weekly"
+def _window_label(
+    window: str,
+    fallback_name: str,
+    window_minutes: Optional[float] = None,
+) -> str:
+    formatted = _format_duration_window_label(window, window_minutes=window_minutes)
+    if formatted:
+        return formatted
     return fallback_name or window or "Quota"
 
 
@@ -1672,7 +1892,7 @@ def parse_agy_usage_json(
         if not isinstance(raw_buckets, list):
             raw_buckets = []
 
-        indexed_buckets: List[Tuple[Tuple[int, int], Dict[str, Any]]] = []
+        indexed_buckets: List[Tuple[Tuple[int, float, int], Dict[str, Any]]] = []
         for idx, bucket in enumerate(raw_buckets):
             if not isinstance(bucket, Mapping):
                 continue
@@ -1683,6 +1903,15 @@ def parse_agy_usage_json(
             remaining_percent = round(frac * 100.0, 1)
             used_percent = round((1.0 - frac) * 100.0, 1)
             window = str(bucket.get("window") or "").strip()
+            raw_win_mins = bucket.get("window_minutes")
+            win_mins = (
+                float(raw_win_mins)
+                if isinstance(raw_win_mins, (int, float))
+                and not isinstance(raw_win_mins, bool)
+                and math.isfinite(float(raw_win_mins))
+                and float(raw_win_mins) > 0
+                else None
+            )
             bucket_name = str(bucket.get("name") or "").strip()
             bucket_id = str(bucket.get("id") or "").strip() or None
             raw_b_desc = bucket.get("description")
@@ -1692,22 +1921,25 @@ def parse_agy_usage_json(
                 else None
             )
             reset_time, resets_in = _parse_reset_time(bucket.get("reset_time"), ts)
+            bucket_entry: Dict[str, Any] = {
+                "id": bucket_id,
+                "name": bucket_name or _window_label(window, "", window_minutes=win_mins),
+                "description": bucket_desc,
+                "window": window or "other",
+                "window_label": _window_label(window, bucket_name, window_minutes=win_mins),
+                "remaining_fraction": frac,
+                "remaining_percent": remaining_percent,
+                "used_percent": used_percent,
+                "reset_time": reset_time,
+                "resets_in": resets_in,
+            }
+            if win_mins is not None:
+                bucket_entry["window_minutes"] = win_mins
 
             indexed_buckets.append(
                 (
-                    _window_sort_key(window, idx),
-                    {
-                        "id": bucket_id,
-                        "name": bucket_name or _window_label(window, ""),
-                        "description": bucket_desc,
-                        "window": window or "other",
-                        "window_label": _window_label(window, bucket_name),
-                        "remaining_fraction": frac,
-                        "remaining_percent": remaining_percent,
-                        "used_percent": used_percent,
-                        "reset_time": reset_time,
-                        "resets_in": resets_in,
-                    },
+                    _window_sort_key(window, idx, window_minutes=win_mins),
+                    bucket_entry,
                 )
             )
 
@@ -6242,7 +6474,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-quota",
         action="store_true",
-        help="Skip fetching 5-hour and weekly rolling quota from `agy usage --json`.",
+        help="Skip fetching rolling quota from `agy usage --json`.",
     )
     # There is deliberately no option naming the `agy` executable. Agents
     # are often allowed to run this script without asking, so such an option
@@ -6265,17 +6497,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         nargs="?",
         const=_ALL_DEFAULT_SENTINEL,
         default=None,
-        metavar="HOURS|Nd|5h|weekly|all",
+        metavar="HOURS|Nd|5h|weekly|bucket:DUR|all",
         help=(
             "Display usage across all conversations active in the last N hours "
-            "(default: 24), '<N>d' days, '5h'/'weekly' rolling bucket, or 'all' (all-time)."
+            "(default: 24), '<N>d' days, a rolling quota bucket ('5h', 'weekly', "
+            "'bucket:<dur>', or '<N>-hour'), or 'all' (all-time)."
         ),
     )
     parser.add_argument(
         "--hours",
-        metavar="HOURS|Nd|5h|weekly|all",
+        metavar="HOURS|Nd|5h|weekly|bucket:DUR|all",
         help=(
-            "Window for --all / --leaderboard: positive hours, '<N>d', '5h', 'weekly', or 'all'."
+            "Window for --all / --leaderboard: positive hours, '<N>h', '<N>d', "
+            "'5h', 'weekly', 'bucket:<dur>', '<N>-hour', or 'all'."
         ),
     )
     parser.add_argument(

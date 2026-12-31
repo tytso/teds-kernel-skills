@@ -2126,6 +2126,17 @@
         return grid;
       }
 
+      function formatQuotaBucketLabel(b) {
+        var lbl = b && b.window_label ? String(b.window_label).trim() : "";
+        if (lbl) {
+          if (/^(?:\d+(?:\.\d+)?-(?:Minute|Hour|Day)|Daily|Weekly|Monthly)$/i.test(lbl)) {
+            return lbl + " Rolling";
+          }
+          return lbl;
+        }
+        return (b && b.name) ? String(b.name) : "Quota";
+      }
+
       function renderQuotaCard(quota) {
         if (!quota) return null;
         var card = makeEl("div", "card");
@@ -2148,11 +2159,17 @@
           return card;
         }
         var groupList = makeEl("div", "quota-groups");
+        var renderedGroups = 0;
         for (var i = 0; i < groups.length; i++) {
           var group = groups[i];
-          var groupEl = makeEl("div", "quota-group");
-          groupEl.appendChild(makeEl("div", "quota-group-name", group.name || "Quota"));
           var buckets = Array.isArray(group.buckets) ? group.buckets : [];
+          if (buckets.length === 0) continue;
+          var groupEl = makeEl("div", "quota-group");
+          var gTitle = makeEl("div", "quota-group-name", group.name || "Quota");
+          if (group.description) {
+            gTitle.setAttribute("title", group.description);
+          }
+          groupEl.appendChild(gTitle);
           var bucketsWrap = makeEl("div", "quota-buckets");
           for (var j = 0; j < buckets.length; j++) {
             var b = buckets[j];
@@ -2160,7 +2177,7 @@
             var tone = quotaTone(pct);
             var bEl = makeEl("div", "bucket");
             var top = makeEl("div", "bucket-top");
-            top.appendChild(makeEl("span", "bucket-label", b.window_label ? b.window_label + " Rolling" : (b.name || "Quota")));
+            top.appendChild(makeEl("span", "bucket-label", formatQuotaBucketLabel(b)));
             top.appendChild(makeEl("span", "bucket-pct " + tone, fmtPct(pct)));
             bEl.appendChild(top);
             var track = makeEl("div", "bar-track");
@@ -2169,13 +2186,26 @@
             track.appendChild(fill);
             bEl.appendChild(track);
             var meta = makeEl("div", "bucket-meta");
-            meta.appendChild(makeEl("span", "", b.resets_in ? "Resets in " + b.resets_in : "Reset time unavailable"));
+            var resetSpan = makeEl("span", "", b.resets_in ? "Resets in " + b.resets_in : "Reset time unavailable");
+            if (b.reset_time) {
+              resetSpan.setAttribute("title", "UTC: " + b.reset_time);
+            }
+            meta.appendChild(resetSpan);
             meta.appendChild(makeEl("span", "", fmtPct(b.used_percent !== undefined ? b.used_percent : 100 - pct) + " used"));
             bEl.appendChild(meta);
             bucketsWrap.appendChild(bEl);
           }
           groupEl.appendChild(bucketsWrap);
           groupList.appendChild(groupEl);
+          renderedGroups += 1;
+        }
+        if (renderedGroups === 0) {
+          card.appendChild(
+            quota.summary_text
+              ? makeEl("pre", "summary-pre", quota.summary_text)
+              : makeEl("div", "muted-notice", "No rolling quota buckets returned for this account.")
+          );
+          return card;
         }
         card.appendChild(groupList);
         return card;

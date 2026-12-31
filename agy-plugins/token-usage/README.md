@@ -321,13 +321,14 @@ ln -s ~/.gemini/config/plugins/token-usage/scripts/token_usage.py ~/bin
 Without any arguments, `token_usage.py` displays information about the most
 recent/current conversation. To see information for all recent conversations,
 use the `--all` option. By default, `--all` prints conversations from the past
-24 hours, or you can specify a time period such as `--all 5h` or `--all weekly`
-to determine when the current 5-hour or weekly quota bucket began and report
-only the turns recorded within that bucket. (If a conversation started before
-the current quota bucket, only the turns within the bucket are counted.) If
-Antigravity does not enforce a 5-hour quota limit (such as on the Free and Plus
-tiers), then `token_usage.py --all 5h` displays conversations from the trailing
-5 hours.
+24 hours, or you can specify a rolling quota bucket such as `--all 5h`,
+`--all weekly`, `--all bucket:20h`, or `--all 20-hour` to determine when the
+current quota bucket began and report only the turns recorded within that
+bucket. (Bare `<N>h` specs other than `5h`, such as `--all 20h` or `--all 24h`,
+always mean the trailing N hours.) If a conversation started before the current
+quota bucket, only the turns within the bucket are counted. If Antigravity does
+not enforce that rolling quota limit (such as `5h` on the Free and Plus tiers),
+`token_usage.py` falls back to the trailing duration and prints a window note.
 
 The `token_usage.py` script can also generate a leaderboard similar to what is
 available in the side panel. For example, the following generates the top 20
@@ -355,6 +356,9 @@ appropriate command-line options.
 - **Personal Google AI Pro / Ultra**: Shows both **5-hour** and **weekly**
   rolling quota buckets and reset countdowns per model group.
 - **Personal Free / Google AI Plus**: Shows the **weekly** bucket only.
+- **Other rolling bucket durations** (e.g. **20-hour**, **4-hour**, or
+  multi-day limits reported by `agy usage --json`): Automatically normalized,
+  sorted by duration, and exposed as Leaderboard quota-bucket filter pills.
 - **Google Workspace (Team Standard / Premium / PAYG)**: Consumer 5h/weekly
   buckets do not apply; displays the returned quota summary text instead.
 - **BYOK (Gemini API key) / GCP PAYG / offline / sandboxed**: Degrades cleanly
