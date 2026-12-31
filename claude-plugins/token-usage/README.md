@@ -29,8 +29,10 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
   turn and tokens, or click it for that call's cost, context use, speed,
   cache hit rate and top tools.
 - **Context window usage**: Track your current conversation's context window
-  size against the active model's maximum capacity with a visual fill bar, plus
-  a warning at 80% or higher so you know when to run `/compact`.
+  size with a visual fill bar, plus a warning at 80% or higher so you know when
+  to run `/compact`. Usage is measured against the size at which Claude Code
+  compacts automatically (about 400K tokens by default on current 1M-token
+  models), or the model's maximum if auto-compaction is off.
 - **Generation speed (tok/s)**: See effective generation speed per model and
   across the session (average, latest, and peak), including final text-only
   replies. Works retroactively on past conversations with zero overhead.

@@ -117,8 +117,8 @@ often isn't always cheaper**.
   tokens of relevant headers and source files in context.  Keep that
   code in the warm cache while you work on the fix.  Treat the Token
   Usage plugin's 80% warning as a cue to find a good stopping point
-  for `/compact`.  That makes it less likely that Codex will have
-  to compact in the middle of a turn.
+  for `/compact`.  It is measured against the model's usable window, and
+  Codex compacts automatically shortly before that is full.
 - If you have already written a design doc or implementation plan to disk,
   starting a **new thread** (`/new`) that reads that plan is often cleaner and
   cheaper than compacting—and gives you a chance to adjust the model and
@@ -224,8 +224,8 @@ your token spend.  Use `$token-usage` (or the Codex TUI status line) to
 monitor your usage:
 
 - **Context Window**: Watch how quickly context grows during a thread; if
-  stale logs and exploration pile up (or usage reaches 60–80% of the window),
-  look for a natural stopping point to `/compact` or start a fresh thread.
+  stale logs and exploration pile up (or usage reaches 60–80% of the
+  usable window), look for a natural stopping point to `/compact` or start a fresh thread.
 - **Cache Hit Rate**: High cache hit rates mean prompt caching is working in
   your favor. Low hit rates often happen when you leave long gaps between turns
   in a large thread (letting the cache expire) or switch models mid-thread.

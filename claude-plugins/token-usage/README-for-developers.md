@@ -119,6 +119,15 @@ packages required).
   `--max-context-tokens`, live status line input,
   `TOKEN_USAGE_MODEL_CONTEXT_LIMITS`, or the built-in model table. Renders a
   fill bar and a `>= 80%` `/compact` warning.
+- **Auto-compact limit**: The fill bar and warning go by the size at which
+  Claude Code compacts, reported in `context_window` as
+  `auto_compact_limit_tokens`, `auto_compact_limit_source` and
+  `auto_compact_used_percent`; `context_window_used_percent` is still a share of
+  the model's window. The status line uses the percentage Claude Code sends
+  (v2.1.336 or later). Everything else estimates the limit from
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, then user settings, then the default; see
+  `resolve_auto_compact_limit()` for what that can miss. The panel's per-call
+  detail still shows a share of the model's window.
 - **Generation speed**: Each response is timed from the request that started
   it to its last transcript line, so the rate includes time to first token,
   and final text-only replies are measured too. Reports per-model and session

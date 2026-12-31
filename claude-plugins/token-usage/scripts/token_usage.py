@@ -797,6 +797,107 @@ def _pricing_meta_from_rate(rate: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+# Claude Code compacts near this size on models whose native window is 1M.
+# Checked against https://code.claude.com/docs/en/model-config (v2.1.358).
+DEFAULT_AUTO_COMPACT_WINDOW = 400_000
+MIN_AUTO_COMPACT_WINDOW = 100_000
+# These reach 1M only as an opt-in variant, which compacts at the full window.
+_FULL_WINDOW_COMPACT_PREFIXES = ("claude-opus-4-6", "claude-sonnet-4-6")
+_MAX_SETTINGS_BYTES = 4 * 1024 * 1024
+
+
+def _parse_auto_compact_window(value: Any) -> Optional[int]:
+    """Parse a window size such as 200000, "500k" or "1M"; None if unusable."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        tokens = value
+    elif isinstance(value, str):
+        match = re.fullmatch(r"([0-9]{1,12}(?:\.[0-9]{1,6})?)([kKmM]?)", value.strip())
+        if not match:
+            return None
+        scale = {"": 1, "k": 1_000, "m": 1_000_000}[match.group(2).lower()]
+        tokens = int(float(match.group(1)) * scale)
+    else:
+        return None
+    return max(tokens, MIN_AUTO_COMPACT_WINDOW) if tokens > 0 else None
+
+
+def _load_user_settings(env: Mapping[str, str]) -> Mapping[str, Any]:
+    """Read the user's settings.json for display purposes; {} if it can't be read."""
+    try:
+        path = preferences.get_claude_settings_path(env=env)
+        if path.stat().st_size > _MAX_SETTINGS_BYTES:
+            return {}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def resolve_auto_compact_limit(
+    model: Optional[str],
+    max_tokens: Optional[int],
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[int], Optional[str]]:
+    """Estimate the size at which Claude Code compacts on its own, and its source.
+
+    Transcripts don't record this limit, so follow Claude Code's documented
+    precedence: environment, then the model's saved window, then the setting for
+    every model, then the default. Only user settings are read: a window set by
+    managed or project settings, `--autocompact`, or the account (for cloud
+    sessions) is not seen. The status line needs none of this, because Claude
+    Code sends it a percentage of the real limit.
+
+    Returns (None, "disabled") when auto-compaction is off.
+    """
+    if max_tokens is None or max_tokens <= 0:
+        return None, None
+    environ = env if env is not None else os.environ
+
+    def flag(name: str) -> bool:
+        return (environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+    settings = _load_user_settings(environ)
+    if (
+        flag("DISABLE_COMPACT")
+        or flag("DISABLE_AUTO_COMPACT")
+        or settings.get("autoCompactEnabled") is False
+    ):
+        return None, "disabled"
+
+    cap = min(max_tokens, 200_000) if flag("CLAUDE_CODE_DISABLE_1M_CONTEXT") else max_tokens
+    window = _parse_auto_compact_window(environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
+    if window is not None:
+        return min(window, cap), "env"
+
+    model_key = model.strip().lower() if isinstance(model, str) else ""
+    per_model = settings.get("modelSettings")
+    saved: Any = None
+    if isinstance(per_model, Mapping):
+        for name, entry in per_model.items():
+            if not isinstance(name, str) or not isinstance(entry, Mapping):
+                continue
+            # Match dated and [1m] forms, but not claude-opus-5 to claude-opus-5-5.
+            if re.fullmatch(re.escape(name.lower()) + r"(?:-[0-9]{8})?(?:\[1m\])?", model_key):
+                saved = entry.get("autoCompactWindow")
+                break
+    if saved is None:
+        saved = settings.get("autoCompactWindow")
+    window = _parse_auto_compact_window(saved)
+    if window is not None:
+        return min(window, cap), "settings"
+
+    # Setting CLAUDE_AUTOCOMPACT_PCT_OVERRIDE makes the default the full window.
+    if (
+        max_tokens >= 1_000_000
+        and not model_key.startswith(_FULL_WINDOW_COMPACT_PREFIXES)
+        and not (environ.get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE") or "").strip()
+    ):
+        return min(DEFAULT_AUTO_COMPACT_WINDOW, cap), "default"
+    return cap, "default"
+
+
 def build_context_window_info(
     used_tokens: int,
     input_tokens: int,
@@ -804,8 +905,15 @@ def build_context_window_info(
     max_tokens: Optional[int] = None,
     source: Optional[str] = None,
     runtime_used_percent: Optional[float] = None,
+    auto_compact_limit: Optional[int] = None,
+    auto_compact_source: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build structured context window utilization metadata."""
+    """Build structured context window utilization metadata.
+
+    `used_percent` is a share of the model's window. `auto_compact_used_percent`
+    is a share of the size at which the harness compacts, which can be much
+    smaller; it is what the high-usage warnings go by when it is known.
+    """
     used = max(0, int(used_tokens or 0))
     inp = max(0, int(input_tokens or 0))
     out = max(0, used - inp)
@@ -822,6 +930,17 @@ def build_context_window_info(
             else None
         )
         remaining_tokens = None
+    compact_percent: Optional[float] = None
+    if runtime_used_percent is not None:
+        # The harness already measures this against its own auto-compact limit.
+        compact_percent = round(float(runtime_used_percent), 1)
+        auto_compact_limit, auto_compact_source = None, "runtime"
+    elif auto_compact_limit is not None and auto_compact_limit > 0:
+        if auto_compact_source == "default" and used > auto_compact_limit:
+            # Still uncompacted past the default, so this session has a larger one.
+            auto_compact_limit, auto_compact_source = None, "unknown"
+        else:
+            compact_percent = round((used / auto_compact_limit) * 100.0, 1)
     return {
         "used_tokens": used,
         "input_tokens": inp,
@@ -829,6 +948,9 @@ def build_context_window_info(
         "max_tokens": max_tokens,
         "used_percent": used_percent,
         "remaining_tokens": remaining_tokens,
+        "auto_compact_limit_tokens": auto_compact_limit,
+        "auto_compact_limit_source": auto_compact_source,
+        "auto_compact_used_percent": compact_percent,
         "model": model,
         "source": source,
     }
@@ -2874,6 +2996,11 @@ def _analyze_session(
         env=env,
         pricing_catalog=pricing_catalog,
     )
+    compact_limit, compact_source = (
+        resolve_auto_compact_limit(main["latest_model"], resolved_max_ctx, env=env)
+        if runtime_used_percent is None
+        else (None, None)
+    )
     ctx_info = build_context_window_info(
         used_tokens=main["latest_context_tokens"],
         input_tokens=main["latest_context_input_tokens"],
@@ -2881,6 +3008,8 @@ def _analyze_session(
         max_tokens=resolved_max_ctx,
         source=max_ctx_source,
         runtime_used_percent=runtime_used_percent,
+        auto_compact_limit=compact_limit,
+        auto_compact_source=compact_source,
     )
 
     if allow_prompt_titles is None:
@@ -3348,6 +3477,23 @@ def _extract_report_context(
     return used, max_ctx, used_pct, model_str
 
 
+def _extract_auto_compact(
+    report: Mapping[str, Any],
+) -> Tuple[Optional[int], Optional[float], Optional[str]]:
+    """Return (limit, used percent, source) for the harness's auto-compact limit."""
+    ctx_obj = report.get("context_window")
+    if not isinstance(ctx_obj, Mapping):
+        return None, None, None
+    limit = ctx_obj.get("auto_compact_limit_tokens")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        limit = None
+    pct = ctx_obj.get("auto_compact_used_percent")
+    if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not math.isfinite(float(pct)):
+        pct = None
+    source = ctx_obj.get("auto_compact_limit_source")
+    return limit, pct, source if isinstance(source, str) else None
+
+
 def _strip_control_chars(value: Any, *, preserve_newlines: bool = False) -> str:
     """Strip C0/C1 control and bidi override chars; optionally collapse whitespace."""
     text = "" if value is None else str(value)
@@ -3386,15 +3532,30 @@ def _format_context_window_summary(
     used, max_ctx, used_pct, model = _extract_report_context(report)
     if max_ctx is not None and max_ctx > 0:
         pct = used_pct if used_pct is not None else round((used / max_ctx) * 100.0, 1)
+        limit, limit_pct, limit_source = _extract_auto_compact(report)
+        if limit is not None and limit_pct is not None and limit < max_ctx:
+            if markdown and include_bar:
+                model_part = f", {_md_code(model)}" if model else ""
+                return (
+                    f"**{used:,} / {limit:,}** tokens (**{limit_pct:.1f}%** of auto-compact limit) "
+                    f"`{_progress_bar(limit_pct)}` (model max {max_ctx:,}{model_part})"
+                )
+            shown = _md_code(model, in_table=False) if markdown else _strip_control_chars(model)
+            model_part = f", {shown}" if model else ""
+            return (
+                f"{used:,} / {limit:,} tokens ({limit_pct:.1f}% of auto-compact limit; "
+                f"model max {max_ctx:,}{model_part})"
+            )
+        unknown = "; auto-compact limit unknown" if limit_source == "unknown" else ""
         if markdown and include_bar:
             bar = f"`{_progress_bar(pct)}`"
             model_part = f" ({_md_code(model)})" if model else ""
-            return f"**{used:,} / {max_ctx:,}** tokens (**{pct:.1f}%** used) {bar}{model_part}"
+            return f"**{used:,} / {max_ctx:,}** tokens (**{pct:.1f}%** used{unknown}) {bar}{model_part}"
         if markdown:
             model_part = f", {_md_code(model, in_table=False)}" if model else ""
-            return f"{used:,} / {max_ctx:,} tokens ({pct:.1f}% used{model_part})"
+            return f"{used:,} / {max_ctx:,} tokens ({pct:.1f}% used{model_part}{unknown})"
         model_part = f", {_strip_control_chars(model)}" if model else ""
-        return f"{used:,} / {max_ctx:,} tokens ({pct:.1f}% used{model_part})"
+        return f"{used:,} / {max_ctx:,} tokens ({pct:.1f}% used{model_part}{unknown})"
     if markdown:
         return f"{used:,} tokens" + (f" ({_md_code(model)})" if model else "")
     return f"{used:,} tokens" + (f" ({_strip_control_chars(model)})" if model else "")
@@ -3406,13 +3567,17 @@ def _format_context_warning(
     markdown: bool = True,
 ) -> Optional[str]:
     ctx_used, ctx_max, ctx_pct, _ = _extract_report_context(report)
+    what = "used"
+    limit, limit_pct, _ = _extract_auto_compact(report)
+    if limit is not None and limit_pct is not None and (ctx_max is None or limit < ctx_max):
+        ctx_max, ctx_pct, what = limit, limit_pct, "of auto-compact limit"
     if ctx_pct is None or not math.isfinite(ctx_pct) or ctx_pct < CONTEXT_WARNING_PERCENT:
         return None
     compact_cmd = "`/compact`" if markdown else "/compact"
     if ctx_max is not None and ctx_max > 0:
         return (
             f"High context window usage: {ctx_used:,} / {ctx_max:,} tokens "
-            f"({ctx_pct:.1f}% used); consider running {compact_cmd}."
+            f"({ctx_pct:.1f}% {what}); consider running {compact_cmd}."
         )
     return f"High context window usage ({ctx_pct:.1f}% used); consider running {compact_cmd}."
 
@@ -4965,6 +5130,8 @@ def _format_statusline_ctx(
     max_tokens: Optional[int],
     used_pct: Optional[float],
 ) -> Optional[str]:
+    # The harness's percentage is a share of its auto-compact limit, so it can
+    # be well above used_tokens / max_tokens. Say so when the two differ.
     # Keep the >=80% marker pure ASCII so ambiguous-width glyphs cannot shift TUI footers.
     if used_tokens is not None and used_tokens > 0:
         if max_tokens is not None and max_tokens > 0:
@@ -4973,13 +5140,12 @@ def _format_statusline_ctx(
                 if used_pct is not None
                 else round((used_tokens / max_tokens) * 100.0, 1)
             )
+            basis = " of auto-compact" if pct - (used_tokens / max_tokens) * 100.0 > 1.0 else ""
             warn = " [!]" if math.isfinite(pct) and pct >= CONTEXT_WARNING_PERCENT else ""
-            return f"{format_compact_tokens(used_tokens)}/{format_compact_context_limit(max_tokens)} ({pct:.1f}%){warn}"
+            return f"{format_compact_tokens(used_tokens)}/{format_compact_context_limit(max_tokens)} ({pct:.1f}%{basis}){warn}"
         return format_compact_tokens(used_tokens)
     if used_pct is not None:
         warn = " [!]" if math.isfinite(used_pct) and used_pct >= CONTEXT_WARNING_PERCENT else ""
-        if max_tokens is not None and max_tokens > 0:
-            return f"{used_pct:.1f}% of {format_compact_context_limit(max_tokens)}{warn}"
         return f"{used_pct:.1f}%{warn}"
     return None
 
@@ -5076,6 +5242,9 @@ def format_statusline(
     )
 
     rep_used, rep_max, rep_pct, _ = _extract_report_context(report)
+    _, compact_pct, _ = _extract_auto_compact(report)
+    if compact_pct is not None:
+        rep_pct = compact_pct
     if rep_used > 0:
         ctx_str = _format_statusline_ctx(
             rep_used,

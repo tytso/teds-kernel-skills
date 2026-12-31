@@ -176,6 +176,27 @@ plugin must not claim one.
 default timing is an estimate for tool-calling turns, so it alone offers
 optional hooks (`hooks.json`) for exact timing and a live timer.
 
+## Context window and auto-compaction
+
+All three harnesses compact a conversation on their own before the model's
+window is full, so a warning based on the model's maximum can come too late. The
+plugin warns at 80% of the size at which the harness compacts, but each harness
+reveals that size differently:
+
+| | Antigravity | Claude Code | Codex |
+| --- | --- | --- | --- |
+| **Compacts at** | A limit set by its servers | About 367K tokens on current 1M models (a 400K window by default) | 90% of the raw window, about 95% of the usable window that it records |
+| **User override** | `AGY_CLI_AUTO_COMPACT_OVERRIDE` | `/autocompact`, `--autocompact`, settings or `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | `model_auto_compact_token_limit` |
+| **Status line percentage** | Share of the limit | Share of the auto-compact window (v2.1.336 or later) | Share of the usable window |
+| **In transcripts** | Not recorded | Not recorded; compactions record their size | Usable window (`model_context_window`) |
+| **Plugin's reports and panel** | Override if set, otherwise the model's window, marked as unknown | Estimated from the environment, user settings and the default | Usable window |
+
+- Prefer the status line's percentage to a calculated one. Antigravity and Claude
+  still send the model's full window as `context_window_size`, so dividing by
+  that gives a different, lower number.
+- The Codex variant doesn't read `model_auto_compact_token_limit`, so a user who
+  lowers it is warned late.
+
 ## Quota
 
 - **Antigravity** runs `agy usage --json`. It can be turned off for a profile
@@ -269,6 +290,11 @@ Most of this comes from the code and from each variant's
 - Cowork plugins and syncing:
   [Plugin loading reference](https://code.claude.com/docs/en/plugins/loading),
   [Install plugins](https://claude.com/docs/cowork/guide/plugins)
+- Auto-compaction:
+  [Claude Code model configuration](https://code.claude.com/docs/en/model-config),
+  [Claude Code status line](https://code.claude.com/docs/en/statusline),
+  [Antigravity `/context`](https://antigravity.google/docs/cli/commands/context/),
+  [Codex configuration reference](https://developers.openai.com/codex/config-reference)
 - Codex `--profile` and `CODEX_HOME`:
   [Advanced configuration](https://developers.openai.com/codex/config-advanced),
   [Environment variables](https://developers.openai.com/codex/environment-variables)

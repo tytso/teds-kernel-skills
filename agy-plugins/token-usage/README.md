@@ -29,8 +29,11 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
   turn and tokens, or click it for that call's cost, context use, speed,
   cache hit rate and top tools.
 - **Context window usage**: Track your current conversation's context window
-  size against the active model's maximum capacity with a visual fill bar, plus
-  a warning at 80% or higher so you know when to run `/compact`.
+  size with a visual fill bar, plus a warning at 80% or higher so you know when
+  to run `/compact`. The status line measures usage against the size at which
+  Antigravity compacts automatically. Reports and the panel can do so only when
+  `AGY_CLI_AUTO_COMPACT_OVERRIDE` is set; otherwise they use the model's maximum
+  and say that the limit is unknown.
 - **Generation speed (tok/s)**: See effective generation speed per step, per
   model, and across the session. Works retroactively on past conversations with
   zero overhead, and includes an optional high-precision timing mode in

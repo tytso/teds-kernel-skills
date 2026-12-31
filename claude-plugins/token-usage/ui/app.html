@@ -2157,6 +2157,17 @@
             : ctxObj.used_percent
         );
         var ctxModel = report.latest_model || ctxObj.model || "";
+        // Prefer the size at which the harness compacts over the model's maximum.
+        var modelMaxCtx = maxCtx;
+        var compactLimit = Number(ctxObj.auto_compact_limit_tokens || 0);
+        var byCompact = compactLimit > 0 && compactLimit < modelMaxCtx && isFiniteNum(ctxObj.auto_compact_used_percent);
+        if (byCompact) {
+          maxCtx = compactLimit;
+          rawCtxPct = ctxObj.auto_compact_used_percent;
+        }
+        var ctxNote = byCompact
+          ? " auto-compact limit \u00b7 model max " + fmtInt(modelMaxCtx)
+          : (ctxObj.auto_compact_limit_source === "unknown" ? " \u00b7 auto-compact limit unknown" : "");
         ctxCard.appendChild(makeEl("div", "kpi-label", "Context Window"));
         ctxCard.appendChild(makeEl("div", "kpi-value", fmtInt(usedCtx)));
         if (Number.isFinite(maxCtx) && maxCtx > 0) {
@@ -2171,11 +2182,11 @@
           ctxFill.style.width = clampedCtxPct.toFixed(1) + "%";
           ctxTrack.appendChild(ctxFill);
           ctxCard.appendChild(ctxTrack);
-          var ctxSub = fmtPct(ctxPct) + " of " + fmtInt(maxCtx) + (ctxModel ? " · " + ctxModel : "");
+          var ctxSub = fmtPct(ctxPct) + " of " + fmtInt(maxCtx) + ctxNote + (ctxModel ? " · " + ctxModel : "");
           ctxCard.appendChild(makeEl("div", "kpi-sub", ctxSub));
           ctxCard.setAttribute(
             "title",
-            fmtInt(usedCtx) + " / " + fmtInt(maxCtx) + " tokens (" + fmtPct(ctxPct) + " used)" +
+            fmtInt(usedCtx) + " / " + fmtInt(maxCtx) + " tokens (" + fmtPct(ctxPct) + (byCompact ? " of auto-compact limit)" : " used)") +
             (ctxModel ? " · " + ctxModel : "")
           );
         } else {

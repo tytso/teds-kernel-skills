@@ -3968,7 +3968,7 @@ class TestContextWindowWarnings(unittest.TestCase):
         self.assertNotIn("[!]", sl_below)
         self.assertEqual(
             token_usage.format_statusline(None, runtime_context={"used_tokens": None, "max_tokens": 1_000_000, "used_percent": 65.0}),
-            "Tokens: 0 | Ctx: 65.0% of 1M",
+            "Tokens: 0 | Ctx: 65.0%",
         )
 
         high = self._report(800_000)
@@ -3992,8 +3992,166 @@ class TestContextWindowWarnings(unittest.TestCase):
         self.assertIn("Ctx: 800.0k/1M (80.0%) [!]", sl_high)
         self.assertEqual(
             token_usage.format_statusline(None, runtime_context={"used_tokens": None, "max_tokens": 1_000_000, "used_percent": 82.5}),
-            "Tokens: 0 | Ctx: 82.5% of 1M [!]",
+            "Tokens: 0 | Ctx: 82.5% [!]",
         )
+
+    def _with_limit(self, used: int, limit, source: str) -> dict:
+        report = self._report(used)
+        report["context_window"] = token_usage.build_context_window_info(
+            used, used, report["latest_model"], 1_000_000,
+            auto_compact_limit=limit, auto_compact_source=source,
+        )
+        return report
+
+    def test_warning_goes_by_the_auto_compact_limit(self) -> None:
+        report = self._with_limit(328_000, 400_000, "env")
+        shown = "328,000 / 400,000 tokens (82.0% of auto-compact limit"
+        for text in (token_usage.format_markdown(report), token_usage.format_text(report)):
+            self.assertIn(f"High context window usage: {shown})", text)
+            self.assertIn(f"{shown}; model max 1,000,000", text)
+        self.assertIn(f"High context window usage: {shown})", token_usage.format_artifact(report))
+        self.assertIn(
+            "Ctx: 328.0k/1M (82.0% of auto-compact) [!]", token_usage.format_statusline(report)
+        )
+        quiet = self._with_limit(300_000, 400_000, "env")
+        self.assertNotIn("High context window usage", token_usage.format_markdown(quiet))
+
+    def test_unknown_limit_falls_back_to_the_model_window(self) -> None:
+        text = token_usage.format_text(self._with_limit(328_000, None, "unknown"))
+        self.assertIn("(32.8% used", text)
+        self.assertIn("auto-compact limit unknown", text)
+        self.assertNotIn("High context window usage", text)
+
+    def test_session_past_the_default_limit_is_not_reported_over_100_percent(self) -> None:
+        ctx = self._with_limit(450_000, 400_000, "default")["context_window"]
+        self.assertIsNone(ctx["auto_compact_used_percent"])
+        self.assertEqual(ctx["auto_compact_limit_source"], "unknown")
+
+    def test_status_line_uses_the_harness_percentage(self) -> None:
+        report = self._report(328_000)
+        report["context_window"] = token_usage.build_context_window_info(
+            328_000, 327_500, "m", 1_000_000, runtime_used_percent=82
+        )
+        self.assertEqual(report["context_window"]["used_percent"], 32.8)
+        self.assertIn(
+            "Ctx: 328.0k/1M (82.0% of auto-compact) [!]", token_usage.format_statusline(report)
+        )
+
+    def test_auto_compact_limit_precedence(self) -> None:
+        resolve = token_usage.resolve_auto_compact_limit
+        with tempfile.TemporaryDirectory() as td:
+            env = {"HOME": td, "CLAUDE_CONFIG_DIR": td}
+            settings = Path(td) / "settings.json"
+            opus = "claude-opus-5-5"
+            self.assertEqual(resolve(opus, 1_000_000, env), (400_000, "default"))
+            self.assertEqual(resolve("claude-opus-4-6", 1_000_000, env), (1_000_000, "default"))
+            self.assertEqual(resolve("claude-opus-4-5", 200_000, env), (200_000, "default"))
+            self.assertEqual(resolve(opus, None, env), (None, None))
+
+            settings.write_text(json.dumps({
+                "autoCompactWindow": 500_000,
+                "modelSettings": {"claude-opus-5": {"autoCompactWindow": 300_000},
+                                  opus: {"autoCompactWindow": 600_000}},
+            }))
+            self.assertEqual(resolve(opus, 1_000_000, env), (600_000, "settings"))
+            self.assertEqual(resolve("claude-opus-5-20260101", 1_000_000, env), (300_000, "settings"))
+            self.assertEqual(resolve("claude-sonnet-5-6", 1_000_000, env), (500_000, "settings"))
+            self.assertEqual(resolve("claude-opus-4-5", 200_000, env), (200_000, "settings"))
+
+            for raw, want in (("200k", 200_000), ("1M", 1_000_000), ("200", 100_000)):
+                got = resolve(opus, 1_000_000, {**env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW": raw})
+                self.assertEqual(got, (want, "env"))
+            bad = {**env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "lots"}
+            self.assertEqual(resolve(opus, 1_000_000, bad), (600_000, "settings"))
+
+            settings.write_text(json.dumps({"modelSettings": {opus: {"autoCompactWindow": "auto"}},
+                                            "autoCompactWindow": 500_000}))
+            self.assertEqual(resolve(opus, 1_000_000, env), (400_000, "default"))
+            settings.write_text("{not json")
+            self.assertEqual(resolve(opus, 1_000_000, env), (400_000, "default"))
+            pct = {**env, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "70"}
+            self.assertEqual(resolve(opus, 1_000_000, pct), (1_000_000, "default"))
+            held = {**env, "CLAUDE_CODE_DISABLE_1M_CONTEXT": "1"}
+            self.assertEqual(resolve(opus, 1_000_000, held), (200_000, "default"))
+
+            settings.write_text(json.dumps({"autoCompactEnabled": False}))
+            self.assertEqual(resolve(opus, 1_000_000, env), (None, "disabled"))
+            settings.unlink()
+            off = {**env, "DISABLE_AUTO_COMPACT": "1"}
+            self.assertEqual(resolve(opus, 1_000_000, off), (None, "disabled"))
+
+    def test_panel_measures_context_against_the_auto_compact_limit_in_node(self) -> None:
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            if os.environ.get("TOKEN_USAGE_REQUIRE_NODE"):
+                self.fail("node is required when TOKEN_USAGE_REQUIRE_NODE is set")
+            self.skipTest("node not available")
+        script = r"""
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const js = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+const text = n => (n.textContent || '') + (n.children || []).map(text).join(' ');
+const find = (n, cls) => (String(n.className).split(' ').includes(cls) ? [n] : [])
+  .concat(...(n.children || []).map(c => find(c, cls)));
+function render(report) {
+  const byId = {};
+  const make = () => {
+    const n = {
+      className: '', textContent: '', style: {}, attrs: {}, children: [], value: '', hidden: false,
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      appendChild(c) { n.children.push(c); c.parentNode = n; return c; },
+      removeChild(c) { n.children = n.children.filter(x => x !== c); return c; },
+      insertBefore(c) { n.children.unshift(c); return c; },
+      get firstChild() { return n.children[0] || null; },
+      get childNodes() { return n.children; },
+      setAttribute(k, v) { n.attrs[k] = String(v); }, getAttribute(k) { return n.attrs[k] || null; },
+      removeAttribute(k) { delete n.attrs[k]; }, contains() { return false; },
+      querySelector() { return null; }, querySelectorAll() { return []; },
+      addEventListener() {}, focus() {}, select() {}
+    };
+    return n;
+  };
+  const document = {
+    documentElement: make(), body: make(), activeElement: null,
+    getElementById(id) { return byId[id] || (byId[id] = make()); },
+    createElement: make, createElementNS: make,
+    createTextNode(t) { return { textContent: String(t), children: [] }; }, addEventListener() {}
+  };
+  const window = {
+    innerWidth: 900, __TOKEN_USAGE_REPORT__: report, parent: { postMessage() {} }, addEventListener() {},
+    matchMedia() { return { matches: false }; }, requestAnimationFrame(fn) { fn(); return 1; }
+  };
+  vm.runInNewContext(js, { window, document, navigator: {}, console, setTimeout() {}, clearTimeout() {},
+    setInterval() {}, clearInterval() {} });
+  const card = find(byId.content, 'kpi').filter(k => text(k).includes('Context Window'))[0];
+  assert(card, 'no context card');
+  return { sub: text(find(card, 'kpi-sub')[0]), fill: find(card, 'kpi-bar-fill')[0] };
+}
+const report = JSON.parse(process.argv[2]);
+Object.assign(report.context_window, {
+  auto_compact_limit_tokens: 400000, auto_compact_limit_source: 'default', auto_compact_used_percent: 82 });
+let r = render(report);
+assert(/82(\.0)?% of 400,000 auto-compact limit/.test(r.sub), r.sub);
+assert(r.sub.includes('model max 1,000,000'), r.sub);
+assert(String(r.fill.className).includes('low'), r.fill.className);
+assert.strictEqual(r.fill.style.width, '82.0%');
+Object.assign(report.context_window, {
+  auto_compact_limit_tokens: null, auto_compact_limit_source: 'unknown', auto_compact_used_percent: null });
+r = render(report);
+assert(/32\.8% of 1,000,000/.test(r.sub) && r.sub.includes('auto-compact limit unknown'), r.sub);
+assert(String(r.fill.className).includes('ok'), r.fill.className);
+"""
+        report = self._report(328_000)
+        report["context_window"] = {}
+        app_html = Path(__file__).resolve().parents[1] / "ui" / "app.html"
+        proc = subprocess.run(
+            [node, "-e", script, str(app_html), json.dumps(report)],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

@@ -110,7 +110,11 @@ often isn't always cheaper**.
   tokens of relevant headers and source files in context.  Keep that
   code in the warm cache while you work on the fix.  Treat the Token
   Usage plugin's 80% warning as a cue to find a good stopping point
-  for `/compact`.  That leaves room for the next round of tool output.
+  for `/compact`.  It is measured against the point where Antigravity
+  compacts automatically, which can be well below the model's maximum
+  context window.  Run `/context` in the CLI to see it.  If the plugin can't
+  determine the limit, its reports use the model's full window, so the
+  warning may come too late.
 - If you have already written a design doc or implementation plan to disk,
   starting a **new conversation** that reads that plan is often cleaner and
   cheaper than compacting—and gives you a chance to adjust the model and
@@ -217,7 +221,7 @@ and `agy` terminal status bar) to monitor your usage:
 
 - **Context Window**: Watch how quickly context grows during a conversation;
   if stale logs and exploration pile up (or usage reaches 60–80% of the
-  window), look for a natural stopping point to `/compact` or start a fresh
+  auto-compact limit), look for a natural stopping point to `/compact` or start a fresh
   conversation.
 - **Cache Hit Rate**: High cache hit rates mean prompt caching is working in
   your favor. Low hit rates often happen when you leave long gaps between turns

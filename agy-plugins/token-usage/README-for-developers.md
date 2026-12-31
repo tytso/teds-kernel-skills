@@ -120,6 +120,13 @@ packages required).
   `TOKEN_USAGE_MODEL_CONTEXT_LIMITS`, or the built-in model catalog. Renders a
   fill bar and a `>= 80%` `/compact` warning in the Artifacts dashboard and
   side panel.
+- **Auto-compact limit**: The fill bar and warning go by the size at which
+  Antigravity compacts, when it is known, reported in `context_window` as
+  `auto_compact_limit_tokens`, `auto_compact_limit_source` and
+  `auto_compact_used_percent`; `context_window_used_percent` is still a share of
+  the model's window. The status line uses the percentage `agy` sends.
+  Everything else knows the limit only from `AGY_CLI_AUTO_COMPACT_OVERRIDE`. The
+  panel's per-call detail still shows a share of the model's window.
 - **Subagent aggregation**: Discovers `invoke_subagent` and `run_workflow`
   child conversations, falling back to `transcript_full.jsonl` when
   `transcript.jsonl` entries are truncated. Unreadable child transcripts (e.g.,
