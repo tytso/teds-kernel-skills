@@ -334,7 +334,8 @@ CLI-only per-profile configuration stored at `<state_dir>/host.json` (`0600` in
 a `0700` directory; never written by MCP tools). Managed via
 `scripts/token_usage_admin.py set-host`. Supported keys: `cli_bin`,
 `cli_settings_path`, `disable_quota`, `disable_self_update`, and
-`model_catalog`. Precedence is always `env var > host.json > default`.
+`model_catalog`. Precedence is explicit user env var > `host.json` >
+host-injected env (`ANTIGRAVITY_AGENTAPI_EXE`) / default.
 Validation is per key so one stale path does not drop valid sibling overrides;
 symlinks, non-`0600` files, unknown/invalid keys, or unparseable JSON are
 ignored fail-closed with a warning.

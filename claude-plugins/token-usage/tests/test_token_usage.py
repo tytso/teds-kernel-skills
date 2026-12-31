@@ -2852,9 +2852,22 @@ class TestUnifiedRollupAdminAndProfileIsolationClaude(unittest.TestCase):
             }
             hc = preferences.save_host_config({"cli_bin": str(fake_cli), "model_catalog": str(custom_cat)}, env=env)
             self.assertIsNone(hc["warning"])
-            # Env precedence: CLAUDE_CODE_EXECPATH beats host.json cli_bin.
-            hc_env_ov = preferences.host_config_env(env={**env, "CLAUDE_CODE_EXECPATH": "/usr/bin/env"})
+            # Precedence: TOKEN_USAGE_CLAUDE_BIN / CLAUDE_BIN > host.json cli_bin > host-injected CLAUDE_CODE_EXECPATH.
+            other_cli = home / "other_claude"
+            other_cli.write_text("#!/bin/sh\necho '{}'\n", encoding="utf-8")
+            os.chmod(other_cli, 0o755)
+            hc_env_exec = preferences.host_config_env(env={**env, "CLAUDE_CODE_EXECPATH": str(other_cli)})
+            self.assertEqual(hc_env_exec.get("TOKEN_USAGE_CLAUDE_BIN"), str(fake_cli))
+            self.assertEqual(
+                token_usage.find_claude_executable(env={**env, "CLAUDE_CODE_EXECPATH": str(other_cli)}),
+                str(fake_cli),
+            )
+            hc_env_ov = preferences.host_config_env(env={**env, "CLAUDE_BIN": str(other_cli)})
             self.assertNotIn("TOKEN_USAGE_CLAUDE_BIN", hc_env_ov)
+            self.assertEqual(
+                token_usage.find_claude_executable(env={**env, "CLAUDE_BIN": str(other_cli)}),
+                str(other_cli),
+            )
             # host.json cli_bin flows into find_claude_executable.
             self.assertEqual(token_usage.find_claude_executable(env=env), str(fake_cli))
             # host.json model_catalog emits neutral "custom" in rollup meta.

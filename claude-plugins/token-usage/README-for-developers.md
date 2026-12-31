@@ -475,7 +475,8 @@ The directory is created with mode `0700` and the database with mode `0600`.
 - **Per-profile `host.json`**: CLI-only overrides (`cli_bin`,
   `disable_self_update`, `model_catalog`) stored at `<state_dir>/host.json`
   (`0600` in `0700` dir; managed via `scripts/token_usage_admin.py set-host`).
-  Precedence: `env var > host.json > default`. Validation is per key so one
+  Precedence: explicit user env var > `host.json` > host-injected env
+  (`CLAUDE_CODE_EXECPATH`) / default. Validation is per key so one
   stale path does not drop valid sibling overrides; symlinks, non-`0600` files,
   or unparseable JSON are ignored fail-closed.
 - **Format 1 SQLite rollup (`scripts/unified_rollup.py`)**: Stored as

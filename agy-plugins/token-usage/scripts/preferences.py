@@ -931,11 +931,8 @@ def host_config_env(
         environ["TOKEN_USAGE_DISABLE_SELF_UPDATE"] = "1"
         environ["_TOKEN_USAGE_HOST_DISABLE_SELF_UPDATE"] = "1"
     if hc.get("cli_bin"):
-        # Explicit env > host.json (respect both AGY_BIN and ANTIGRAVITY_AGENTAPI_EXE).
-        if not (
-            environ.get("AGY_BIN", "").strip()
-            or environ.get("ANTIGRAVITY_AGENTAPI_EXE", "").strip()
-        ):
+        # Explicit user env (AGY_BIN) > host.json cli_bin > host-injected ANTIGRAVITY_AGENTAPI_EXE.
+        if not environ.get("AGY_BIN", "").strip():
             environ["AGY_BIN"] = str(hc["cli_bin"])
     if hc.get("cli_settings_path") and not environ.get("TOKEN_USAGE_AGY_SETTINGS_FILE", "").strip():
         environ["TOKEN_USAGE_AGY_SETTINGS_FILE"] = str(hc["cli_settings_path"])

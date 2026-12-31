@@ -2898,9 +2898,22 @@ class TestUnifiedRollupAdminAndProfileIsolationAgy(unittest.TestCase):
             # Quota omitted cleanly when disable_quota=True.
             rep_q = token_usage.analyze_conversation(conversation_id=self.CID2, include_quota=True, env=env_alt)
             self.assertIsNone(rep_q["quota"])
-            # Env precedence: ANTIGRAVITY_AGENTAPI_EXE wins over host.json cli_bin.
-            hc_env_override = preferences.host_config_env(env={**env_alt, "ANTIGRAVITY_AGENTAPI_EXE": "/usr/bin/env"})
-            self.assertNotIn("AGY_BIN", hc_env_override)
+            # Precedence: AGY_BIN > host.json cli_bin > host-injected ANTIGRAVITY_AGENTAPI_EXE.
+            other_cli = home / "other_agy"
+            other_cli.write_text("#!/bin/sh\necho '{}'\n", encoding="utf-8")
+            os.chmod(other_cli, 0o755)
+            hc_env_agentapi = preferences.host_config_env(env={**env_alt, "ANTIGRAVITY_AGENTAPI_EXE": str(other_cli)})
+            self.assertEqual(hc_env_agentapi.get("AGY_BIN"), str(fake_cli))
+            self.assertEqual(
+                token_usage.find_agy_executable(env={**env_alt, "ANTIGRAVITY_AGENTAPI_EXE": str(other_cli)}),
+                str(fake_cli),
+            )
+            hc_env_override = preferences.host_config_env(env={**env_alt, "AGY_BIN": str(other_cli)})
+            self.assertEqual(hc_env_override.get("AGY_BIN"), str(other_cli))
+            self.assertEqual(
+                token_usage.find_agy_executable(env={**env_alt, "AGY_BIN": str(other_cli)}),
+                str(other_cli),
+            )
             # host.json model_catalog invalidates fingerprint & emits neutral "custom" in rollup meta!
             cat_loaded = token_usage.load_pricing_catalog(env=env_alt)
             self.assertTrue(cat_loaded["is_custom_host_catalog"])

@@ -980,17 +980,14 @@ def find_agy_executable(
     env_agy_bin = (environ.get("AGY_BIN") or "").strip()
     if env_agy_bin:
         candidates.append(env_agy_bin)
-    env_agentapi = (environ.get("ANTIGRAVITY_AGENTAPI_EXE") or "").strip()
-    if env_agentapi:
-        candidates.append(env_agentapi)
-    if not (
-        (isinstance(agy_bin, str) and agy_bin.strip())
-        or env_agy_bin
-        or env_agentapi
-    ):
+    # Explicit user env (AGY_BIN) > host.json cli_bin > host-injected ANTIGRAVITY_AGENTAPI_EXE.
+    if not ((isinstance(agy_bin, str) and agy_bin.strip()) or env_agy_bin):
         hc_cli = preferences.load_host_config(env=environ)["overrides"].get("cli_bin")
         if isinstance(hc_cli, str) and hc_cli.strip():
             candidates.append(hc_cli.strip())
+    env_agentapi = (environ.get("ANTIGRAVITY_AGENTAPI_EXE") or "").strip()
+    if env_agentapi:
+        candidates.append(env_agentapi)
 
     which_path = shutil.which("agy", path=environ.get("PATH") if env is not None else None)
     if which_path:

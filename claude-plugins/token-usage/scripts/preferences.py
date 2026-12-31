@@ -783,9 +783,10 @@ def host_config_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     if ov.get("disable_self_update") and not (merged.get("TOKEN_USAGE_DISABLE_SELF_UPDATE") or "").strip():
         merged["TOKEN_USAGE_DISABLE_SELF_UPDATE"] = "1"
         merged["_TOKEN_USAGE_HOST_DISABLE_SELF_UPDATE"] = "1"
+    # Explicit user env > host.json cli_bin > host-injected CLAUDE_CODE_EXECPATH.
     if ov.get("cli_bin") and not any(
         (merged.get(k) or "").strip()
-        for k in ("TOKEN_USAGE_CLAUDE_BIN", "CLAUDE_BIN", "CLAUDE_CODE_EXECPATH")
+        for k in ("TOKEN_USAGE_CLAUDE_BIN", "CLAUDE_BIN")
     ):
         merged["TOKEN_USAGE_CLAUDE_BIN"] = str(ov["cli_bin"])
     # Note: host.json["model_catalog"] is intentionally NOT injected into
