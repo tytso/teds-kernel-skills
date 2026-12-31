@@ -67,7 +67,10 @@ The rehearsal enforces:
 ## 3. Release build, publication, and read-back
 
 1. Build and dual-sign from one reviewed commit using `common-plugins/scripts/build_release.py`
-   with private keys and `--output-dir` outside the Git checkout.
+   with private keys, a fresh per-release `--output-dir`, and a single
+   explicit, backed-up authoritative `--sequence-ledger` shared across all
+   signing machines (all outside the Git checkout). Use
+   `build_release.py create-transition ...` for planned epoch rotations.
 2. Publish the source GitHub release tagged `token-usage-v<version>` with
    `token-usage-release.json` and all three `.zip` archives.
 3. Verify `.github/workflows/mirror-token-usage-release.yaml` publishes

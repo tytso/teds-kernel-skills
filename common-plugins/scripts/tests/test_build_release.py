@@ -217,6 +217,7 @@ class TestBuildReleaseOffline(unittest.TestCase):
                 output_dir=repo / "dist",
                 ed25519_key=key1,
                 ml_dsa_65_key=key2,
+                sequence_ledger=self.base / "ledger-chk.json",
             )
 
         # Private key inside checkout rejected
@@ -230,6 +231,7 @@ class TestBuildReleaseOffline(unittest.TestCase):
                 output_dir=self.base / "dist",
                 ed25519_key=in_repo_key,
                 ml_dsa_65_key=key2,
+                sequence_ledger=self.base / "ledger-chk.json",
             )
 
         # Missing key rejected
@@ -241,6 +243,7 @@ class TestBuildReleaseOffline(unittest.TestCase):
                 output_dir=self.base / "dist",
                 ed25519_key=self.base / "missing.pem",
                 ml_dsa_65_key=key2,
+                sequence_ledger=self.base / "ledger-chk.json",
             )
 
     def test_partial_signing_failure_leaves_no_publishable_output(self) -> None:
@@ -268,6 +271,7 @@ class TestBuildReleaseOffline(unittest.TestCase):
                     ml_dsa_65_key=key2,
                     openssl_bin="/fake/openssl",
                     trusted_keys=_test_fixture_keys(),
+                    sequence_ledger=self.base / "ledger-partial.json",
                 )
         self.assertFalse(out_dir.exists())
 
@@ -288,6 +292,7 @@ class TestBuildReleaseOffline(unittest.TestCase):
                 ml_dsa_65_key=key2,
                 openssl_bin="/fake/openssl",
                 trusted_keys=_test_fixture_keys(),
+                sequence_ledger=self.base / "ledger-mismatch.json",
             )
 
     def test_wrong_keys_packaged_pins_and_below_floor_rejected(self) -> None:
@@ -314,6 +319,7 @@ class TestBuildReleaseOffline(unittest.TestCase):
                 ed25519_key=key1,
                 ml_dsa_65_key=key2,
                 openssl_bin="/fake/openssl",
+                sequence_ledger=self.base / "ledger-pins.json",
             )
 
         # Wrong signing key rejected by packaged pins (no trusted_keys override)
@@ -330,6 +336,7 @@ class TestBuildReleaseOffline(unittest.TestCase):
                     ed25519_key=key1,
                     ml_dsa_65_key=key2,
                     openssl_bin="/fake/openssl",
+                    sequence_ledger=self.base / "ledger-pins.json",
                 )
         self.assertFalse((self.base / "out-wrong-key").exists())
 
@@ -452,6 +459,7 @@ class TestBuildReleaseOffline(unittest.TestCase):
                 ml_dsa_65_key=key2,
                 openssl_bin="/fake/openssl",
                 trusted_keys=_test_fixture_keys(),
+                sequence_ledger=self.base / "ep-ledger.json",
             )
         # Oversized serialized envelope fails closed before ledger/finalization
         ledger = self.base / "cap-ledger.json"
@@ -474,6 +482,151 @@ class TestBuildReleaseOffline(unittest.TestCase):
                 )
         self.assertFalse(out_cap.exists())
         self.assertFalse(ledger.exists())
+
+    def test_output_dir_preservation_cross_gen_ledger_archive_limits_and_spki_guards(self) -> None:
+        import zipfile
+
+        repo = self.base / "repo-safe"
+        commit1 = _make_git_fixture(repo, {"agy": "1.7.0", "claude": "1.7.0", "codex": "1.7.0"})
+        keys_dir = self.base / "safe-keys"
+        keys_dir.mkdir()
+        ed_key = keys_dir / "ed.pem"
+        ml_key = keys_dir / "ml.pem"
+        ed_key.write_text("dummy-ed")
+        ml_key.write_text("dummy-ml")
+        ledger = self.base / "authoritative-ledger.json"
+        sentinel = keys_dir / "keep-me.txt"
+        sentinel.write_text("precious-key-material")
+
+        # 1. Output dir overlapping private keys or containing unrelated files is refused without deleting anything.
+        with self.assertRaisesRegex(build_release.ReleaseBuildError, "must not overlap"):
+            build_release.build_and_sign_release(
+                repo=repo, commit=commit1, release_sequence=10,
+                output_dir=keys_dir, ed25519_key=ed_key, ml_dsa_65_key=ml_key,
+                openssl_bin="/fake/openssl", trusted_keys=_test_fixture_keys(),
+                sequence_ledger=ledger,
+            )
+        self.assertTrue(sentinel.is_file())
+        self.assertTrue(ed_key.is_file())
+
+        nonempty_out = self.base / "out-nonempty"
+        nonempty_out.mkdir()
+        (nonempty_out / "unrelated.txt").write_text("keep")
+        with (
+            mock.patch.object(build_release, "_openssl_sign", side_effect=_make_fake_signer(b"\x11" * 64, b"\x22" * 3309)),
+            mock.patch.object(signature_verify, "verify_ed25519", return_value=True),
+            mock.patch.object(signature_verify, "verify_ml_dsa_65", return_value=True),
+        ):
+            with self.assertRaisesRegex(build_release.ReleaseBuildError, "non-matching output directory"):
+                build_release.build_and_sign_release(
+                    repo=repo, commit=commit1, release_sequence=10,
+                    output_dir=nonempty_out, ed25519_key=ed_key, ml_dsa_65_key=ml_key,
+                    openssl_bin="/fake/openssl", trusted_keys=_test_fixture_keys(),
+                    sequence_ledger=ledger,
+                )
+        self.assertEqual((nonempty_out / "unrelated.txt").read_text(), "keep")
+        # Wait: ledger was written after snapshot before _publish_dir_nondestructive; use fresh ledger for monotonicity test!
+        ledger2 = self.base / "mono-ledger.json"
+        out_ok = self.base / "out-ok"
+        with (
+            mock.patch.object(build_release, "_openssl_sign", side_effect=_make_fake_signer(b"\x11" * 64, b"\x22" * 3309)),
+            mock.patch.object(signature_verify, "verify_ed25519", return_value=True),
+            mock.patch.object(signature_verify, "verify_ml_dsa_65", return_value=True),
+        ):
+            build_release.build_and_sign_release(
+                repo=repo, commit=commit1, release_sequence=10,
+                output_dir=out_ok, ed25519_key=ed_key, ml_dsa_65_key=ml_key,
+                openssl_bin="/fake/openssl", trusted_keys=_test_fixture_keys(),
+                sequence_ledger=ledger2,
+            )
+            # Exact retry into the same matching 4-file directory succeeds unchanged
+            retry = build_release.build_and_sign_release(
+                repo=repo, commit=commit1, release_sequence=10,
+                output_dir=out_ok, ed25519_key=ed_key, ml_dsa_65_key=ml_key,
+                openssl_bin="/fake/openssl", trusted_keys=_test_fixture_keys(),
+                sequence_ledger=ledger2,
+            )
+            self.assertTrue(retry["reused"])
+
+            # Cross-generation sequence reuse (gen 2, seq 10 after gen 1, seq 10) rejected
+            gen2_keys = rm.TrustedKeys(2, 1, b"\x11" * 32, b"\x22" * 1952)
+            with self.assertRaisesRegex(build_release.ReleaseBuildError, "across all generations"):
+                build_release.build_and_sign_release(
+                    repo=repo, commit=commit1, release_sequence=10, bootstrap_generation=2,
+                    output_dir=self.base / "out-gen2-reuse", ed25519_key=ed_key, ml_dsa_65_key=ml_key,
+                    openssl_bin="/fake/openssl", trusted_keys=gen2_keys,
+                    sequence_ledger=ledger2,
+                )
+
+            # Decreasing sequence (9 after 10) rejected
+            with self.assertRaisesRegex(build_release.ReleaseBuildError, "strictly greater"):
+                build_release.build_and_sign_release(
+                    repo=repo, commit=commit1, release_sequence=9,
+                    output_dir=self.base / "out-dec", ed25519_key=ed_key, ml_dsa_65_key=ml_key,
+                    openssl_bin="/fake/openssl", trusted_keys=_test_fixture_keys(),
+                    sequence_ledger=ledger2,
+                )
+
+            # Reused unified version (1.7.0 at seq 11) rejected
+            with self.assertRaisesRegex(build_release.ReleaseBuildError, "Unified version"):
+                build_release.build_and_sign_release(
+                    repo=repo, commit=commit1, release_sequence=11,
+                    output_dir=self.base / "out-same-ver", ed25519_key=ed_key, ml_dsa_65_key=ml_key,
+                    openssl_bin="/fake/openssl", trusted_keys=_test_fixture_keys(),
+                    sequence_ledger=ledger2,
+                )
+
+        # 2. Symlink output destination rejected
+        sym_out = self.base / "out-sym"
+        sym_out.symlink_to(out_ok)
+        with self.assertRaisesRegex(build_release.ReleaseBuildError, "symlink"):
+            build_release.build_and_sign_release(
+                repo=repo, commit=commit1, release_sequence=12,
+                output_dir=sym_out, ed25519_key=ed_key, ml_dsa_65_key=ml_key,
+                openssl_bin="/fake/openssl", trusted_keys=_test_fixture_keys(),
+                sequence_ledger=ledger2,
+            )
+
+        # 3. SPKI DER prefix validation rejects wrong algorithm / bad prefix
+        bad_der = b"\x30" + b"\x00" * 43
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["openssl"], 0, stdout=bad_der, stderr=b"")):
+            with self.assertRaisesRegex(build_release.ReleaseBuildError, "SPKI DER"):
+                build_release._extract_raw_public_key("/fake/openssl", ed_key, 32)
+        good_ed = build_release._ED25519_SPKI_PREFIX + (b"\x42" * 32)
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["openssl"], 0, stdout=good_ed, stderr=b"")):
+            self.assertEqual(build_release._extract_raw_public_key("/fake/openssl", ed_key, 32), b"\x42" * 32)
+
+        # 4. Archive exceeding 1,000 files rejected by preflight extraction
+        import io as _io
+
+        buf = _io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for i in range(1005):
+                zf.writestr(f"pkg/f{i}.txt", "x")
+        with self.assertRaisesRegex(build_release.ReleaseBuildError, "preflight extraction"):
+            build_release._preflight_extract_archive(buf.getvalue(), REPO_ROOT, "many.zip")
+
+        # 5. main() requires --transitions-file outside checkout and JSON array
+        bad_tf = repo / "transitions.json"
+        bad_tf.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(build_release.ReleaseBuildError, "outside the Git checkout"):
+            build_release.main([
+                "--repo", str(repo), "--release-sequence", "1",
+                "--output-dir", str(self.base / "out-cli"),
+                "--sequence-ledger", str(ledger2),
+                "--transitions-file", str(bad_tf),
+                "--ed25519-key", str(ed_key), "--ml-dsa-65-key", str(ml_key),
+            ])
+        bad_tf_out = self.base / "bad-transitions.json"
+        bad_tf_out.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(build_release.ReleaseBuildError, "JSON array"):
+            build_release.main([
+                "--repo", str(repo), "--release-sequence", "1",
+                "--output-dir", str(self.base / "out-cli"),
+                "--sequence-ledger", str(ledger2),
+                "--transitions-file", str(bad_tf_out),
+                "--ed25519-key", str(ed_key), "--ml-dsa-65-key", str(ml_key),
+            ])
 
 
 if __name__ == "__main__":

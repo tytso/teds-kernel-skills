@@ -174,23 +174,95 @@ def _extract_packaged_trusted_keys(repo: Path, commit: str, rm: Any) -> Any:
     )
 
 
-def _atomic_replace_dir(publish_stage: Path, output_dir: Path) -> None:
-    """Atomically swap publish_stage into output_dir on the same filesystem."""
-    if not output_dir.exists():
-        os.rename(publish_stage, output_dir)
-        return
-    backup = Path(
-        tempfile.mkdtemp(prefix=f".{output_dir.name}.prev-", dir=str(output_dir.parent))
-    )
-    os.rmdir(backup)
-    os.rename(output_dir, backup)
+_ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+_ML_DSA_65_SPKI_PREFIX = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
+_MAX_EXTRACTED_BYTES = 128 * 1024 * 1024
+_MAX_EXTRACTED_FILES = 1000
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    """Return True if resolved paths are equal or either contains the other."""
+    ra = a.resolve()
+    rb = b.resolve()
+    return ra == rb or rb in ra.parents or ra in rb.parents
+
+
+def _parse_version_tuple(raw: str) -> Optional[Tuple[int, ...]]:
+    m = re.fullmatch(r"v?(\d+(?:\.\d+)*)", raw.strip())
+    if not m:
+        return None
+    return tuple(int(p) for p in m.group(1).split("."))
+
+
+def _dir_matches_exact_files(target: Path, expected_files: Mapping[str, bytes]) -> bool:
+    """Return True iff target is a real directory holding exactly expected_files."""
+    if os.path.islink(target) or not target.is_dir():
+        return False
+    found: Dict[str, Path] = {}
     try:
-        os.rename(publish_stage, output_dir)
-    except BaseException:
-        if not output_dir.exists() and backup.exists():
-            os.rename(backup, output_dir)
-        raise
-    shutil.rmtree(backup, ignore_errors=True)
+        for entry in os.scandir(target):
+            if os.path.islink(entry.path) or not entry.is_file(follow_symlinks=False):
+                return False
+            found[entry.name] = Path(entry.path)
+    except OSError:
+        return False
+    if set(found.keys()) != set(expected_files.keys()):
+        return False
+    for name, expected in expected_files.items():
+        try:
+            actual = found[name].read_bytes()
+        except OSError:
+            return False
+        if hashlib.sha256(actual).digest() != hashlib.sha256(expected).digest():
+            return False
+    return True
+
+
+def _publish_dir_nondestructive(publish_stage: Path, target_dir: Path, expected_files: Mapping[str, bytes], label: str) -> bool:
+    """Atomically publish publish_stage to an unused target_dir without deleting existing files.
+
+    Returns True if target_dir already held the exact matching artifact set
+    (unchanged), False if publish_stage was moved into place.
+    """
+    if os.path.islink(target_dir):
+        raise ReleaseBuildError(f"Refusing symlink {label} destination: {target_dir}")
+    if os.path.lexists(target_dir):
+        if _dir_matches_exact_files(target_dir, expected_files):
+            return True
+        raise ReleaseBuildError(
+            f"Refusing to overwrite or delete pre-existing non-matching {label}: {target_dir}. "
+            "Use a fresh per-release directory."
+        )
+    os.rename(publish_stage, target_dir)
+    return False
+
+
+def _preflight_extract_archive(archive_bytes: bytes, verifier_repo: Path, label: str) -> None:
+    """Validate archive extraction limits via self_update.safe_extract_zip()."""
+    scripts_dir = verifier_repo / "agy-plugins" / "token-usage" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import self_update  # noqa: E402
+
+    with tempfile.TemporaryDirectory(prefix="token-usage-zipcheck-") as td:
+        try:
+            self_update.safe_extract_zip(
+                archive_bytes,
+                Path(td) / "extract",
+                max_bytes=_MAX_EXTRACTED_BYTES,
+                max_files=_MAX_EXTRACTED_FILES,
+            )
+        except Exception as exc:
+            raise ReleaseBuildError(f"Archive preflight extraction failed for {label}: {exc}") from None
+
+
+def _atomic_replace_dir(publish_stage: Path, output_dir: Path) -> None:
+    """Legacy wrapper retained only for unused/empty destinations."""
+    if os.path.lexists(output_dir):
+        raise ReleaseBuildError(
+            f"Refusing to delete pre-existing directory: {output_dir}"
+        )
+    os.rename(publish_stage, output_dir)
 
 
 class ReleaseBuildError(RuntimeError):
@@ -422,9 +494,19 @@ def _extract_raw_public_key(openssl_bin: str, priv_key: Path, expected_len: int)
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise ReleaseBuildError(f"Failed to derive public key from {priv_key}: {err}")
     der = proc.stdout
-    if len(der) < expected_len:
-        raise ReleaseBuildError(f"Unexpected SPKI DER length {len(der)} for {priv_key}")
-    return der[-expected_len:]
+    if expected_len == 32:
+        expected_prefix = _ED25519_SPKI_PREFIX
+        alg = "Ed25519"
+    elif expected_len == 1952:
+        expected_prefix = _ML_DSA_65_SPKI_PREFIX
+        alg = "ML-DSA-65"
+    else:
+        raise ReleaseBuildError(f"Unsupported public key length {expected_len}")
+    if len(der) != len(expected_prefix) + expected_len or not der.startswith(expected_prefix):
+        raise ReleaseBuildError(
+            f"Unexpected {alg} SPKI DER encoding/length ({len(der)} bytes) for {priv_key}"
+        )
+    return der[len(expected_prefix):]
 
 
 def _openssl_sign(openssl_bin: str, priv_key: Path, data: bytes, work_dir: Path, label: str) -> bytes:
@@ -563,16 +645,14 @@ def create_key_transition(
             if not isinstance(existing, list):
                 raise ReleaseBuildError(f"Transitions file {tpath} must contain a JSON array")
         combined = [*existing, item]
+        if root_keys is None and existing:
+            root_keys = _extract_packaged_trusted_keys(repo, "HEAD", rm)
         if root_keys is not None:
             full_active, _full_floor, _full_digs = rm.verify_key_transitions(
                 combined, root_keys=root_keys, expected_product=rm.PRODUCT_NAME
             )
             if full_active.key_epoch != to_key_epoch:
                 raise ReleaseBuildError("Cumulative transition chain did not reach target key_epoch")
-        elif existing:
-            raise ReleaseBuildError(
-                "root_keys (epoch 1) is required to verify the cumulative transition chain when appending"
-            )
         serialized = (json.dumps(combined, indent=2) + "\n").encode("utf-8")
         # Leave headroom for manifest_b64 + signatures inside MAX_ENVELOPE_BYTES (512 KiB).
         if len(serialized) > rm.MAX_ENVELOPE_BYTES - 16 * 1024:
@@ -604,22 +684,44 @@ def build_and_sign_release(
     verifier_repo: Optional[Path] = None,
     trusted_keys: Optional[Any] = None,
     sequence_ledger: Optional[Path] = None,
+    transitions_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Build all three deterministic .zip archives from one Git commit and dual-sign."""
     repo = Path(repo).resolve()
-    output_dir = Path(output_dir).resolve()
+    raw_output_dir = Path(output_dir)
+    if os.path.islink(raw_output_dir):
+        raise ReleaseBuildError(f"Refusing symlink output directory: {raw_output_dir}")
+    output_dir = raw_output_dir.resolve()
     ed25519_key = Path(ed25519_key).resolve()
     ml_dsa_65_key = Path(ml_dsa_65_key).resolve()
-    ledger_path = (
-        Path(sequence_ledger).resolve()
-        if sequence_ledger is not None
-        else (output_dir.parent / ".token-usage-release-ledger.json").resolve()
-    )
+    if sequence_ledger is None:
+        raise ReleaseBuildError(
+            "An explicit stable --sequence-ledger path is required to enforce cross-generation monotonicity."
+        )
+    ledger_path = Path(sequence_ledger).resolve()
+    snapshot_root = ledger_path.with_suffix(".artifacts")
+    tfile_path = Path(transitions_file).resolve() if transitions_file is not None else None
 
     ensure_outside_checkout(repo, output_dir, "output directory")
     ensure_outside_checkout(repo, ed25519_key, "Ed25519 private key")
     ensure_outside_checkout(repo, ml_dsa_65_key, "ML-DSA-65 private key")
     ensure_outside_checkout(repo, ledger_path, "sequence ledger")
+    if tfile_path is not None:
+        ensure_outside_checkout(repo, tfile_path, "transitions file")
+
+    protected_inputs: List[Tuple[str, Path]] = [
+        ("Ed25519 private key", ed25519_key),
+        ("ML-DSA-65 private key", ml_dsa_65_key),
+        ("sequence ledger", ledger_path),
+        ("snapshot directory", snapshot_root),
+    ]
+    if tfile_path is not None:
+        protected_inputs.append(("transitions file", tfile_path))
+    for label, ppath in protected_inputs:
+        if _paths_overlap(output_dir, ppath):
+            raise ReleaseBuildError(
+                f"output directory ({output_dir}) must not overlap {label} ({ppath})"
+            )
 
     if not ed25519_key.is_file():
         raise ReleaseBuildError(f"Missing Ed25519 private key: {ed25519_key}")
@@ -699,6 +801,16 @@ def build_and_sign_release(
                 raise ReleaseBuildError(
                     f"All three plugin variants must share the same version, got {versions}"
                 )
+            unified_version = versions["agy"]
+            parsed_ver = _parse_version_tuple(unified_version)
+            if parsed_ver is None:
+                raise ReleaseBuildError(f"Unsupported unified release version format: {unified_version!r}")
+
+            # Preflight archive extraction limits on all three ZIPs before signing or committing ledger.
+            v_repo = verifier_repo or Path(__file__).resolve().parents[2]
+            for host in ("agy", "claude", "codex"):
+                fname = hosts_meta[host]["archive_filename"]
+                _preflight_extract_archive((publish_stage / fname).read_bytes(), v_repo, fname)
 
             # Option B: bind the ordered key_transitions chain inside signed release.json.
             manifest = {
@@ -730,6 +842,7 @@ def build_and_sign_release(
                 orig_envelope = (entry_snapshot / "token-usage-release.json").read_bytes()
                 if hashlib.sha256(orig_envelope).hexdigest() != existing.get("envelope_sha256"):
                     raise ReleaseBuildError(f"Snapshot envelope digest mismatch for {ledger_key}")
+                expected_out: Dict[str, bytes] = {"token-usage-release.json": orig_envelope}
                 for host in ("agy", "claude", "codex"):
                     verified = rm.verify_release_envelope(
                         orig_envelope,
@@ -744,8 +857,9 @@ def build_and_sign_release(
                     if hashlib.sha256(zbytes).hexdigest() != verified.host_entry.archive_sha256:
                         raise ReleaseBuildError(f"Snapshot archive SHA-256 mismatch for {host}")
                     (publish_stage / fname).write_bytes(zbytes)
+                    expected_out[fname] = zbytes
                 (publish_stage / "token-usage-release.json").write_bytes(orig_envelope)
-                _atomic_replace_dir(publish_stage, output_dir)
+                _publish_dir_nondestructive(publish_stage, output_dir, expected_out, "output directory")
                 return {
                     "source_commit": source_commit,
                     "release_sequence": release_sequence,
@@ -759,7 +873,35 @@ def build_and_sign_release(
                     "reused": True,
                 }
 
+            # Enforce strictly increasing release_sequence ACROSS ALL GENERATIONS
+            # and strictly increasing unified versions per channel.
+            for other_key, other in ledger["entries"].items():
+                if not isinstance(other, dict) or other.get("channel") != channel:
+                    continue
+                other_seq = other.get("release_sequence")
+                if isinstance(other_seq, int) and release_sequence <= other_seq:
+                    raise ReleaseBuildError(
+                        f"release_sequence {release_sequence} for channel {channel!r} must be strictly "
+                        f"greater than existing entry {other_key} (sequence {other_seq}) across all generations"
+                    )
+                other_hosts = other.get("hosts")
+                other_ver = None
+                if isinstance(other_hosts, dict) and isinstance(other_hosts.get("agy"), dict):
+                    other_ver = other_hosts["agy"].get("version")
+                if isinstance(other_ver, str):
+                    other_parsed = _parse_version_tuple(other_ver)
+                    if other_parsed is not None and parsed_ver <= other_parsed:
+                        raise ReleaseBuildError(
+                            f"Unified version {unified_version!r} for channel {channel!r} must be strictly "
+                            f"greater than existing entry {other_key} (version {other_ver!r})"
+                        )
+
             signing_input = rm.RELEASE_DOMAIN_PREAMBLE + manifest_bytes
+            if os.path.lexists(output_dir):
+                raise ReleaseBuildError(
+                    f"Refusing to overwrite or delete pre-existing non-matching output directory: {output_dir}. "
+                    "Use a fresh per-release directory."
+                )
             sign_work = work / "_sign"
             sign_work.mkdir()
             ed_sig = _openssl_sign(openssl, ed25519_key, signing_input, sign_work, "ed25519")
@@ -799,14 +941,17 @@ def build_and_sign_release(
                     raise ReleaseBuildError(f"Round-trip archive SHA-256 mismatch for {host}")
 
             # Record durable snapshot + sequence ledger before finalizing output_dir.
+            expected_artifacts: Dict[str, bytes] = {"token-usage-release.json": envelope_bytes}
+            for host in ("agy", "claude", "codex"):
+                fname = hosts_meta[host]["archive_filename"]
+                expected_artifacts[fname] = (publish_stage / fname).read_bytes()
+
             snapshot_root.mkdir(parents=True, exist_ok=True)
             snap_tmp = Path(tempfile.mkdtemp(prefix=f".snap-{ledger_key.replace(':', '_')}-", dir=str(snapshot_root)))
             try:
-                for host in ("agy", "claude", "codex"):
-                    fname = hosts_meta[host]["archive_filename"]
-                    shutil.copy2(publish_stage / fname, snap_tmp / fname)
-                shutil.copy2(publish_stage / "token-usage-release.json", snap_tmp / "token-usage-release.json")
-                _atomic_replace_dir(snap_tmp, entry_snapshot)
+                for fname, fbytes in expected_artifacts.items():
+                    (snap_tmp / fname).write_bytes(fbytes)
+                _publish_dir_nondestructive(snap_tmp, entry_snapshot, expected_artifacts, "snapshot directory")
             except BaseException:
                 shutil.rmtree(snap_tmp, ignore_errors=True)
                 raise
@@ -824,8 +969,8 @@ def build_and_sign_release(
             }
             _atomic_write_json(ledger_path, ledger)
 
-            # Finalize atomically: swap sibling directory containing only the 4 public artifacts.
-            _atomic_replace_dir(publish_stage, output_dir)
+            # Finalize safely without deleting unrelated files in a pre-existing output_dir.
+            _publish_dir_nondestructive(publish_stage, output_dir, expected_artifacts, "output directory")
 
     return {
         "source_commit": source_commit,
@@ -842,6 +987,35 @@ def build_and_sign_release(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args and raw_args[0] == "create-transition":
+        tp = argparse.ArgumentParser(prog="build_release.py create-transition", description="Create and dual-sign a key transition record.")
+        tp.add_argument("--repo", default=".", help="Path to teds-kernel-skills Git repository")
+        tp.add_argument("--bootstrap-generation", type=int, default=1)
+        tp.add_argument("--from-key-epoch", type=int, required=True)
+        tp.add_argument("--to-key-epoch", type=int, required=True)
+        tp.add_argument("--not-before-release-seq", type=int, required=True)
+        tp.add_argument("--old-ed25519-key", required=True)
+        tp.add_argument("--old-ml-dsa-65-key", required=True)
+        tp.add_argument("--new-ed25519-key", required=True)
+        tp.add_argument("--new-ml-dsa-65-key", required=True)
+        tp.add_argument("--transitions-file", default="", help="Optional cumulative transitions JSON file outside checkout")
+        targs = tp.parse_args(raw_args[1:])
+        item = create_key_transition(
+            repo=Path(targs.repo),
+            bootstrap_generation=targs.bootstrap_generation,
+            from_key_epoch=targs.from_key_epoch,
+            to_key_epoch=targs.to_key_epoch,
+            not_before_release_seq=targs.not_before_release_seq,
+            old_ed25519_key=Path(targs.old_ed25519_key),
+            old_ml_dsa_65_key=Path(targs.old_ml_dsa_65_key),
+            new_ed25519_key=Path(targs.new_ed25519_key),
+            new_ml_dsa_65_key=Path(targs.new_ml_dsa_65_key),
+            transitions_file=Path(targs.transitions_file) if targs.transitions_file else None,
+        )
+        print(json.dumps(item, indent=2))
+        return 0
+
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--repo", default=".", help="Path to teds-kernel-skills Git repository")
     p.add_argument("--commit", default="HEAD", help="Git commit to package")
@@ -849,15 +1023,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--bootstrap-generation", type=int, default=1)
     p.add_argument("--key-epoch", type=int, default=1)
     p.add_argument("--channel", default="stable")
-    p.add_argument("--output-dir", required=True, help="Output directory (must be outside the Git checkout)")
-    p.add_argument("--sequence-ledger", help="Durable sequence ledger JSON path (must be outside checkout)")
-    p.add_argument("--transitions-file", default="", help="Optional JSON file of cumulative key transitions")
+    p.add_argument("--output-dir", required=True, help="Fresh output directory (must be outside the Git checkout)")
+    p.add_argument("--sequence-ledger", required=True, help="Durable authoritative sequence ledger JSON path (outside checkout)")
+    p.add_argument("--transitions-file", default="", help="Optional JSON array file of cumulative key transitions (outside checkout)")
     p.add_argument("--ed25519-key", required=True, help="Path to Ed25519 private key PEM (outside checkout)")
     p.add_argument("--ml-dsa-65-key", required=True, help="Path to ML-DSA-65 private key PEM (outside checkout)")
-    args = p.parse_args(list(argv) if argv is not None else None)
-    transitions = json.loads(Path(args.transitions_file).read_text(encoding="utf-8")) if args.transitions_file else None
+    args = p.parse_args(raw_args)
+    repo_path = Path(args.repo).resolve()
+    transitions = None
+    tfile = Path(args.transitions_file) if args.transitions_file else None
+    if tfile is not None:
+        ensure_outside_checkout(repo_path, tfile.resolve(), "transitions file")
+        transitions = json.loads(tfile.read_text(encoding="utf-8"))
+        if not isinstance(transitions, list):
+            raise ReleaseBuildError(f"Transitions file {tfile} must contain a JSON array")
     summary = build_and_sign_release(
-        repo=Path(args.repo),
+        repo=repo_path,
         commit=args.commit,
         release_sequence=args.release_sequence,
         output_dir=Path(args.output_dir),
@@ -867,7 +1048,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         key_epoch=args.key_epoch,
         channel=args.channel,
         key_transitions=transitions,
-        sequence_ledger=Path(args.sequence_ledger) if args.sequence_ledger else None,
+        sequence_ledger=Path(args.sequence_ledger),
+        transitions_file=tfile,
     )
     print(json.dumps(summary, indent=2))
     return 0
