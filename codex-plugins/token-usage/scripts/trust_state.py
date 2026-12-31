@@ -627,50 +627,95 @@ def enroll_bootstrap_generation(
 ) -> bool:
     """Atomically enroll a higher baked bootstrap_generation offline.
 
-    Retains ``highest_release_sequence`` and ``manifest_sha256``, retires the
-    previous generation's transition chain, and permanently prevents older
-    packages from resuming authority. Returns True if trust state was updated.
+    Fast-paths lock-free when ``baked == existing`` (or ``baked == 1`` and the
+    file/entry is absent), avoiding lock-file creation and verifier imports on
+    ordinary startups. When ``baked > 1`` and no entry exists yet, creates a
+    generation-only record (``highest_release_sequence=0``,
+    ``manifest_sha256=""``). When an entry exists and ``baked > existing``,
+    preserves ``highest_release_sequence`` and ``manifest_sha256`` while
+    retiring superseded transition history and conflicts.
     """
-    su = _load_self_update()
+    baked_gen = baked_root_keys.bootstrap_generation
     key = _scope_key(host, channel)
-    if not _validate_parent_dir(trust_path.parent, allow_missing=True, env=env):
-        return False
+
+    # Lock-free fast path for normal startup.
+    raw_fast = _read_hardened_file(trust_path, env=env)
+    if raw_fast is None:
+        if baked_gen <= 1:
+            return False
+    else:
+        entries_fast = _parse_store(raw_fast)
+        if key not in entries_fast:
+            if baked_gen <= 1:
+                return False
+        else:
+            existing_fast = _entry_to_record(key, entries_fast[key])
+            if baked_gen < existing_fast.bootstrap_generation:
+                raise TrustRollbackError(
+                    f"Refusing downgrade to older bootstrap_generation "
+                    f"({baked_gen} < {existing_fast.bootstrap_generation})"
+                )
+            if baked_gen == existing_fast.bootstrap_generation:
+                return False
+
+    su = _load_self_update()
+    _ensure_secure_dir(trust_path.parent, env=env)
     with su._start_lock(trust_path.parent, timeout=lock_timeout):
         raw = _read_hardened_file(trust_path, env=env)
-        if raw is None:
-            return False
-        entries = _parse_store(raw)
-        if key not in entries:
-            return False
-        existing = _entry_to_record(key, entries[key])
-        if baked_root_keys.bootstrap_generation < existing.bootstrap_generation:
-            raise TrustRollbackError(
-                f"Refusing downgrade to older bootstrap_generation "
-                f"({baked_root_keys.bootstrap_generation} < {existing.bootstrap_generation})"
+        entries: Dict[str, Dict[str, Any]] = {} if raw is None else _parse_store(raw)
+        existing = _entry_to_record(key, entries[key]) if key in entries else None
+        if existing is None:
+            if baked_gen <= 1:
+                return False
+            rec = TrustRecord(
+                host=host,
+                channel=channel,
+                bootstrap_generation=baked_gen,
+                current_key_epoch=baked_root_keys.key_epoch,
+                highest_release_sequence=0,
+                manifest_sha256="",
+                last_observed_host_version="",
+                active_ed25519_public_key_b64=base64.b64encode(
+                    baked_root_keys.ed25519_public_key
+                ).decode("ascii"),
+                active_ml_dsa_65_public_key_b64=base64.b64encode(
+                    baked_root_keys.ml_dsa_65_public_key
+                ).decode("ascii"),
+                transition_digests=(),
+                last_transition_floor=None,
+                conflict=None,
             )
-        if baked_root_keys.bootstrap_generation == existing.bootstrap_generation:
-            return False
-        rec = TrustRecord(
-            host=host,
-            channel=channel,
-            bootstrap_generation=baked_root_keys.bootstrap_generation,
-            current_key_epoch=baked_root_keys.key_epoch,
-            highest_release_sequence=existing.highest_release_sequence,
-            manifest_sha256=existing.manifest_sha256,
-            last_observed_host_version=existing.last_observed_host_version,
-            active_ed25519_public_key_b64=base64.b64encode(
-                baked_root_keys.ed25519_public_key
-            ).decode("ascii"),
-            active_ml_dsa_65_public_key_b64=base64.b64encode(
-                baked_root_keys.ml_dsa_65_public_key
-            ).decode("ascii"),
-            transition_digests=(),
-        )
+        else:
+            if baked_gen < existing.bootstrap_generation:
+                raise TrustRollbackError(
+                    f"Refusing downgrade to older bootstrap_generation "
+                    f"({baked_gen} < {existing.bootstrap_generation})"
+                )
+            if baked_gen == existing.bootstrap_generation:
+                return False
+            rec = TrustRecord(
+                host=host,
+                channel=channel,
+                bootstrap_generation=baked_gen,
+                current_key_epoch=baked_root_keys.key_epoch,
+                highest_release_sequence=existing.highest_release_sequence,
+                manifest_sha256=existing.manifest_sha256,
+                last_observed_host_version=existing.last_observed_host_version,
+                active_ed25519_public_key_b64=base64.b64encode(
+                    baked_root_keys.ed25519_public_key
+                ).decode("ascii"),
+                active_ml_dsa_65_public_key_b64=base64.b64encode(
+                    baked_root_keys.ml_dsa_65_public_key
+                ).decode("ascii"),
+                transition_digests=(),
+                last_transition_floor=None,
+                conflict=None,
+            )
         entries[key] = _record_to_entry(rec)
         payload = (
             json.dumps({"format": TRUST_STATE_FORMAT, "entries": entries}, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
-        _write_hardened_atomic(trust_path, payload)
+        _write_hardened_atomic(trust_path, payload, env=env)
         return True
 
 

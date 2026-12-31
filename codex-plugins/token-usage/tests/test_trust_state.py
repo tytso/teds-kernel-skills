@@ -639,6 +639,110 @@ class TestTrustStatePersistence(unittest.TestCase):
         start_f, _ = ts.resolve_starting_keys(baked, rf)
         self.assertEqual(start_f.key_epoch, 1)
 
+    def test_offline_bootstrap_generation_enrollment_empty_existing_fastpath_and_helper(self) -> None:
+        gen1 = rm.TrustedKeys(1, 1, b"\x11" * 32, b"\x22" * 1952)
+        gen2 = rm.TrustedKeys(2, 1, b"\x55" * 32, b"\x66" * 1952)
+
+        # 1. Normal startup (gen=1, file absent): lock-free no-op, zero .update.lock created.
+        empty_dir = self.base / "gen-empty-1"
+        t_empty1 = empty_dir / "release-trust.json"
+        self.assertFalse(ts.enroll_bootstrap_generation(t_empty1, gen1, host="agy"))
+        self.assertFalse(t_empty1.exists())
+        self.assertFalse((empty_dir / ".update.lock").exists())
+
+        # 2. Fresh profile with gen=2: creates generation-only record offline (seq=0, digest="").
+        empty_dir2 = self.base / "gen-empty-2"
+        t_empty2 = empty_dir2 / "release-trust.json"
+        self.assertTrue(ts.enroll_bootstrap_generation(t_empty2, gen2, host="agy"))
+        rec2 = ts.read_trust_record(t_empty2, host="agy")
+        assert rec2 is not None
+        self.assertEqual(rec2.bootstrap_generation, 2)
+        self.assertEqual(rec2.highest_release_sequence, 0)
+        self.assertEqual(rec2.manifest_sha256, "")
+        # Older gen=1 is now permanently refused before any discovery call.
+        with self.assertRaises(ts.TrustRollbackError):
+            ts.enroll_bootstrap_generation(t_empty2, gen1, host="agy")
+        with self.assertRaises(ts.TrustRollbackError):
+            ts.resolve_starting_keys(gen1, rec2)
+
+        # 3. Startup helper honors TOKEN_USAGE_DISABLE_PREFS_WRITE & _TOKEN_USAGE_INVALID_PROFILE,
+        #    and DOES enroll even when TOKEN_USAGE_DISABLE_SELF_UPDATE=1.
+        s_off = self.base / "gen-off"
+        env_base = {"HOME": str(self.base), "TOKEN_USAGE_UPDATE_STATE_DIR": str(s_off)}
+        with mock.patch.object(rm, "production_trusted_keys", return_value=gen2):
+            self.assertIsNone(
+                self_update.enroll_bootstrap_generation_on_startup(
+                    "agy", env={**env_base, "TOKEN_USAGE_DISABLE_PREFS_WRITE": "1"}
+                )
+            )
+            self.assertFalse((s_off / "release-trust.json").exists())
+            self.assertIsNone(
+                self_update.enroll_bootstrap_generation_on_startup(
+                    "agy", env={**env_base, "_TOKEN_USAGE_INVALID_PROFILE": "1"}
+                )
+            )
+            self.assertFalse((s_off / "release-trust.json").exists())
+            self.assertIsNone(
+                self_update.enroll_bootstrap_generation_on_startup(
+                    "agy", env={**env_base, "TOKEN_USAGE_DISABLE_SELF_UPDATE": "1"}
+                )
+            )
+            self.assertEqual(
+                ts.read_trust_record(s_off / "release-trust.json", host="agy").bootstrap_generation,  # type: ignore[union-attr]
+                2,
+            )
+
+        # 4. Existing record with seq=42 and retained conflict -> gen=2 preserves seq/digest
+        #    while retiring old transitions and conflict; valid gen=2 seq=43 succeeds.
+        p_ex = self.base / "gen-existing" / "release-trust.json"
+        rel42 = _make_release(host="agy", seq=42, version="1.7.0", boot_gen=1, key_epoch=1)
+        ts.observe_verified_release(p_ex, rel42, installed_version="1.6.1")
+        ts.record_conflict(p_ex, host="agy", kind="manifest_collision", reason="old", sequence=42)
+        self.assertTrue(ts.enroll_bootstrap_generation(p_ex, gen2, host="agy"))
+        rec_up = ts.read_trust_record(p_ex, host="agy")
+        assert rec_up is not None
+        self.assertEqual(rec_up.bootstrap_generation, 2)
+        self.assertEqual(rec_up.highest_release_sequence, 42)
+        self.assertEqual(rec_up.manifest_sha256, rel42.manifest_sha256)
+        self.assertIsNone(rec_up.conflict)
+        self.assertEqual(rec_up.transition_digests, ())
+        # Re-enrolling same gen=2 is lock-free no-op.
+        self.assertFalse(ts.enroll_bootstrap_generation(p_ex, gen2, host="agy"))
+        rel43_g2 = _make_release(host="agy", seq=43, version="1.7.1", boot_gen=2, key_epoch=1)
+        out = ts.observe_verified_release(p_ex, rel43_g2, installed_version="1.7.0")
+        self.assertTrue(out.advanced)
+
+        # 5. Direct helper verify_and_stage_release enrolls gen=2 BEFORE calling fetch().
+        p_h = self.base / "gen-helper" / "release-trust.json"
+        seen_before_fetch = []
+
+        def fetch_probe(url: str, max_bytes: int) -> bytes:
+            r = ts.read_trust_record(p_h, host="agy")
+            seen_before_fetch.append(r.bootstrap_generation if r else None)
+            raise OSError("offline")
+
+        work_h = self.base / "gen-helper-work"
+        work_h.mkdir()
+        st_h = self.base / "gen-helper-status.json"
+        st_h.write_text("{}")
+        ns = self_update._parse_helper_args(
+            [
+                "--run-helper", "--host", "agy", "--plugin-root", str(self.base),
+                "--cli", "/fake/agy", "--repo", "tytso/agy-token-usage",
+                "--work-dir", str(work_h), "--status-file", str(st_h),
+            ]
+        )
+        helper = self_update._Helper(ns, fetch=fetch_probe)
+        with self.assertRaises(OSError):
+            helper.verify_and_stage_release(trusted_keys=gen2, trust_path=p_h, installed_version="1.7.0")
+        self.assertEqual(seen_before_fetch, [2])
+
+        # 6. Write failure returns diagnostic string cleanly (does not raise).
+        with mock.patch.object(ts, "enroll_bootstrap_generation", side_effect=ts.TrustStateError("EROFS")):
+            err = self_update.enroll_bootstrap_generation_on_startup("agy", env=env_base)
+            self.assertIsNotNone(err)
+            self.assertIn("EROFS", err)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1698,6 +1698,12 @@ def main() -> int:
     except (OSError, ValueError):
         pass
     try:
+        err = self_update.enroll_bootstrap_generation_on_startup("claude", env=preferences.host_config_env())
+        if err:
+            print(f"[token-usage mcp] {err}", file=sys.stderr)
+    except Exception as exc:
+        print(f"[token-usage mcp] could not enroll bootstrap generation: {exc}", file=sys.stderr)
+    try:
         for raw_line in sys.stdin:
             line = raw_line.strip()
             if not line:

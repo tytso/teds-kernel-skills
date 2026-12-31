@@ -159,6 +159,34 @@ Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 # ---------------------------------------------------------------------------
 
 
+def enroll_bootstrap_generation_on_startup(
+    host: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Enroll a higher baked bootstrap_generation offline during MCP startup.
+
+    Honors ``TOKEN_USAGE_DISABLE_PREFS_WRITE`` and ``_TOKEN_USAGE_INVALID_PROFILE``;
+    intentionally runs even when ``TOKEN_USAGE_DISABLE_SELF_UPDATE`` is set so
+    manually installed recovery packages still lock out older generations.
+    Returns a diagnostic string on error, or None on success / no-op.
+    """
+    environ = _env(env)
+    if _env_str(environ, "_TOKEN_USAGE_INVALID_PROFILE"):
+        return None
+    disable_writes = _env_str(environ, "TOKEN_USAGE_DISABLE_PREFS_WRITE")
+    if disable_writes and disable_writes.lower() not in ("0", "false", "no", "off"):
+        return None
+    try:
+        rm = _load_local_module("release_manifest")
+        ts = _load_local_module("trust_state")
+        pinned = rm.production_trusted_keys()
+        tpath = trust_state_path(host, environ)
+        ts.enroll_bootstrap_generation(tpath, pinned, host=host, env=environ)
+        return None
+    except Exception as exc:
+        return f"Could not enroll bootstrap generation offline: {exc}"
+
+
 def clear_check_cache() -> None:
     """Forget cached update checks (useful in tests)."""
     _check_cache.clear()
@@ -2736,9 +2764,11 @@ class _Helper:
 
         self.stage("verifying", f"Fetching and verifying signed release from {self.args.repo}...")
         try:
+            # Offline recovery enrollment before any network access.
+            ts.enroll_bootstrap_generation(trust_path, trusted_keys, host=self.args.host, channel=expected_channel)
             existing_rec = ts.read_trust_record(trust_path, host=self.args.host, channel=expected_channel)
             start_keys, known_td = ts.resolve_starting_keys(trusted_keys, existing_rec)
-        except ts.TrustStateError as exc:
+        except (ts.TrustStateError, UpdateLockBusyError, OSError) as exc:
             raise UpdateError(str(exc)) from None
 
         env_url = release_envelope_url(self.args.repo)
