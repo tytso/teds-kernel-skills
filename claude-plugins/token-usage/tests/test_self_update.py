@@ -65,38 +65,116 @@ def _tarball(files: Dict[str, str], top: str = "agy-token-usage-main", extra=Non
 
 
 class FakeRunner:
-    """Records CLI invocations and answers `plugin list --json`."""
+    """Records CLI invocations and answers plugin/marketplace list queries.
 
-    def __init__(self, listed: Any = None, fail_on: Optional[List[str]] = None):
+    Registration (`listed`, `marketplaces`), active install/running root metadata
+    (`active_install`, `running_root`), raw output overrides (`list_stdout`,
+    `marketplace_stdout`), CLI errors (`fail_on`), and post-mutation hooks
+    (`after_call`, `fail_after_mutation`) are kept independently controllable so
+    tests can model unexpected JSON shapes, CLI failures, and partial mutations.
+    """
+
+    def __init__(
+        self,
+        listed: Any = None,
+        fail_on: Optional[List[str]] = None,
+        marketplaces: Any = None,
+        *,
+        list_stdout: Optional[str] = None,
+        marketplace_stdout: Optional[str] = None,
+        active_install: Any = None,
+        running_root: Optional[Path] = None,
+        after_call: Any = None,
+        fail_after_mutation: Optional[List[str]] = None,
+    ):
         self.listed = listed if listed is not None else []
         self.fail_on = list(fail_on or [])
+        self.marketplaces = marketplaces if marketplaces is not None else []
+        self.list_stdout = list_stdout
+        self.marketplace_stdout = marketplace_stdout
+        self.active_install = active_install
+        self.running_root = running_root
+        self.after_call = after_call
+        self.fail_after_mutation = list(fail_after_mutation or [])
         self.calls: List[List[str]] = []
 
     def __call__(self, cmd, **kwargs):
         cmd = list(cmd)
         self.calls.append(cmd)
         joined = " ".join(cmd[1:])
-        if joined == "plugin list --json":
-            return _completed(cmd, out=json.dumps(self.listed))
         for i, pattern in enumerate(self.fail_on):
             if joined.startswith(pattern):
                 del self.fail_on[i]
                 return _completed(cmd, rc=1, err=f"boom: {pattern}")
+        if joined == "plugin list --json" or (
+            cmd[1:3] == ["plugin", "list"] and "--json" in cmd[3:]
+        ):
+            out = self.list_stdout if self.list_stdout is not None else json.dumps(self.listed)
+            return _completed(cmd, out=out)
+        if joined == "plugin marketplace list --json":
+            out = (
+                self.marketplace_stdout
+                if self.marketplace_stdout is not None
+                else json.dumps(self.marketplaces)
+            )
+            return _completed(cmd, out=out)
+        if self.after_call is not None:
+            self.after_call(cmd, self)
+        for i, pattern in enumerate(self.fail_after_mutation):
+            if joined.startswith(pattern):
+                del self.fail_after_mutation[i]
+                return _completed(cmd, rc=1, err=f"post-mutation boom: {pattern}")
         return _completed(cmd)
 
     def subcommands(self) -> List[str]:
-        return [" ".join(c[1:]) for c in self.calls if c[1:3] != ["plugin", "list"]]
+        return [
+            " ".join(c[1:])
+            for c in self.calls
+            if c[1:3] != ["plugin", "list"] and c[1:4] != ["plugin", "marketplace", "list"]
+        ]
 
 
 class DeletingRunner(FakeRunner):
     """Like subprocess.run, refuses a missing cwd; `plugin uninstall` deletes the plugin root.
 
+    When `data_dir` is given (simulating Claude's `CLAUDE_PLUGIN_DATA`),
+    `plugin uninstall` also deletes `data_dir` unless `--keep-data` is passed.
+    `cache_dir` models a host cache directory independently from registration
+    (`listed` / `marketplaces`) and `running_root`.
     `raise_on` patterns raise OSError once, as a CLI that cannot be started would.
     """
 
-    def __init__(self, root: Path, raise_on: Optional[List[str]] = None):
-        super().__init__()
+    def __init__(
+        self,
+        root: Path,
+        raise_on: Optional[List[str]] = None,
+        data_dir: Optional[Path] = None,
+        listed: Any = None,
+        marketplaces: Any = None,
+        *,
+        cache_dir: Optional[Path] = None,
+        list_stdout: Optional[str] = None,
+        marketplace_stdout: Optional[str] = None,
+        active_install: Any = None,
+        running_root: Optional[Path] = None,
+        after_call: Any = None,
+        fail_on: Optional[List[str]] = None,
+        fail_after_mutation: Optional[List[str]] = None,
+    ):
+        super().__init__(
+            listed=listed,
+            fail_on=fail_on,
+            marketplaces=marketplaces,
+            list_stdout=list_stdout,
+            marketplace_stdout=marketplace_stdout,
+            active_install=active_install,
+            running_root=running_root,
+            after_call=after_call,
+            fail_after_mutation=fail_after_mutation,
+        )
         self.root = root
+        self.data_dir = data_dir
+        self.cache_dir = cache_dir
         self.raise_on = list(raise_on or [])
         self.cwds: List[Optional[str]] = []
 
@@ -110,10 +188,12 @@ class DeletingRunner(FakeRunner):
             if joined.startswith(pattern):
                 del self.raise_on[i]
                 raise PermissionError(13, "Permission denied", str(cmd[0]))
-        result = super().__call__(cmd, **kwargs)
         if joined.startswith("plugin uninstall"):
-            shutil.rmtree(self.root)
-        return result
+            if self.root.exists():
+                shutil.rmtree(self.root)
+            if self.data_dir is not None and "--keep-data" not in cmd and self.data_dir.exists():
+                shutil.rmtree(self.data_dir)
+        return super().__call__(cmd, **kwargs)
 
 
 class SelfUpdateTestBase(unittest.TestCase):
@@ -1018,6 +1098,170 @@ class TestUiAppHtml(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             return
         self.skipTest("neither node nor jsc is available")
+
+
+class TestHostLocalInstallFixtures(unittest.TestCase):
+    """Exercise FakeRunner and DeletingRunner local-install and --keep-data semantics."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+
+    def test_deleting_runner_preserves_data_dir_only_with_keep_data(self) -> None:
+        root = self.base / "plugin"
+        root.mkdir()
+        (root / "marker.txt").write_text("v1")
+        data_dir = self.base / "claude-data"
+        data_dir.mkdir()
+        hist = data_dir / "history_index.sqlite3"
+        hist.write_text("history-row")
+
+        runner = DeletingRunner(root, data_dir=data_dir)
+        runner(["claude", "plugin", "uninstall", "--keep-data", "token-usage@teds-token-usage"])
+        self.assertFalse(root.exists())
+        self.assertTrue(hist.is_file())
+        self.assertEqual(hist.read_text(), "history-row")
+
+        root.mkdir()
+        runner(["claude", "plugin", "uninstall", "token-usage@teds-token-usage"])
+        self.assertFalse(root.exists())
+        self.assertFalse(data_dir.exists())
+
+    def test_fake_runner_distinguishes_local_vs_remote_marketplaces(self) -> None:
+        local_mp = str(self.base / "local-mp")
+        claude_runner = FakeRunner(
+            listed=[
+                {
+                    "id": "token-usage@teds-token-usage",
+                    "version": "1.0.1",
+                    "scope": "user",
+                    "installPath": str(self.base / "cache" / "1.0.1"),
+                    "readFromFolder": f"{local_mp}/releases/1-1.0.1",
+                }
+            ],
+            marketplaces=[
+                {
+                    "name": "teds-token-usage",
+                    "source": "directory",
+                    "path": local_mp,
+                    "installLocation": local_mp,
+                }
+            ],
+        )
+        mp_proc = claude_runner(["claude", "plugin", "marketplace", "list", "--json"])
+        mp_list = json.loads(mp_proc.stdout)
+        self.assertEqual(mp_list[0]["source"], "directory")
+        self.assertEqual(mp_list[0]["path"], local_mp)
+
+        codex_runner = FakeRunner(
+            listed={
+                "installed": [
+                    {
+                        "pluginId": "token-usage@teds-token-usage",
+                        "version": "1.0.1",
+                        "source": {"source": "local", "path": local_mp},
+                        "marketplaceSource": {"sourceType": "local", "source": local_mp},
+                    }
+                ],
+                "available": [],
+            },
+            marketplaces={
+                "marketplaces": [
+                    {
+                        "name": "teds-token-usage",
+                        "root": local_mp,
+                        "marketplaceSource": {"sourceType": "github", "source": "tytso/codex-token-usage"},
+                    }
+                ]
+            },
+        )
+        cx_mp = json.loads(codex_runner(["codex", "plugin", "marketplace", "list", "--json"]).stdout)
+        self.assertEqual(cx_mp["marketplaces"][0]["marketplaceSource"]["sourceType"], "github")
+        cx_plugins = json.loads(
+            codex_runner(["codex", "plugin", "list", "--marketplace", "teds-token-usage", "--json"]).stdout
+        )
+        self.assertEqual(cx_plugins["installed"][0]["version"], "1.0.1")
+        # Listing queries are excluded from subcommands() so assertions stay focused on mutations.
+        self.assertEqual(claude_runner.subcommands(), [])
+        self.assertEqual(codex_runner.subcommands(), [])
+
+    def test_fixtures_model_scopes_removed_cache_errors_and_post_mutation_failures(self) -> None:
+        local_mp = self.base / "claude-mp"
+        read_from = local_mp / "releases" / "1-1.6.0"
+        user_cache = self.base / "claude-cache" / "user" / "1.6.0"
+        project_cache = self.base / "claude-cache" / "project" / "1.5.0"
+        claude_runner = FakeRunner(
+            listed=[
+                {
+                    "id": "token-usage@teds-token-usage",
+                    "version": "1.6.0",
+                    "scope": "user",
+                    "installPath": str(user_cache),
+                    "readFromFolder": str(read_from),
+                },
+                {
+                    "id": "token-usage@teds-token-usage",
+                    "version": "1.5.0",
+                    "scope": "project",
+                    "installPath": str(project_cache),
+                    "readFromFolder": str(local_mp / "releases" / "0-1.5.0"),
+                },
+            ],
+            active_install={"scope": "user", "version": "1.6.0"},
+            running_root=user_cache,
+            fail_on=["plugin list"],
+        )
+        # First list query fails with a CLI error; second returns both scopes.
+        err = claude_runner(["claude", "plugin", "list", "--json"])
+        self.assertEqual(err.returncode, 1)
+        ok = json.loads(claude_runner(["claude", "plugin", "list", "--json"]).stdout)
+        self.assertEqual([e["scope"] for e in ok], ["user", "project"])
+        self.assertNotEqual(ok[0]["installPath"], ok[0]["readFromFolder"])
+        self.assertEqual(claude_runner.running_root, user_cache)
+
+        # Codex registration can persist even when its on-disk cache directory was removed.
+        codex_cache = self.base / "codex-cache" / "1.3.0"
+        codex_cache.mkdir(parents=True)
+        shutil.rmtree(codex_cache)
+        codex_runner = FakeRunner(
+            listed={
+                "installed": [
+                    {
+                        "pluginId": "token-usage@teds-token-usage",
+                        "version": "1.3.0",
+                        "cachePath": str(codex_cache),
+                        "marketplaceSource": {"sourceType": "local", "source": str(local_mp)},
+                    }
+                ],
+                "available": [],
+            },
+            marketplace_stdout="not valid json",
+        )
+        self.assertFalse(codex_cache.exists())
+        bad_mp = codex_runner(["codex", "plugin", "marketplace", "list", "--json"])
+        self.assertEqual(bad_mp.returncode, 0)
+        self.assertEqual(bad_mp.stdout, "not valid json")
+        cx_listed = json.loads(codex_runner(["codex", "plugin", "list", "--json"]).stdout)
+        self.assertEqual(cx_listed["installed"][0]["cachePath"], str(codex_cache))
+
+        # agy uninstall deletes old root while registration/running_root stay independently modeled,
+        # and fail_after_mutation models a failure occurring after disk mutation completed.
+        agy_root = self.base / "agy-plugin"
+        agy_root.mkdir()
+        (agy_root / "plugin.json").write_text('{"name":"token-usage","version":"1.6.0"}')
+        agy_runner = DeletingRunner(
+            agy_root,
+            listed=[{"name": "token-usage", "version": "1.6.0", "path": str(agy_root)}],
+            running_root=agy_root,
+            fail_after_mutation=["plugin uninstall"],
+        )
+        res = agy_runner(["agy", "plugin", "uninstall", "token-usage"])
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse(agy_root.exists())
+        self.assertEqual(agy_runner.running_root, agy_root)
+        listed_after = json.loads(agy_runner(["agy", "plugin", "list", "--json"]).stdout)
+        self.assertEqual(listed_after[0]["path"], str(agy_root))
 
 
 class TestSharedModule(unittest.TestCase):

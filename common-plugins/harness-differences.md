@@ -260,6 +260,68 @@ Codex also passes only listed environment variables to the MCP server. A new
 `TOKEN_USAGE_*` variable must be added to `env_vars` in its `.mcp.json`, or the
 server will never see it.
 
+### Local-only plugin installation (verified offline)
+
+To verify that each host can activate local plugin files without performing a
+second network download, run all host rehearsals inside disposable sandboxes:
+
+- Set a temporary `HOME` (plus `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `TOKEN_USAGE_ROLLUP_DIR`), and block
+  outbound network access (`HTTP_PROXY=http://127.0.0.1:1`,
+  `HTTPS_PROXY=http://127.0.0.1:1`, `ALL_PROXY=http://127.0.0.1:1`,
+  `NO_PROXY=""`, `GIT_TERMINAL_PROMPT=0`).
+- Snapshot the developer's real `~/.gemini/config/token-usage`,
+  `~/.gemini/config/plugins`, `~/.claude/plugins/data`,
+  `~/.codex/plugins/data`, and the default `token-usage/rollups` directory
+  before and after every rehearsal and assert zero changes.
+
+Observed offline behavior on macOS (`agy 1.6.7`, `claude 2.1.358`,
+`codex-cli 0.180.0`):
+
+- **Antigravity (`agy 1.6.7`)**: `agy plugin validate --strict <dir>` and
+  `agy plugin install <dir>` copy the local directory to
+  `$HOME/.gemini/config/plugins/token-usage` (note: resolved from `HOME`, not
+  `ANTIGRAVITY_APP_DATA_DIR`). `agy plugin list --json` returns a JSON array
+  with `name`, `version`, `source: "antigravity"`, and `path`. Upgrading
+  locally via `agy plugin uninstall token-usage` followed by
+  `agy plugin install <v2-dir>` activates the new files offline.
+- **Claude Code (`claude 2.1.358`)**: `claude plugin marketplace add <local-dir>`
+  registers a directory marketplace (`"source": "directory"`,
+  `"path": "<local-dir>"`, `"installLocation": "<local-dir>"` in
+  `claude plugin marketplace list --json`). Pointing `.claude-plugin/marketplace.json`
+  at a versioned subdirectory (`./releases/<seq>-<ver>`) causes
+  `claude plugin install token-usage@teds-token-usage` to populate both
+  `installPath` (`$CLAUDE_CONFIG_DIR/plugins/cache/teds-token-usage/token-usage/<ver>`)
+  and `readFromFolder` (`<local-dir>/releases/<seq>-<ver>`). Adding a second
+  versioned subdirectory, updating `marketplace.json`, and running
+  `claude plugin marketplace update teds-token-usage` followed by
+  `claude plugin update token-usage@teds-token-usage` upgrades offline while
+  leaving `CLAUDE_PLUGIN_DATA` (`history_index.sqlite3`) intact. Transitioning
+  an existing remote `teds-token-usage` marketplace to a local one requires
+  `claude plugin uninstall --keep-data token-usage@teds-token-usage` (omitting
+  `--keep-data` deletes `CLAUDE_PLUGIN_DATA`), `marketplace remove`,
+  `marketplace add <local-dir>`, and `install`.
+  `claude plugin list --json` may return either a JSON list or a dict wrapper
+  (`{"plugins": [...]}`), and a single plugin ID can appear under multiple
+  scopes (`user`, `project`, `local`); match the active scope and keep
+  registration, `installPath`, `readFromFolder`, and the running plugin root
+  distinct when validating or updating.
+- **Codex (`codex-cli 0.180.0`)**: `codex plugin marketplace add <local-dir>`
+  registers a local marketplace (`marketplaceSource.sourceType == "local"` in
+  `codex plugin marketplace list --json`, wrapped in `{"marketplaces": [...]}`).
+  `codex plugin add token-usage@teds-token-usage` copies the plugin into
+  `$CODEX_HOME/plugins/cache/teds-token-usage/token-usage/<ver>` offline, and
+  `codex plugin list --marketplace teds-token-usage --json` reports
+  `{"installed": [...], "available": []}` with `marketplaceSource.sourceType`
+  and `source.path`. Registration can outlive a deleted cache directory, so
+  verify the active installation via `codex plugin list` and confirm the
+  on-disk files exist rather than trusting a path alone. Updating the local
+  marketplace directory to a new version and re-running
+  `codex plugin add token-usage@teds-token-usage` populates the new versioned
+  cache directory offline. If an existing `teds-token-usage` marketplace points
+  to a remote or unexpected source, the updater must stop or explicitly replace
+  the marketplace rather than invoking a remote upgrade.
+
 ## What this means when changing the plugin
 
 1. **Identify a profile by its root.** For Claude and Codex, don't use the plugin
