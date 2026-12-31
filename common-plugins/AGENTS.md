@@ -30,9 +30,12 @@ harness-specific behavior changes.
   message (for example, a feature that depends on an Antigravity-only UI
   surface).
 - Files shared byte-for-byte must stay identical across variants. Today
-  these are `scripts/self_update.py`, `scripts/cost_attribution.py`,
+  these are `scripts/self_update.py`, `scripts/signature_verify.py`,
+  `scripts/_vendor/ed25519.py`, `scripts/_vendor/mldsa.py`,
+  `scripts/_vendor/VENDORED.md`, `scripts/cost_attribution.py`,
   `scripts/unified_rollup.py`, `tests/test_self_update.py`,
-  `tests/test_cost_attribution.py`, and `tests/test_unified_rollup.py`. Edit
+  `tests/test_signature_verify.py`, `tests/test_cost_attribution.py`, and
+  `tests/test_unified_rollup.py`. Edit
   one copy, then copy it to the other two. When adding or renaming a shared
   file, update **all three** lists together: `SHARED_FILES` in
   `tests/test_self_update.py`, `shared_files` in

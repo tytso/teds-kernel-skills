@@ -1270,10 +1270,15 @@ class TestSharedModule(unittest.TestCase):
     # breakdown engine and is tested by the shared test_cost_attribution.py.
     SHARED_FILES = (
         "scripts/self_update.py",
+        "scripts/signature_verify.py",
+        "scripts/_vendor/ed25519.py",
+        "scripts/_vendor/mldsa.py",
+        "scripts/_vendor/VENDORED.md",
         "scripts/cost_attribution.py",
         "scripts/unified_rollup.py",
         "tests/test_cost_attribution.py",
         "tests/test_self_update.py",
+        "tests/test_signature_verify.py",
         "tests/test_unified_rollup.py",
     )
 
