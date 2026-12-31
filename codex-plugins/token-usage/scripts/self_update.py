@@ -773,7 +773,11 @@ def read_status(host: str, env: Optional[Mapping[str, str]] = None) -> Optional[
 
 
 def _write_status(path: Path, data: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(str(path.parent), 0o700)
+    except FileExistsError:
+        pass
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(dict(data), indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
@@ -804,7 +808,11 @@ def _start_lock(
     symlinked or hard-linked lock files. Distinguishes lock contention
     (``UpdateLockBusyError``) from filesystem/permission I/O errors (``OSError``).
     """
-    sdir.mkdir(parents=True, exist_ok=True)
+    sdir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(str(sdir), 0o700)
+    except FileExistsError:
+        pass
     lock_path = sdir / ".update.lock"
     flags = (
         os.O_CREAT
