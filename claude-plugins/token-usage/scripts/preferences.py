@@ -771,7 +771,10 @@ def host_config_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
         merged["TOKEN_USAGE_UPDATE_STATE_DIR"] = str(_INVALID_PROFILE_DIR)
         return merged
     state_dir = get_state_dir(env=environ)
-    if not (merged.get("TOKEN_USAGE_UPDATE_STATE_DIR") or "").strip():
+    if (merged.get("TOKEN_USAGE_UPDATE_STATE_DIR") or "").strip():
+        merged["_TOKEN_USAGE_UPDATE_STATE_DIR_EXPLICIT"] = "1"
+    else:
+        merged.pop("_TOKEN_USAGE_UPDATE_STATE_DIR_EXPLICIT", None)
         merged["TOKEN_USAGE_UPDATE_STATE_DIR"] = str(state_dir / "update")
 
     hc = load_host_config(env=environ)

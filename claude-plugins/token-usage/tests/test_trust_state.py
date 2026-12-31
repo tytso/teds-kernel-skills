@@ -403,7 +403,9 @@ class TestTrustStatePersistence(unittest.TestCase):
             def locking(fd, mode, nbytes):
                 if mode == FakeMsvcrt.LK_NBLCK:
                     if not lock.acquire(blocking=False):
-                        raise OSError("locked")
+                        err = PermissionError(13, "locked")
+                        err.winerror = 33
+                        raise err
                 else:
                     lock.release()
 
@@ -496,6 +498,85 @@ class TestTrustStatePersistence(unittest.TestCase):
         self.assertEqual(prefs.read_text(), '{"statusline": true}')
         self.assertEqual(hist.read_text(), "older-than-30-days-history")
         self.assertEqual(rollup.read_text(), "unified-rollup-data")
+
+    def test_legacy_0755_default_dir_migration_and_explicit_override_protection(self) -> None:
+        if not hasattr(os, "getuid") or not hasattr(os, "fchmod"):
+            self.skipTest("POSIX mode migration test")
+        fake_home = self.base / "legacy-home"
+        # 1. Antigravity default MCP path (~/.gemini/config/token-usage/update) migrated 0755 -> 0700
+        #    even though host_config_env() sets TOKEN_USAGE_UPDATE_STATE_DIR.
+        agy_default = fake_home / ".gemini" / "config" / "token-usage" / "update"
+        agy_default.mkdir(parents=True)
+        os.chmod(agy_default, 0o755)
+        (agy_default / "status.json").write_text("{}", encoding="utf-8")
+        (agy_default / "update.log").write_text("log\n", encoding="utf-8")
+        (agy_default / ".update.lock").write_bytes(b"")
+        env_default = {
+            "HOME": str(fake_home),
+            "TOKEN_USAGE_UPDATE_STATE_DIR": str(agy_default),
+        }
+        rec = ts.read_trust_record(agy_default / "release-trust.json", host="agy", env=env_default)
+        self.assertIsNone(rec)
+        self.assertEqual(stat.S_IMODE(os.lstat(agy_default).st_mode), 0o700)
+        self.assertEqual((agy_default / "status.json").read_text(), "{}")
+
+        # 2. Explicit user override equal to default path is NEVER silently chmod'd,
+        #    and prints path-specific chmod 700 diagnostic.
+        import re
+
+        os.chmod(agy_default, 0o755)
+        env_explicit = {
+            "HOME": str(fake_home),
+            "TOKEN_USAGE_UPDATE_STATE_DIR": str(agy_default),
+            "_TOKEN_USAGE_UPDATE_STATE_DIR_EXPLICIT": "1",
+        }
+        with self.assertRaisesRegex(ts.TrustStateError, f"chmod 700 {re.escape(str(agy_default))}"):
+            ts.read_trust_record(agy_default / "release-trust.json", host="agy", env=env_explicit)
+        self.assertEqual(stat.S_IMODE(os.lstat(agy_default).st_mode), 0o755)
+
+        # 3. Group-writable (0775) default dir is rejected and not chmod'd.
+        legacy_cli = fake_home / ".gemini" / "config" / "token-usage-update"
+        legacy_cli.mkdir(parents=True)
+        os.chmod(legacy_cli, 0o775)
+        with self.assertRaisesRegex(ts.TrustStateError, "chmod 700"):
+            ts.read_trust_record(legacy_cli / "release-trust.json", host="agy", env={"HOME": str(fake_home)})
+        self.assertEqual(stat.S_IMODE(os.lstat(legacy_cli).st_mode), 0o775)
+
+        # 4. Unexpected extra contents block silent migration of 0755 default dir.
+        os.chmod(legacy_cli, 0o755)
+        (legacy_cli / "unexpected.txt").write_text("keep", encoding="utf-8")
+        with self.assertRaises(ts.TrustStateError):
+            ts.read_trust_record(legacy_cli / "release-trust.json", host="agy", env={"HOME": str(fake_home)})
+        self.assertEqual(stat.S_IMODE(os.lstat(legacy_cli).st_mode), 0o755)
+
+        # 5. FIFO at release-trust.json fails closed without hanging (O_NONBLOCK).
+        fifo_dir = self.base / "fifo-state"
+        fifo_dir.mkdir(mode=0o700)
+        fifo_path = fifo_dir / "release-trust.json"
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(fifo_path, 0o600)
+            with self.assertRaisesRegex(ts.TrustStateError, "not a regular file"):
+                ts.read_trust_record(fifo_path, host="agy")
+
+        # 6. Windows non-contention OSError is NOT retried as UpdateLockBusyError.
+        import errno as _errno
+
+        class FailingMsvcrt:
+            LK_NBLCK = 2
+            LK_UNLCK = 0
+
+            @staticmethod
+            def locking(fd, mode, nbytes):
+                raise OSError(_errno.EIO, "disk i/o error")
+
+        with (
+            mock.patch.object(self_update, "fcntl", None),
+            mock.patch.object(self_update, "msvcrt", FailingMsvcrt),
+        ):
+            with self.assertRaises(OSError) as io_ctx:
+                with self_update._start_lock(self.state_dir, timeout=0.5):
+                    pass
+            self.assertNotIsInstance(io_ctx.exception, self_update.UpdateLockBusyError)
 
 
 if __name__ == "__main__":

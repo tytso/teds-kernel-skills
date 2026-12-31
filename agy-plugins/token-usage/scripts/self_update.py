@@ -792,6 +792,36 @@ def _rotate_log_if_needed(log_path: Path, max_bytes: int = MAX_LOG_BYTES) -> Non
         pass
 
 
+_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+_REPARSE_TAG_SYMLINK = 0xA000000C
+_WIN_LOCK_ERRORS = (32, 33)  # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+
+
+def _is_reparse_or_symlink(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    tag = getattr(st, "st_reparse_tag", 0)
+    return tag in (_REPARSE_TAG_MOUNT_POINT, _REPARSE_TAG_SYMLINK)
+
+
+def _is_symlink_or_junction_path(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return _is_reparse_or_symlink(st)
+
+
+def _validated_profile_root(env: Mapping[str, str], env_var: str, default_subdir: str) -> Tuple[Optional[Path], Optional[str]]:
+    raw = _env_str(env, env_var)
+    if raw is None:
+        return _home(env) / default_subdir, None
+    resolved = _validated_dir_path(raw, env)
+    if resolved is None:
+        return None, f"Invalid {env_var} directory {raw!r}; refusing to fall back to default profile."
+    return resolved, None
+
+
 class UpdateLockBusyError(BlockingIOError):
     """Raised when the serialized update/trust lock cannot be acquired in time."""
 
@@ -805,15 +835,18 @@ def _start_lock(
 ) -> Iterator[None]:
     """Acquire the single serialized cross-process lock for trust & activation.
 
-    Uses ``O_NOFOLLOW`` and regular-file/single-link checks on POSIX to refuse
-    symlinked or hard-linked lock files. Distinguishes lock contention
-    (``UpdateLockBusyError``) from filesystem/permission I/O errors (``OSError``).
+    Uses ``O_NOFOLLOW``, reparse-point checks, and regular-file/single-link
+    checks to refuse symlinked, junctioned, or hard-linked lock paths.
+    Distinguishes lock contention (``UpdateLockBusyError``) from
+    filesystem/permission I/O errors (``OSError``).
     """
     sdir.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.mkdir(str(sdir), 0o700)
     except FileExistsError:
         pass
+    if _is_symlink_or_junction_path(sdir):
+        raise OSError(f"Update state directory must not be a symlink or junction: {sdir}")
     lock_path = sdir / ".update.lock"
     flags = (
         os.O_CREAT
@@ -825,7 +858,7 @@ def _start_lock(
         fd = os.open(str(lock_path), flags, 0o600)
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
+            if _is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode):
                 raise OSError(f"Update lock path is not a regular file: {lock_path}")
             if st.st_nlink != 1:
                 raise OSError(f"Update lock path has unexpected link count ({st.st_nlink}): {lock_path}")
@@ -853,7 +886,10 @@ def _start_lock(
             os.close(fd)
         return
     if msvcrt is not None:
+        if _is_symlink_or_junction_path(lock_path):
+            raise OSError(f"Update lock path must not be a symlink or junction: {lock_path}")
         # msvcrt.locking locks a 1-byte region starting at the current file offset.
+        # Retry only genuine lock-contention errors so I/O/permission failures surface.
         with open(lock_path, "a+b") as fh:
             if fh.tell() == 0:
                 fh.write(b"\x00")
@@ -865,6 +901,13 @@ def _start_lock(
                     msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
                     break
                 except OSError as exc:
+                    winerr = getattr(exc, "winerror", None)
+                    is_busy = (
+                        exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+                        or winerr in _WIN_LOCK_ERRORS
+                    )
+                    if not is_busy:
+                        raise
                     if nonblocking or time.monotonic() >= deadline:
                         raise UpdateLockBusyError("Update state lock is busy") from exc
                     time.sleep(0.05)
@@ -932,12 +975,20 @@ def _extract_json_list(data: Any, *wrapper_keys: str) -> Optional[List[Any]]:
     return None
 
 
-def _is_git_checkout(path: Path, *, stop_dirs: Sequence[Path] = ()) -> bool:
+def _is_git_checkout(
+    path: Path,
+    *,
+    stop_dirs: Sequence[Path] = (),
+    allow_root_git_dir: bool = False,
+) -> bool:
     """Return True if path sits inside a Git repository, worktree, or monorepo checkout.
 
     Stops ancestor walks before entering any proven host-managed plugin root in
     ``stop_dirs`` so a dotfiles repo at ``$HOME/.git`` never blocks updates of
-    host-installed plugins.
+    host-installed plugins. When ``allow_root_git_dir`` is True (for an exact
+    canonical host-managed agy/codex install with a matching registration), a
+    copied ``.git`` directory at ``resolved`` itself is tolerated while any
+    ``.git`` file (worktree) or ancestor ``.git`` is still rejected.
     """
     try:
         resolved = Path(path).resolve()
@@ -949,12 +1000,44 @@ def _is_git_checkout(path: Path, *, stop_dirs: Sequence[Path] = ()) -> bool:
             stops.add(Path(d).resolve())
         except OSError:
             pass
-    for candidate in (resolved, *resolved.parents):
+    for idx, candidate in enumerate((resolved, *resolved.parents)):
         if candidate in stops:
             return False
         git_marker = candidate / ".git"
+        if idx == 0 and allow_root_git_dir and git_marker.is_dir() and not _is_symlink_or_junction_path(git_marker):
+            continue
         if git_marker.is_dir() or git_marker.is_file():
             return True
+    return False
+
+
+def _is_allowed_host_managed_git_root(
+    host: str,
+    root: Path,
+    environ: Mapping[str, str],
+    details: Mapping[str, Any],
+) -> bool:
+    """True only when root is the exact canonical host-managed destination for agy/codex."""
+    if _is_symlink_or_junction_path(root):
+        return False
+    try:
+        resolved = root.resolve()
+    except OSError:
+        return False
+    if host == "agy":
+        expected = (_home(environ) / ".gemini" / "config" / "plugins" / PLUGIN_NAME).resolve()
+        return resolved == expected and _same_path(details.get("path"), expected)
+    if host == "codex":
+        codex_home, err = _validated_profile_root(environ, "CODEX_HOME", ".codex")
+        if err or codex_home is None:
+            return False
+        active_ver = details.get("version")
+        if not isinstance(active_ver, str) or not active_ver.strip():
+            return False
+        expected = (
+            codex_home / "plugins" / "cache" / SUPPORTED_MARKETPLACE / PLUGIN_NAME / active_ver.strip()
+        ).resolve()
+        return resolved == expected
     return False
 
 
@@ -1061,7 +1144,9 @@ def _verify_installed_files_match(staged_root: Path, active_root: Path) -> Tuple
 
 
 def _codex_cache_dir(env: Mapping[str, str]) -> Path:
-    codex_home = Path(_env_str(env, "CODEX_HOME") or (_home(env) / ".codex")).expanduser()
+    codex_home, err = _validated_profile_root(env, "CODEX_HOME", ".codex")
+    if err or codex_home is None:
+        raise ValueError(err or "Invalid CODEX_HOME")
     return (codex_home / "plugins" / "cache").resolve()
 
 
@@ -1445,18 +1530,22 @@ def managed_install(
     Updating a plugin that was loaded from a source checkout (workspace
     discovery, --plugin-dir, a Git checkout/worktree, or a monorepo root)
     would replace the published copy instead, or delete the user's work, so
-    it is refused.
+    it is refused. Copied ``.git`` directories placed inside the exact
+    canonical host-managed destination by Antigravity or Codex quick installs
+    are permitted when the active registration matches.
     """
     environ = _env(env)
     cfg = _host_config(host)
     root = Path(plugin_root).resolve()
-    stop_dirs = _host_managed_stop_dirs(host, environ)
-    if _is_git_checkout(root, stop_dirs=stop_dirs):
-        return (
-            False,
-            f"This copy ({root}) is inside a Git checkout or worktree; refusing automatic update.",
-            {},
-        )
+    if host == "claude":
+        _, prof_err = _validated_profile_root(environ, "CLAUDE_CONFIG_DIR", ".claude")
+        if prof_err:
+            return False, prof_err, {}
+    elif host == "codex":
+        _, prof_err = _validated_profile_root(environ, "CODEX_HOME", ".codex")
+        if prof_err:
+            return False, prof_err, {}
+
     cli, cli_reason = _find_cli_with_reason(host, environ)
     if not cli:
         return (
@@ -1491,6 +1580,14 @@ def managed_install(
     )
     ok, reason, details = _resolve_active_registration(host, inv, root, environ)
     details["cli"] = cli
+    stop_dirs = _host_managed_stop_dirs(host, environ)
+    allow_root_git = ok and _is_allowed_host_managed_git_root(host, Path(plugin_root), environ, details)
+    if _is_git_checkout(root, stop_dirs=stop_dirs, allow_root_git_dir=allow_root_git):
+        return (
+            False,
+            f"This copy ({root}) is inside a Git checkout or worktree; refusing automatic update.",
+            {"cli": cli},
+        )
     return ok, reason, details
 
 
@@ -1522,8 +1619,8 @@ def _compare_with_thunk(
     ts = _load_local_module("trust_state")
     pinned = rm.production_trusted_keys()
     tpath = trust_state_path(host, environ)
-    ts.enroll_bootstrap_generation(tpath, pinned, host=host)
-    existing_rec = ts.read_trust_record(tpath, host=host)
+    ts.enroll_bootstrap_generation(tpath, pinned, host=host, env=environ)
+    existing_rec = ts.read_trust_record(tpath, host=host, env=environ)
     start_keys, known_td = ts.resolve_starting_keys(pinned, existing_rec)
 
     gh_url = release_envelope_url(repo)
@@ -1638,6 +1735,7 @@ def _compare_with_thunk(
                 sequence=max(gh_ver.release_sequence, th_ver.release_sequence),
                 bootstrap_generation=gh_ver.bootstrap_generation,
                 key_epoch=start_keys.key_epoch,
+                env=environ,
             )
             comp["status"] = "conflict"
             comp["message"] = reason
@@ -1660,6 +1758,7 @@ def _compare_with_thunk(
                 sequence=gh_ver.release_sequence,
                 bootstrap_generation=gh_ver.bootstrap_generation,
                 key_epoch=gh_ver.key_epoch,
+                env=environ,
             )
             comp["status"] = "conflict"
             comp["message"] = reason
@@ -1668,7 +1767,7 @@ def _compare_with_thunk(
             remote_part["check_error"] = reason
             return remote_part
         try:
-            ts.observe_verified_release(tpath, gh_ver, installed_version=installed_version)
+            ts.observe_verified_release(tpath, gh_ver, installed_version=installed_version, env=environ)
         except ts.TrustStateError as exc:
             comp["status"] = "conflict"
             comp["message"] = f"Trust history rejected release {gh_ver.release_sequence}: {exc}"
@@ -1697,7 +1796,7 @@ def _compare_with_thunk(
 
     if th_ver.release_sequence > gh_ver.release_sequence:
         try:
-            ts.observe_verified_release(tpath, th_ver, installed_version=installed_version)
+            ts.observe_verified_release(tpath, th_ver, installed_version=installed_version, env=environ)
         except ts.TrustStateError as exc:
             comp["status"] = "conflict"
             comp["message"] = f"Trust history rejected thunk.org release {th_ver.release_sequence}: {exc}"
@@ -1724,7 +1823,7 @@ def _compare_with_thunk(
 
     # GitHub is ahead of thunk.org: retain the newer authenticated GitHub record.
     try:
-        ts.observe_verified_release(tpath, gh_ver, installed_version=installed_version)
+        ts.observe_verified_release(tpath, gh_ver, installed_version=installed_version, env=environ)
     except ts.TrustStateError as exc:
         comp["status"] = "conflict"
         comp["message"] = f"Trust history rejected GitHub release {gh_ver.release_sequence}: {exc}"
@@ -1832,7 +1931,7 @@ def check_for_update(
             cand = cached[1]
             try:
                 ts = _load_local_module("trust_state")
-                on_disk = ts.read_trust_record(trust_state_path(host, environ), host=host)
+                on_disk = ts.read_trust_record(trust_state_path(host, environ), host=host, env=environ)
             except Exception:
                 on_disk = None
             # Validate cached entry against on-disk release-trust.json on every hit.
@@ -1858,8 +1957,8 @@ def check_for_update(
                 pinned = rm.production_trusted_keys()
                 tpath = trust_state_path(host, environ)
                 # Offline recovery enrollment for higher baked bootstrap_generation.
-                ts.enroll_bootstrap_generation(tpath, pinned, host=host)
-                existing_rec = ts.read_trust_record(tpath, host=host)
+                ts.enroll_bootstrap_generation(tpath, pinned, host=host, env=environ)
+                existing_rec = ts.read_trust_record(tpath, host=host, env=environ)
                 start_keys, known_td = ts.resolve_starting_keys(pinned, existing_rec)
                 raw = (
                     fetch(url, rm.MAX_ENVELOPE_BYTES)
@@ -1876,6 +1975,7 @@ def check_for_update(
                     tpath,
                     verified,
                     installed_version=result.get("installed_version"),
+                    env=environ,
                 )
                 entry = verified.host_entry
                 remote_part.update(
@@ -2881,8 +2981,8 @@ class _Helper:
                 scope=self.args.scope or None,
                 include_marketplaces=True,
             )
-            if os.path.lexists(str(mp_dir)) and os.path.islink(str(mp_dir)):
-                raise UpdateError(f"Refusing symlinked local marketplace path: {mp_dir}")
+            if _is_symlink_or_junction_path(mp_dir):
+                raise UpdateError(f"Refusing symlinked or junctioned local marketplace path: {mp_dir}")
 
             prev_reg = preflight["registration"]
             prev_version = str(prev_reg.get("version") or "")
@@ -3265,8 +3365,8 @@ class _Helper:
                 marketplace=marketplace_name,
                 include_marketplaces=True,
             )
-            if os.path.lexists(str(mp_dir)) and os.path.islink(str(mp_dir)):
-                raise UpdateError(f"Refusing symlinked local marketplace path: {mp_dir}")
+            if _is_symlink_or_junction_path(mp_dir):
+                raise UpdateError(f"Refusing symlinked or junctioned local marketplace path: {mp_dir}")
 
             prev_version = str(preflight["registration"].get("version") or "")
             items = preflight["inventory"]["marketplaces"] or []

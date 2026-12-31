@@ -919,7 +919,10 @@ def host_config_env(
         return environ
     hc = load_host_config(env=environ, plugin_root=plugin_root)["overrides"]
 
-    if not environ.get("TOKEN_USAGE_UPDATE_STATE_DIR", "").strip():
+    if environ.get("TOKEN_USAGE_UPDATE_STATE_DIR", "").strip():
+        environ["_TOKEN_USAGE_UPDATE_STATE_DIR_EXPLICIT"] = "1"
+    else:
+        environ.pop("_TOKEN_USAGE_UPDATE_STATE_DIR_EXPLICIT", None)
         environ["TOKEN_USAGE_UPDATE_STATE_DIR"] = str(get_state_dir(env=environ) / "update")
 
     if hc.get("disable_quota") and not environ.get("TOKEN_USAGE_DISABLE_QUOTA", "").strip():

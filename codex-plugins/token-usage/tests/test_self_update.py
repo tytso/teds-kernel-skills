@@ -513,8 +513,10 @@ class TestCheckForUpdate(SelfUpdateTestBase):
         self.assertIn("TOKEN_USAGE_DISABLE_SELF_UPDATE", self_update.self_update_disabled_reason({"TOKEN_USAGE_DISABLE_SELF_UPDATE": "1"}))
 
     def test_agy_state_dir_uses_plugin_data(self) -> None:
-        env = {"HOME": "/h", "PLUGIN_DATA": "/data/agy-alt"}
-        self.assertEqual(self_update.state_dir("agy", env), Path("/data/agy-alt/update"))
+        with tempfile.TemporaryDirectory() as tmp:
+            alt_data = Path(tmp) / "data" / "agy-alt"
+            env = {"HOME": str(Path(tmp) / "h"), "PLUGIN_DATA": str(alt_data)}
+            self.assertEqual(self_update.state_dir("agy", env), alt_data / "update")
 
     def test_invalid_repo_env_reported_cleanly(self) -> None:
         env = dict(self.env, TOKEN_USAGE_UPDATE_REPO="not/a/valid/repo")
@@ -619,10 +621,13 @@ class TestClaudeManagedPath(unittest.TestCase):
             self.assertIn("cli error", reason)
 
     def test_state_dir_uses_plugin_data(self) -> None:
-        env = {"HOME": "/h", "CLAUDE_PLUGIN_DATA": "/data/tu"}
-        self.assertEqual(self_update.state_dir("claude", env), Path("/data/tu/update"))
-        env = {"HOME": "/h", "TOKEN_USAGE_PLUGIN_DATA": "${PLUGIN_DATA}"}
-        self.assertEqual(self_update.state_dir("codex", env), Path("/h/.codex/plugins/data/token-usage/update"))
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "h"
+            data_dir = Path(tmp) / "data" / "tu"
+            env = {"HOME": str(home), "CLAUDE_PLUGIN_DATA": str(data_dir)}
+            self.assertEqual(self_update.state_dir("claude", env), data_dir / "update")
+            env = {"HOME": str(home), "TOKEN_USAGE_PLUGIN_DATA": "${PLUGIN_DATA}"}
+            self.assertEqual(self_update.state_dir("codex", env), home / ".codex" / "plugins" / "data" / "token-usage" / "update")
 
 
 class TestHelper(SelfUpdateTestBase):
@@ -1938,7 +1943,13 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
         plugin = repo / "agy-plugins" / "token-usage"
         plugin.mkdir(parents=True)
         (repo / ".git").mkdir()
-        ok, reason, _ = self_update.managed_install("agy", plugin, env={"HOME": str(self.home)})
+        agy_env = {"HOME": str(self.home), "AGY_BIN": "/bin/echo", "PATH": "/nonexistent"}
+        ok, reason, _ = self_update.managed_install(
+            "agy",
+            plugin,
+            env=agy_env,
+            runner=FakeRunner([{"name": "token-usage", "version": "1.6.1", "path": str(plugin)}]),
+        )
         self.assertFalse(ok)
         self.assertIn("Git checkout", reason)
 
@@ -1947,9 +1958,76 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
         wt_plugin = wt / "claude-plugins" / "token-usage"
         wt_plugin.mkdir(parents=True)
         (wt / ".git").write_text("gitdir: /some/repo/.git/worktrees/wt\n", encoding="utf-8")
-        ok2, reason2, _ = self_update.managed_install("claude", wt_plugin, env={"HOME": str(self.home)})
+        cl_env = {"HOME": str(self.home), "CLAUDE_BIN": "/bin/echo", "PATH": "/nonexistent"}
+        ok2, reason2, _ = self_update.managed_install(
+            "claude",
+            wt_plugin,
+            env=cl_env,
+            runner=FakeRunner([{"id": "token-usage@teds-token-usage", "scope": "user", "installPath": str(wt_plugin)}]),
+        )
         self.assertFalse(ok2)
         self.assertIn("Git checkout", reason2)
+
+        # Copied .git directory at EXACT canonical host-managed agy/codex root is ALLOWED
+        agy_managed = self.home / ".gemini" / "config" / "plugins" / "token-usage"
+        agy_managed.mkdir(parents=True, exist_ok=True)
+        (agy_managed / ".git").mkdir(exist_ok=True)
+        ok_agy, reason_agy, _ = self_update.managed_install(
+            "agy",
+            agy_managed,
+            env=agy_env,
+            runner=FakeRunner([{"name": "token-usage", "version": "1.6.1", "path": str(agy_managed)}]),
+        )
+        self.assertTrue(ok_agy, reason_agy)
+
+        # Worktree .git file even at canonical managed root is REJECTED
+        shutil.rmtree(agy_managed / ".git")
+        (agy_managed / ".git").write_text("gitdir: /some/repo/.git/worktrees/x\n", encoding="utf-8")
+        ok_wt, reason_wt, _ = self_update.managed_install(
+            "agy",
+            agy_managed,
+            env=agy_env,
+            runner=FakeRunner([{"name": "token-usage", "version": "1.6.1", "path": str(agy_managed)}]),
+        )
+        self.assertFalse(ok_wt)
+        self.assertIn("Git checkout", reason_wt)
+        (agy_managed / ".git").unlink()
+
+        # Codex exact canonical cache version dir with copied .git dir is ALLOWED
+        codex_home = self.home / ".codex-git"
+        cx_managed = codex_home / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.2.0"
+        cx_managed.mkdir(parents=True)
+        (cx_managed / ".git").mkdir()
+        cx_env = {"HOME": str(self.home), "CODEX_HOME": str(codex_home), "CODEX_BIN": "/bin/echo", "PATH": "/nonexistent"}
+        ok_cx, reason_cx, _ = self_update.managed_install(
+            "codex",
+            cx_managed,
+            env=cx_env,
+            runner=FakeRunner(
+                {
+                    "installed": [
+                        {
+                            "pluginId": "token-usage@teds-token-usage",
+                            "version": "1.2.0",
+                            "marketplaceSource": {"sourceType": "local", "source": str(codex_home / "plugins" / "local-marketplaces" / "teds-token-usage")},
+                        }
+                    ]
+                }
+            ),
+        )
+        self.assertTrue(ok_cx, reason_cx)
+
+        # Invalid explicit CODEX_HOME / CLAUDE_CONFIG_DIR rejected before mutation
+        ok_bad_cx, reason_bad_cx, _ = self_update.managed_install(
+            "codex", cx_managed, env={**cx_env, "CODEX_HOME": "relative/codex"}
+        )
+        self.assertFalse(ok_bad_cx)
+        self.assertIn("Invalid CODEX_HOME", reason_bad_cx)
+        ok_bad_cl, reason_bad_cl, _ = self_update.managed_install(
+            "claude", wt_plugin, env={**cl_env, "CLAUDE_CONFIG_DIR": "${BAD}"}
+        )
+        self.assertFalse(ok_bad_cl)
+        self.assertIn("Invalid CLAUDE_CONFIG_DIR", reason_bad_cl)
 
     def test_agy_verified_local_install_and_rollback(self) -> None:
         root = self.home / ".gemini" / "config" / "plugins" / "token-usage"

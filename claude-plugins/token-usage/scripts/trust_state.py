@@ -77,13 +77,136 @@ class ObservationOutcome:
     should_install: bool
 
 
-def _validate_parent_dir(sdir: Path, *, allow_missing: bool) -> bool:
-    """Validate an existing trust state directory without mutating its mode.
+_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+_REPARSE_TAG_SYMLINK = 0xA000000C
+_KNOWN_LEGACY_UPDATE_FILES = frozenset(
+    {"status.json", "update.log", "update.log.1", ".update.lock", "release-trust.json"}
+)
 
-    Returns True if the directory exists and passes safety checks, False only
-    when allow_missing is True and the directory does not exist. All other
-    failures (symlink, non-directory, wrong owner, unsafe mode, unreadable)
-    raise TrustStateError.
+
+def _is_reparse_or_symlink(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    tag = getattr(st, "st_reparse_tag", 0)
+    return tag in (_REPARSE_TAG_MOUNT_POINT, _REPARSE_TAG_SYMLINK)
+
+
+def _env_or_os(env: Optional[Mapping[str, str]]) -> Mapping[str, str]:
+    return env if env is not None else os.environ
+
+
+def _home_from_env(environ: Mapping[str, str]) -> Path:
+    for key in ("HOME", "USERPROFILE"):
+        val = (environ.get(key) or "").strip()
+        if val:
+            return Path(val)
+    return Path.home()
+
+
+def _is_legacy_default_update_dir(sdir: Path, env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return True only for an unredirected, non-explicit host-default update directory."""
+    environ = _env_or_os(env)
+    if (environ.get("_TOKEN_USAGE_UPDATE_STATE_DIR_EXPLICIT") or "").strip() == "1":
+        return False
+    su = _load_self_update()
+    home = _home_from_env(environ)
+    candidates: List[Path] = [
+        home / ".gemini" / "config" / "token-usage" / "update",
+        home / ".gemini" / "config" / "token-usage-update",
+    ]
+    claude_cfg = su._validated_dir_path((environ.get("CLAUDE_CONFIG_DIR") or "").strip(), environ) or (home / ".claude")
+    candidates.append(claude_cfg / "plugins" / "data" / "token-usage-teds-token-usage" / "update")
+    claude_data = su._validated_dir_path((environ.get("CLAUDE_PLUGIN_DATA") or "").strip(), environ)
+    if claude_data is not None:
+        candidates.append(claude_data / "update")
+    codex_home = su._validated_dir_path((environ.get("CODEX_HOME") or "").strip(), environ) or (home / ".codex")
+    candidates.append(codex_home / "plugins" / "data" / "token-usage" / "update")
+    for key in ("TOKEN_USAGE_PLUGIN_DATA", "PLUGIN_DATA"):
+        pdata = su._validated_dir_path((environ.get(key) or "").strip(), environ)
+        if pdata is not None:
+            candidates.append(pdata / "update")
+    try:
+        sdir_norm = os.path.normcase(os.path.abspath(str(sdir)))
+        sdir_res = sdir.resolve()
+    except OSError:
+        return False
+    for cand in candidates:
+        try:
+            cand_norm = os.path.normcase(os.path.abspath(str(cand)))
+            if sdir_norm == cand_norm and sdir_res == cand.resolve():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _legacy_dir_has_safe_contents(sdir: Path) -> bool:
+    try:
+        with os.scandir(sdir) as it:
+            for entry in it:
+                name = entry.name
+                try:
+                    est = os.lstat(entry.path)
+                except OSError:
+                    return False
+                if _is_reparse_or_symlink(est):
+                    return False
+                if name in _KNOWN_LEGACY_UPDATE_FILES:
+                    continue
+                if name.startswith("update-") and stat.S_ISDIR(est.st_mode):
+                    continue
+                if name.startswith(("status.json.", "release-trust.json.")) and name.endswith(".tmp"):
+                    continue
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _maybe_migrate_legacy_default_dir(sdir: Path, st: os.stat_result, env: Optional[Mapping[str, str]] = None) -> bool:
+    """Safely tighten a legacy 0755 user-owned default update directory to 0700."""
+    if not hasattr(os, "getuid") or not hasattr(os, "fchmod"):
+        return False
+    if st.st_uid != os.getuid() or (st.st_mode & 0o022) != 0:
+        return False
+    if not _is_legacy_default_update_dir(sdir, env):
+        return False
+    if not _legacy_dir_has_safe_contents(sdir):
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(sdir), flags)
+    except OSError:
+        return False
+    try:
+        fst = os.fstat(fd)
+        if _is_reparse_or_symlink(fst) or not stat.S_ISDIR(fst.st_mode):
+            return False
+        if fst.st_dev != st.st_dev or fst.st_ino != st.st_ino:
+            return False
+        if fst.st_uid != os.getuid() or (fst.st_mode & 0o022) != 0:
+            return False
+        os.fchmod(fd, 0o700)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _validate_parent_dir(
+    sdir: Path,
+    *,
+    allow_missing: bool,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Validate an existing trust state directory.
+
+    Migrates only a real, user-owned, unredirected legacy default directory
+    with known safe contents and no group/world write bits (``mode & 0o022 == 0``)
+    to ``0700`` via ``O_DIRECTORY | O_NOFOLLOW`` + ``fchmod``. Explicit user
+    overrides are never silently chmod'd and fail closed with a ``chmod 700``
+    diagnostic.
     """
     try:
         st = os.lstat(sdir)
@@ -94,27 +217,30 @@ def _validate_parent_dir(sdir: Path, *, allow_missing: bool) -> bool:
     except OSError as exc:
         raise TrustStateError(f"Could not inspect trust directory {sdir}: {exc}") from None
 
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise TrustStateError(f"Trust state directory {sdir} must be a real directory (not a symlink)")
+    if _is_reparse_or_symlink(st) or not stat.S_ISDIR(st.st_mode):
+        raise TrustStateError(f"Trust state directory {sdir} must be a real directory (not a symlink or junction)")
     if hasattr(os, "getuid"):
         if st.st_uid != os.getuid():
             raise TrustStateError(f"Trust state directory {sdir} is not owned by the current user")
         if (st.st_mode & 0o077) != 0:
-            raise TrustStateError(
-                f"Trust state directory {sdir} has unsafe permissions ({oct(st.st_mode & 0o777)}); refusing to modify it"
-            )
+            if not _maybe_migrate_legacy_default_dir(sdir, st, env=env):
+                raise TrustStateError(
+                    f"Trust state directory {sdir} has unsafe permissions ({oct(st.st_mode & 0o777)}); "
+                    f"refusing to modify it. Fix with: chmod 700 {sdir}"
+                )
     return True
 
 
-def _ensure_secure_dir(sdir: Path) -> None:
-    """Ensure sdir exists, is not a symlink, is user-owned, and is 0700 on POSIX.
+def _ensure_secure_dir(sdir: Path, *, env: Optional[Mapping[str, str]] = None) -> None:
+    """Ensure sdir exists, is not a symlink/junction, is user-owned, and is 0700 on POSIX.
 
     If sdir does not yet exist, creates it atomically with mode 0700 (via
     ``os.mkdir`` so concurrent threads/processes never observe a temporary
-    0755 directory). Never chmods a pre-existing directory that has unsafe
-    permissions (fails closed instead).
+    0755 directory). Tightens only real, user-owned, unredirected legacy
+    default directories with safe contents and no group/world write bits;
+    explicit overrides with unsafe permissions fail closed.
     """
-    if _validate_parent_dir(sdir, allow_missing=True):
+    if _validate_parent_dir(sdir, allow_missing=True, env=env):
         return
     try:
         sdir.parent.mkdir(parents=True, exist_ok=True)
@@ -124,18 +250,23 @@ def _ensure_secure_dir(sdir: Path) -> None:
             pass
     except OSError as exc:
         raise TrustStateError(f"Could not create secure trust directory {sdir}: {exc}") from None
-    _validate_parent_dir(sdir, allow_missing=False)
+    _validate_parent_dir(sdir, allow_missing=False, env=env)
 
 
-def _read_hardened_file(path: Path) -> Optional[bytes]:
+def _read_hardened_file(path: Path, *, env: Optional[Mapping[str, str]] = None) -> Optional[bytes]:
     """Read path with parent checks, O_NOFOLLOW, regular-file, st_nlink == 1, owner, and 0600 checks.
 
     Returns None ONLY when the file (or its parent directory) does not exist.
     All other failures raise TrustStateError.
     """
-    if not _validate_parent_dir(path.parent, allow_missing=True):
+    if not _validate_parent_dir(path.parent, allow_missing=True, env=env):
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(str(path), flags)
     except FileNotFoundError:
@@ -145,7 +276,7 @@ def _read_hardened_file(path: Path) -> Optional[bytes]:
 
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        if _is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode):
             raise TrustStateError(f"Trust state {path} is not a regular file")
         if st.st_nlink != 1:
             raise TrustStateError(f"Trust state {path} has hard links (st_nlink={st.st_nlink})")
@@ -175,9 +306,9 @@ def _read_hardened_file(path: Path) -> Optional[bytes]:
         os.close(fd)
 
 
-def _write_hardened_atomic(path: Path, payload: bytes) -> None:
+def _write_hardened_atomic(path: Path, payload: bytes, *, env: Optional[Mapping[str, str]] = None) -> None:
     """Atomically write payload to path with 0600 mode, O_NOFOLLOW, fsync, and replace."""
-    _ensure_secure_dir(path.parent)
+    _ensure_secure_dir(path.parent, env=env)
     # Refuse if destination already exists as a symlink or hard link.
     try:
         existing = os.lstat(path)
@@ -186,7 +317,7 @@ def _write_hardened_atomic(path: Path, payload: bytes) -> None:
     except OSError as exc:
         raise TrustStateError(f"Could not stat trust state {path}: {exc}") from None
     if existing is not None:
-        if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
+        if _is_reparse_or_symlink(existing) or not stat.S_ISREG(existing.st_mode):
             raise TrustStateError(f"Refusing to replace non-regular trust state {path}")
         if existing.st_nlink != 1:
             raise TrustStateError(f"Refusing to replace hard-linked trust state {path}")
@@ -361,9 +492,10 @@ def read_trust_record(
     *,
     host: str,
     channel: str = "stable",
+    env: Optional[Mapping[str, str]] = None,
 ) -> Optional[TrustRecord]:
     """Read the persisted TrustRecord for (host, channel), or None if absent."""
-    raw = _read_hardened_file(trust_path)
+    raw = _read_hardened_file(trust_path, env=env)
     if raw is None:
         return None
     entries = _parse_store(raw)
@@ -473,6 +605,7 @@ def enroll_bootstrap_generation(
     host: str,
     channel: str = "stable",
     lock_timeout: float = 1.5,
+    env: Optional[Mapping[str, str]] = None,
 ) -> bool:
     """Atomically enroll a higher baked bootstrap_generation offline.
 
@@ -482,10 +615,10 @@ def enroll_bootstrap_generation(
     """
     su = _load_self_update()
     key = _scope_key(host, channel)
-    if not _validate_parent_dir(trust_path.parent, allow_missing=True):
+    if not _validate_parent_dir(trust_path.parent, allow_missing=True, env=env):
         return False
     with su._start_lock(trust_path.parent, timeout=lock_timeout):
-        raw = _read_hardened_file(trust_path)
+        raw = _read_hardened_file(trust_path, env=env)
         if raw is None:
             return False
         entries = _parse_store(raw)
@@ -534,6 +667,7 @@ def record_conflict(
     bootstrap_generation: int = 1,
     key_epoch: int = 1,
     lock_timeout: float = 1.5,
+    env: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Persist an authenticated conflict under lock (key_fork or manifest_collision).
 
@@ -544,9 +678,9 @@ def record_conflict(
         raise ValueError(f"Unsupported conflict kind: {kind!r}")
     su = _load_self_update()
     key = _scope_key(host, channel)
-    _ensure_secure_dir(trust_path.parent)
+    _ensure_secure_dir(trust_path.parent, env=env)
     with su._start_lock(trust_path.parent, timeout=lock_timeout):
-        raw = _read_hardened_file(trust_path)
+        raw = _read_hardened_file(trust_path, env=env)
         entries: Dict[str, Dict[str, Any]] = {} if raw is None else _parse_store(raw)
         existing = _entry_to_record(key, entries[key]) if key in entries else None
         conflict_doc: Dict[str, Any] = {"kind": kind, "reason": reason[:400]}
@@ -590,6 +724,7 @@ def observe_verified_release_locked(
     *,
     installed_version: Optional[str] = None,
     transition_digests: Optional[Mapping[int, str]] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> ObservationOutcome:
     """Validate rollback/conflict invariants and persist trust state while lock is held.
 
@@ -599,12 +734,12 @@ def observe_verified_release_locked(
     host mutation without recursive locking.
     """
     su = _load_self_update()
-    _ensure_secure_dir(trust_path.parent)
+    _ensure_secure_dir(trust_path.parent, env=env)
     host = verified_release.host_entry.host
     channel = verified_release.channel
     key = _scope_key(host, channel)
 
-    raw = _read_hardened_file(trust_path)
+    raw = _read_hardened_file(trust_path, env=env)
     entries: Dict[str, Dict[str, Any]] = {} if raw is None else _parse_store(raw)
     existing = _entry_to_record(key, entries[key]) if key in entries else None
 
@@ -726,6 +861,7 @@ def observe_verified_release(
     transition_digests: Optional[Mapping[int, str]] = None,
     lock_timeout: float = 1.5,
     nonblocking: bool = False,
+    env: Optional[Mapping[str, str]] = None,
 ) -> ObservationOutcome:
     """Validate rollback/conflict invariants under lock and persist trust state.
 
@@ -736,11 +872,12 @@ def observe_verified_release(
     corrupt, unreadable, or unwritable state.
     """
     su = _load_self_update()
-    _ensure_secure_dir(trust_path.parent)
+    _ensure_secure_dir(trust_path.parent, env=env)
     with su._start_lock(trust_path.parent, timeout=lock_timeout, nonblocking=nonblocking):
         return observe_verified_release_locked(
             trust_path,
             verified_release,
             installed_version=installed_version,
             transition_digests=transition_digests,
+            env=env,
         )
