@@ -126,7 +126,9 @@ the **Artifacts** side pane.
        check, or `compare_thunk: true` when the user asks to compare GitHub
        against `thunk.org`) and report the installed and latest signed versions.
      - Only when the user has asked to update, call `update_token_usage_plugin`
-       (passing `expected_manifest_sha256` from the check when available). It
+       passing `expected_manifest_sha256` from the displayed check (requiring
+       renewed user confirmation if the release digest changed); omit it only
+       when the user explicitly asks to install the latest verified release. It
        verifies both Ed25519 and ML-DSA-65 signatures and the `.zip` archive in
        a detached helper; poll `check_token_usage_plugin_update` until
        `update_running` is false, then report `last_update.message` and tell

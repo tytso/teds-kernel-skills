@@ -136,7 +136,8 @@ Self-updates require **both** valid Ed25519 and ML-DSA-65 signatures over the
 release manifest and a matching `.zip` archive SHA-256 before validating with
 `agy plugin validate --strict` and reinstalling locally (restoring the previous
 version if the install fails). Your preferences are kept. Progress and errors
-are written to `~/.gemini/config/token-usage-update/update.log`.
+are written to `~/.gemini/config/token-usage/update/update.log` (or
+`~/.gemini/config/token-usage-update/update.log` for legacy or direct CLI runs).
 
 After updating, restart Antigravity (or restart `token-usage_token-usage-mcp`
 under **MCP Servers** settings) so the new version is loaded.

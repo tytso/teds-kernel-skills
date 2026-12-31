@@ -592,6 +592,25 @@ class TestRunAllTestsAndSyncEnvDirectoryIndependence(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertNotIn("marketplace remove", log_path.read_text(encoding="utf-8"))
 
+    def test_plugin_readmes_have_balanced_code_fences(self) -> None:
+        for variant in ("agy-plugins", "claude-plugins", "codex-plugins"):
+            readme = REPO_ROOT / variant / "token-usage" / "README.md"
+            text = readme.read_text(encoding="utf-8")
+            in_fence = False
+            for lineno, line in enumerate(text.splitlines(), 1):
+                stripped = line.lstrip()
+                if stripped.startswith("```"):
+                    if in_fence:
+                        self.assertEqual(
+                            stripped.strip(),
+                            "```",
+                            f"{readme}:{lineno}: closing fence has trailing prose: {line!r}",
+                        )
+                        in_fence = False
+                    else:
+                        in_fence = True
+            self.assertFalse(in_fence, f"{readme}: unclosed code fence at end of file")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -970,6 +970,8 @@ def _handle_check_update_tool(params: Mapping[str, Any], arguments: Mapping[str,
             summary = f"Installed token-usage {installed}; could not check GitHub: {report['check_error']}"
     elif report.get("update_available"):
         summary = f"token-usage {latest} is available (installed: {installed})."
+        if report.get("manifest_sha256"):
+            summary += f" Manifest SHA-256: {report['manifest_sha256']}."
         if not report.get("can_update"):
             summary += f" Automatic update unavailable: {report.get('cannot_update_reason')}"
     elif report.get("restart_required") and report.get("running_version") and report.get("running_version") != installed:

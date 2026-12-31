@@ -1661,7 +1661,7 @@
           info.appendChild(makeEl("div", "settings-desc", u.comparison.message));
         }
         if (u && u.repo) {
-          info.appendChild(makeEl("div", "settings-desc", "Source: github.com/" + u.repo + " (" + (u.ref || "main") + ")"));
+          info.appendChild(makeEl("div", "settings-desc", "Source: github.com/" + u.repo + " (GitHub Releases)"));
         }
         row.appendChild(info);
 
@@ -1708,13 +1708,13 @@
                 runPluginUpdate();
                 return;
               }
-              // TOKEN_USAGE_UPDATE_REPO or _REF points at other code (a fork
-              // or a test branch): make the user confirm where it comes from.
+              // TOKEN_USAGE_UPDATE_REPO redirects the mirror URL; pinned production
+              // signatures are still strictly required, so confirm the alternate mirror.
               state.updateConfirm = true;
               state.updateMessage =
-                "This installs code from github.com/" + u.repo + " (" + (u.ref || "main") + "), set by " +
-                "TOKEN_USAGE_UPDATE_REPO or TOKEN_USAGE_UPDATE_REF instead of the plugin's default source. " +
-                "Click Confirm update to install it anyway, or Cancel.";
+                "This downloads a signed release from github.com/" + u.repo + " (GitHub Releases), set by " +
+                "TOKEN_USAGE_UPDATE_REPO instead of the default mirror. Pinned production signatures " +
+                "still apply. Click Confirm update to continue, or Cancel.";
               renderSettingsPanel();
             });
             actions.appendChild(updBtn);

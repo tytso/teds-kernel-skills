@@ -115,7 +115,9 @@ codex plugin marketplace list --json
 
 ```bash
 codex plugin add token-usage@teds-token-usage
-``` To review every
+```
+
+To review every
 future change yourself, disable self-updates (`TOKEN_USAGE_DISABLE_SELF_UPDATE=1`
 or `token_usage_admin.py set-host --disable-self-update true`).
 

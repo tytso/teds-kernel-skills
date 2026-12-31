@@ -136,7 +136,9 @@ claude plugin marketplace list --json
 
 ```bash
 claude plugin install token-usage@teds-token-usage
-``` To review every
+```
+
+To review every
 future change yourself, disable self-updates (`TOKEN_USAGE_DISABLE_SELF_UPDATE=1`
 or `token_usage_admin.py set-host --disable-self-update true`). Always pass
 `--keep-data` if you ever run `claude plugin uninstall` during manual

@@ -1643,7 +1643,7 @@
           info.appendChild(makeEl("div", "settings-desc", u.comparison.message));
         }
         if (u && u.repo) {
-          info.appendChild(makeEl("div", "settings-desc", "Source: github.com/" + u.repo + " (" + (u.ref || "main") + ")"));
+          info.appendChild(makeEl("div", "settings-desc", "Source: github.com/" + u.repo + " (GitHub Releases)"));
         }
         row.appendChild(info);
 
@@ -1686,10 +1686,18 @@
             updBtn.type = "button";
             updBtn.disabled = state.updateBusy;
             updBtn.addEventListener("click", function () {
-              // The update always comes from the marketplace the plugin was
-              // installed from (TOKEN_USAGE_UPDATE_REPO/_REF only redirect the
-              // version check), so there is no source to confirm.
-              runPluginUpdate();
+              if (!u.source_overridden) {
+                runPluginUpdate();
+                return;
+              }
+              // TOKEN_USAGE_UPDATE_REPO redirects the mirror URL; pinned production
+              // signatures are still strictly required, so confirm the alternate mirror.
+              state.updateConfirm = true;
+              state.updateMessage =
+                "This downloads a signed release from github.com/" + u.repo + " (GitHub Releases), set by " +
+                "TOKEN_USAGE_UPDATE_REPO instead of the default mirror. Pinned production signatures " +
+                "still apply. Click Confirm update to continue, or Cancel.";
+              renderSettingsPanel();
             });
             actions.appendChild(updBtn);
           }

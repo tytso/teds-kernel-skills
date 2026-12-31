@@ -200,8 +200,10 @@ compare against `thunk.org`, or asks to update / upgrade the plugin:
 1. Call `check_token_usage_plugin_update` (with `force: true` for a fresh
    check, or `compare_thunk: true` when the user asks to compare with
    `thunk.org`) and report the installed and latest signed versions.
-2. Only if the user asked to update, call `update_token_usage_plugin` (passing
-   `expected_manifest_sha256` from the check when available). It verifies both
+2. Only if the user asked to update, call `update_token_usage_plugin` passing
+   `expected_manifest_sha256` from the displayed check (requiring renewed user
+   confirmation if the release digest changed); omit it only when the user
+   explicitly asks to install the latest verified release. It verifies both
    Ed25519 and ML-DSA-65 signatures and the `.zip` archive in a detached helper
    and installs locally into Codex's cache: call
    `check_token_usage_plugin_update` again until `update_running` is false,

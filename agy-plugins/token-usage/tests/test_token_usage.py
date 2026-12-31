@@ -4958,6 +4958,10 @@ ctx.runPluginUpdate();
 ctx.runPluginUpdate();
 assert.strictEqual(calls.length, 1, 'double-click must only send one RPC');
 assert.strictEqual(calls[0].params.arguments.expected_manifest_sha256, 'a'.repeat(64));
+assert(html.includes('(GitHub Releases)'), 'panel must display GitHub Releases source');
+assert(!html.includes('TOKEN_USAGE_UPDATE_REF'), 'panel must not reference stale TOKEN_USAGE_UPDATE_REF');
+assert(html.includes('u.source_overridden'), 'panel must confirm alternate mirrors');
+assert(html.includes('Pinned production signatures'), 'panel confirm copy must note pinned signatures still apply');
 """
         proc = subprocess.run([node, "-e", script, str(app_html)], capture_output=True, text=True, timeout=20)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
