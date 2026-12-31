@@ -4446,6 +4446,35 @@ class TestAdminWizardErrorVisibility(unittest.TestCase):
             self.assertIn("Last error:", out2.getvalue())
             self.assertIn("Error:", err2.getvalue())
 
+    def test_wizard_displays_host_json_state_before_and_after_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "fake_cli"
+            cli.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(cli, 0o755)
+            env = {
+                "HOME": tmp,
+                "PATH": "/usr/bin:/bin",
+                "TOKEN_USAGE_ROLLUP_DIR": str(Path(tmp) / "rollups"),
+            }
+            answers = iter(["4", "cli_bin", str(cli), "4", "clear cli_bin", "0"])
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("builtins.input", side_effect=lambda _p="": next(answers)), \
+                 mock.patch.object(token_usage_admin.sys.stdin, "isatty", return_value=False), \
+                 mock.patch.object(token_usage_admin.sys, "stdout", out), \
+                 mock.patch.object(token_usage_admin.sys, "stderr", err):
+                rc = token_usage_admin._run_wizard(env)
+            self.assertEqual(rc, 0, err.getvalue())
+            text = out.getvalue()
+            host_path = str(preferences.get_host_config_path(env=env))
+            self.assertIn(f"Current host.json ({host_path}, not created)", text)
+            self.assertIn("cli_bin             : (unset)", text)
+            self.assertIn(f"Updated host.json ({host_path}, exists)", text)
+            self.assertIn(f"cli_bin             : {cli}", text)
+            self.assertIn(f"Current host.json ({host_path}, exists)", text)
+            self.assertIn(f"Updated host.json ({host_path}, not created)", text)
+            self.assertIn(f"host.json         : {host_path} (exists)", text)
+            self.assertIn(f"host.json         : {host_path} (not created)", text)
+
 
 if __name__ == "__main__":
     unittest.main()

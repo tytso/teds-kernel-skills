@@ -1629,6 +1629,29 @@ def _pause_wizard_on_error() -> bool:
     return True
 
 
+def _print_host_config_state(
+    hc: Mapping[str, Any],
+    env: Mapping[str, str],
+    *,
+    heading: str,
+) -> None:
+    """Print host.json location, existence, all supported keys, and any warning."""
+    path = hc.get("path") or str(preferences.get_host_config_path(env=env))
+    status = "exists" if hc.get("exists") else "not created"
+    overrides = hc.get("overrides") if isinstance(hc.get("overrides"), Mapping) else {}
+    keys = sorted(preferences.HOST_CONFIG_KEYS)
+    width = max(len(k) for k in keys)
+    print(f"{heading} ({path}, {status})")
+    for k in keys:
+        if k in overrides:
+            val_str = json.dumps(overrides[k]) if isinstance(overrides[k], bool) else str(overrides[k])
+        else:
+            val_str = "(unset)"
+        print(f"  {k:<{width}} : {val_str}")
+    if hc.get("warning"):
+        print(f"  {'warning':<{width}} : {hc['warning']}")
+
+
 def _run_wizard(env: Dict[str, str]) -> int:
     last_error: Optional[str] = None
     while True:
@@ -1647,10 +1670,18 @@ def _run_wizard(env: Dict[str, str]) -> int:
             f"| Prompt titles: {'ON' if prefs['prompt_titles'] else 'OFF'}"
         )
         print(f"Prompt excerpts   : {'ON' if (prefs.get('prompt_excerpt_policy') or {}).get('enabled') else 'OFF'}")
-        print(
-            f"host.json         : {json.dumps(hc.get('overrides') or {})}"
-            + (f"  [WARN: {hc['warning']}]" if hc.get("warning") else "")
-        )
+        hc_path = hc.get("path") or str(preferences.get_host_config_path(env=env))
+        hc_overrides = hc.get("overrides") if isinstance(hc.get("overrides"), Mapping) else {}
+        hc_status = "exists" if hc.get("exists") else "not created"
+        print(f"host.json         : {hc_path} ({hc_status})")
+        if hc_overrides:
+            for k in sorted(hc_overrides.keys()):
+                v = json.dumps(hc_overrides[k]) if isinstance(hc_overrides[k], bool) else str(hc_overrides[k])
+                print(f"  {k:<19}: {v}")
+        else:
+            print("  (no overrides)")
+        if hc.get("warning"):
+            print(f"  [WARN: {hc['warning']}]")
         print(f"PATH launcher     : {launcher or 'not installed'}")
         if prefs.get("prefs_warning"):
             print(f"WARNING           : {prefs['prefs_warning']}")
@@ -1714,8 +1745,7 @@ def _run_wizard(env: Dict[str, str]) -> int:
                 if not _pause_wizard_on_error():
                     return 0
         elif choice == "4":
-            print(f"File: {hc.get('path') or preferences.get_host_config_path(env=env)}")
-            print("Keys: cli_bin, disable_self_update, model_catalog")
+            _print_host_config_state(hc, env, heading="Current host.json")
             try:
                 key = input("Key to set (or 'clear <key>', blank to cancel): ").strip()
             except EOFError:
@@ -1731,7 +1761,7 @@ def _run_wizard(env: Dict[str, str]) -> int:
                             f"Valid keys: {', '.join(sorted(preferences.HOST_CONFIG_KEYS))}."
                         )
                     saved = preferences.save_host_config({}, clear_keys=(clear_key,), env=env)
-                    print(f"Cleared {clear_key} in {saved['path']}.")
+                    _print_host_config_state(saved, env, heading="Updated host.json")
                 else:
                     if key not in preferences.HOST_CONFIG_KEYS:
                         hint = (
@@ -1749,7 +1779,7 @@ def _run_wizard(env: Dict[str, str]) -> int:
                         return 0
                     val: Any = preferences.parse_bool_value(val_raw) if key == "disable_self_update" else val_raw
                     saved = preferences.save_host_config({key: val}, env=env)
-                    print(f"Saved {saved['path']}.")
+                    _print_host_config_state(saved, env, heading="Updated host.json")
             except (ValueError, PermissionError, OSError) as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 last_error = str(exc)
