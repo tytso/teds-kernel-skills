@@ -134,10 +134,12 @@ class ReleaseService(Protocol):
     """Abstract GitHub Releases/Commits API interface (real HTTP or test fake)."""
 
     def get_release_by_tag(self, repo: str, tag: str) -> Optional[Dict[str, Any]]: ...
+    def list_releases(self, repo: str, *, per_page: int = 100, page: int = 1) -> List[Dict[str, Any]]: ...
     def get_latest_release(self, repo: str) -> Optional[Dict[str, Any]]: ...
     def get_tag_commit_tree(self, repo: str, tag: str) -> Optional[str]: ...
+    def get_commit_tree(self, repo: str, commitish: str) -> Optional[str]: ...
     def download_asset(self, url: str) -> bytes: ...
-    def list_recent_commits(self, repo: str, branch: str = "main", per_page: int = 20) -> List[Dict[str, Any]]: ...
+    def list_recent_commits(self, repo: str, branch: str = "main", per_page: int = 100, page: int = 1) -> List[Dict[str, Any]]: ...
     def create_draft_release(self, repo: str, *, tag_name: str, target_commitish: str, name: str, body: str) -> Dict[str, Any]: ...
     def upload_asset(self, repo: str, release_id: Any, filename: str, data: bytes, content_type: str) -> Dict[str, Any]: ...
     def list_release_assets(self, repo: str, release_id: Any) -> List[Dict[str, Any]]: ...
@@ -204,6 +206,11 @@ class GitHubReleaseService:
                 return None
             raise MirrorReleaseError(f"GET {url} failed ({exc.code}): {exc.reason}") from None
 
+    def list_releases(self, repo: str, *, per_page: int = 100, page: int = 1) -> List[Dict[str, Any]]:
+        url = f"{self._api_base}/repos/{repo}/releases?per_page={per_page}&page={page}"
+        res = self._request_json("GET", url)
+        return res if isinstance(res, list) else []
+
     def get_latest_release(self, repo: str) -> Optional[Dict[str, Any]]:
         url = f"{self._api_base}/repos/{repo}/releases/latest"
         try:
@@ -212,6 +219,17 @@ class GitHubReleaseService:
             if exc.code == 404:
                 return None
             raise MirrorReleaseError(f"GET {url} failed ({exc.code}): {exc.reason}") from None
+
+    def get_commit_tree(self, repo: str, commitish: str) -> Optional[str]:
+        url = f"{self._api_base}/repos/{repo}/git/commits/{urllib.parse.quote(commitish, safe='')}"
+        try:
+            commit_obj = self._request_json("GET", url)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise MirrorReleaseError(f"GET {url} failed ({exc.code}): {exc.reason}") from None
+        tree = commit_obj.get("tree") or {}
+        return tree.get("sha") if isinstance(tree.get("sha"), str) else None
 
     def get_tag_commit_tree(self, repo: str, tag: str) -> Optional[str]:
         ref_url = f"{self._api_base}/repos/{repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}"
@@ -230,9 +248,7 @@ class GitHubReleaseService:
             sha = inner.get("sha")
         if not isinstance(sha, str):
             return None
-        commit_obj = self._request_json("GET", f"{self._api_base}/repos/{repo}/git/commits/{sha}")
-        tree = commit_obj.get("tree") or {}
-        return tree.get("sha") if isinstance(tree.get("sha"), str) else None
+        return self.get_commit_tree(repo, sha)
 
     def download_asset(self, url: str) -> bytes:
         req = self._make_request(
@@ -244,8 +260,11 @@ class GitHubReleaseService:
         with self._open(req, timeout=60, allowed_hosts=ALLOWED_ASSET_REDIRECT_HOSTS) as resp:
             return _read_bounded(resp, MAX_ARCHIVE_BYTES + 1, "Downloaded release asset")
 
-    def list_recent_commits(self, repo: str, branch: str = "main", per_page: int = 20) -> List[Dict[str, Any]]:
-        url = f"{self._api_base}/repos/{repo}/commits?sha={urllib.parse.quote(branch, safe='')}&per_page={per_page}"
+    def list_recent_commits(self, repo: str, branch: str = "main", per_page: int = 100, page: int = 1) -> List[Dict[str, Any]]:
+        url = (
+            f"{self._api_base}/repos/{repo}/commits"
+            f"?sha={urllib.parse.quote(branch, safe='')}&per_page={per_page}&page={page}"
+        )
         res = self._request_json("GET", url)
         return res if isinstance(res, list) else []
 
@@ -293,22 +312,138 @@ def resolve_mirror_commit_for_tree(
     expected_tree_sha: str,
     *,
     max_attempts: int = 24,
+    max_pages: int = 5,
     sleep_seconds: float = 5.0,
     sleeper: Callable[[float], None] = time.sleep,
 ) -> str:
     """Wait for and return the mirror commit SHA whose root Git tree equals expected_tree_sha."""
     for attempt in range(1, max_attempts + 1):
-        commits = service.list_recent_commits(mirror_repo, branch="main", per_page=20)
-        for commit in commits:
-            tree = (commit.get("commit") or {}).get("tree") or {}
-            if tree.get("sha") == expected_tree_sha and isinstance(commit.get("sha"), str):
-                return commit["sha"]
+        for page in range(1, max_pages + 1):
+            try:
+                commits = service.list_recent_commits(mirror_repo, branch="main", per_page=100, page=page)
+            except TypeError:
+                # Backward compatibility with custom fakes accepting only (repo, branch, per_page).
+                commits = service.list_recent_commits(mirror_repo, branch="main", per_page=100)
+                if page > 1:
+                    break
+            for commit in commits:
+                tree = (commit.get("commit") or {}).get("tree") or {}
+                if tree.get("sha") == expected_tree_sha and isinstance(commit.get("sha"), str):
+                    return commit["sha"]
+            if len(commits) < 100:
+                break
         if attempt < max_attempts:
             sleeper(sleep_seconds)
     raise MirrorReleaseError(
         f"Mirror {mirror_repo} has no commit on main matching tree_sha {expected_tree_sha} "
         f"after {max_attempts} attempts"
     )
+
+
+def _find_draft_by_tag(
+    service: ReleaseService,
+    mirror_repo: str,
+    tag_name: str,
+    *,
+    max_pages: int = 10,
+) -> Optional[Dict[str, Any]]:
+    """Locate a single draft release for tag_name via paginated releases listing.
+
+    GitHub's ``GET /releases/tags/{tag}`` returns 404 for drafts, so draft
+    resumption must enumerate ``GET /releases`` and refuse ambiguous matches.
+    """
+    if not hasattr(service, "list_releases"):
+        return None
+    matches: List[Dict[str, Any]] = []
+    for page in range(1, max_pages + 1):
+        batch = service.list_releases(mirror_repo, per_page=100, page=page)
+        for rel in batch:
+            if isinstance(rel, dict) and rel.get("draft") and rel.get("tag_name") == tag_name:
+                matches.append(rel)
+        if len(batch) < 100:
+            break
+    if len(matches) > 1:
+        ids = [m.get("id") for m in matches]
+        raise MirrorReleaseError(
+            f"Ambiguous draft releases on {mirror_repo} for {tag_name}: {ids}"
+        )
+    return matches[0] if matches else None
+
+
+def _decide_make_latest(
+    service: ReleaseService,
+    rm: Any,
+    *,
+    host: str,
+    mirror_repo: str,
+    release_seq: int,
+    manifest_sha256: str,
+    root_keys: Any,
+    approved_predecessor: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> Tuple[str, Optional[Any]]:
+    """Compute predecessor-bound make_latest decision.
+
+    Returns ``(make_latest_str, incumbent_release_id)``. Fails visibly on
+    transient errors, missing incumbent envelopes, equal-sequence digest
+    conflicts, or unverified incumbents lacking an exact reviewed predecessor
+    binding for this mirror and successor.
+    """
+    if not hasattr(service, "get_latest_release"):
+        return "true", None
+    latest = service.get_latest_release(mirror_repo)
+    if latest is None:
+        return "true", None
+    latest_id = latest.get("id")
+    latest_assets = latest.get("assets") or service.list_release_assets(mirror_repo, latest_id)
+    latest_env = _find_asset(latest_assets, ENVELOPE_FILENAME)
+    if latest_env is None:
+        raise MirrorReleaseError(
+            f"Incumbent latest release on {mirror_repo} (id={latest_id}) is missing {ENVELOPE_FILENAME}; "
+            "refusing blind promotion."
+        )
+    latest_bytes = service.download_asset(_asset_download_url(latest_env))
+    latest_env_sha = hashlib.sha256(latest_bytes).hexdigest()
+
+    try:
+        latest_ver = rm.verify_release_envelope(latest_bytes, host=host, trusted_keys=root_keys)
+    except Exception as verify_exc:
+        # Replacement-pin promotion requires an exact reviewed predecessor binding
+        # for this mirror, incumbent envelope digest, and intended successor digest.
+        binding = None
+        if approved_predecessor:
+            binding = approved_predecessor.get(host) or approved_predecessor.get(mirror_repo)
+        if not isinstance(binding, Mapping):
+            raise MirrorReleaseError(
+                f"Incumbent latest release on {mirror_repo} failed verification ({verify_exc}) and no "
+                "reviewed predecessor binding was supplied; refusing promotion."
+            ) from None
+        pred_seq = binding.get("predecessor_sequence")
+        pred_sha = binding.get("predecessor_envelope_sha256")
+        succ_sha = binding.get("successor_manifest_sha256")
+        bind_repo = binding.get("repo") or mirror_repo
+        if (
+            bind_repo != mirror_repo
+            or not isinstance(pred_seq, int)
+            or pred_seq >= release_seq
+            or pred_sha != latest_env_sha
+            or succ_sha != manifest_sha256
+        ):
+            raise MirrorReleaseError(
+                f"Reviewed predecessor binding for {mirror_repo} does not match incumbent envelope "
+                f"({latest_env_sha[:12]}) or successor manifest ({manifest_sha256[:12]}); refusing promotion."
+            ) from None
+        return "true", latest_id
+
+    if latest_ver.release_sequence > release_seq:
+        return "false", latest_id
+    if latest_ver.release_sequence == release_seq:
+        if latest_ver.manifest_sha256 != manifest_sha256:
+            raise MirrorReleaseError(
+                f"Equal-sequence digest conflict on {mirror_repo} for sequence {release_seq}: "
+                f"incumbent {latest_ver.manifest_sha256[:12]} vs candidate {manifest_sha256[:12]}"
+            )
+        return "true", latest_id
+    return "true", latest_id
 
 
 def _find_asset(assets: Sequence[Mapping[str, Any]], filename: str) -> Optional[Mapping[str, Any]]:
@@ -353,6 +488,7 @@ def mirror_release(
     sleep_seconds: float = 5.0,
     sleeper: Callable[[float], None] = time.sleep,
     trusted_keys: Optional[Any] = None,
+    approved_predecessor: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Mirror one signed token-usage release from source_repo to all three mirrors."""
     if not source_tag.startswith(RELEASE_TAG_PREFIX):
@@ -442,30 +578,50 @@ def mirror_release(
                     raise MirrorReleaseError(
                         f"Conflicting existing release {mirror_repo}@{mirror_tag}: {exc}"
                     ) from None
-                results[host] = {"repo": mirror_repo, "tag": mirror_tag, "status": "already_published"}
+                # Reconcile make_latest even on already_published reruns.
+                make_latest, incumbent_id = _decide_make_latest(
+                    service,
+                    rm,
+                    host=host,
+                    mirror_repo=mirror_repo,
+                    release_seq=release_seq,
+                    manifest_sha256=verified_by_host[host].manifest_sha256,
+                    root_keys=root_keys,
+                    approved_predecessor=approved_predecessor,
+                )
+                if make_latest == "true" and incumbent_id != existing["id"]:
+                    service.publish_release(mirror_repo, existing["id"], make_latest="true")
+                    latest_after = service.get_latest_release(mirror_repo) if hasattr(service, "get_latest_release") else None
+                    if latest_after is not None and latest_after.get("id") != existing["id"]:
+                        raise MirrorReleaseError(
+                            f"Post-reconciliation latest pointer on {mirror_repo} did not advance to {mirror_tag}"
+                        )
+                results[host] = {
+                    "repo": mirror_repo,
+                    "tag": mirror_tag,
+                    "make_latest": make_latest,
+                    "status": "already_published",
+                }
                 continue
 
-            # Determine explicit make_latest without allowing regressions.
-            make_latest = "true"
-            if hasattr(service, "get_latest_release"):
-                latest = service.get_latest_release(mirror_repo)
-                if latest is not None:
-                    latest_assets = latest.get("assets") or service.list_release_assets(mirror_repo, latest["id"])
-                    latest_env = _find_asset(latest_assets, ENVELOPE_FILENAME)
-                    if latest_env is not None:
-                        try:
-                            latest_bytes = service.download_asset(_asset_download_url(latest_env))
-                            latest_ver = rm.verify_release_envelope(
-                                latest_bytes, host=host, trusted_keys=root_keys
-                            )
-                            if latest_ver.release_sequence > release_seq:
-                                make_latest = "false"
-                        except Exception:
-                            # If current latest can't be verified, refuse to regress it blindly.
-                            make_latest = "false"
+            # Enumerate drafts via paginated releases list (get_release_by_tag returns 404 for drafts).
+            draft_existing = (
+                existing
+                if (existing is not None and existing.get("draft"))
+                else _find_draft_by_tag(service, mirror_repo, mirror_tag)
+            )
 
-            if existing is not None and existing.get("draft"):
-                release_id = existing["id"]
+            if draft_existing is not None:
+                # Verify draft target_commitish resolves to tree_sha even when no tag exists yet.
+                draft_target = draft_existing.get("target_commitish")
+                if hasattr(service, "get_commit_tree") and isinstance(draft_target, str) and draft_target:
+                    draft_tree = service.get_commit_tree(mirror_repo, draft_target)
+                    if draft_tree is None or draft_tree != tree_sha:
+                        raise MirrorReleaseError(
+                            f"Existing draft {mirror_repo}@{mirror_tag} (id={draft_existing['id']}) "
+                            f"targets tree {draft_tree!r}, expected {tree_sha!r}"
+                        )
+                release_id = draft_existing["id"]
                 status_label = "resumed_draft"
             else:
                 target_commitish = resolve_mirror_commit_for_tree(
@@ -500,7 +656,36 @@ def mirror_release(
             uploaded_assets = service.list_release_assets(mirror_repo, release_id)
             _verify_remote_assets(service, uploaded_assets, expected_files)
 
+            # Recheck predecessor-bound make_latest immediately before promotion.
+            make_latest, _incumbent_id = _decide_make_latest(
+                service,
+                rm,
+                host=host,
+                mirror_repo=mirror_repo,
+                release_seq=release_seq,
+                manifest_sha256=verified_by_host[host].manifest_sha256,
+                root_keys=root_keys,
+                approved_predecessor=approved_predecessor,
+            )
+
             service.publish_release(mirror_repo, release_id, make_latest=make_latest)
+
+            # Read back the tag tree, assets, and latest pointer after publishing.
+            if hasattr(service, "get_tag_commit_tree"):
+                rb_tree = service.get_tag_commit_tree(mirror_repo, mirror_tag)
+                if rb_tree is not None and rb_tree != tree_sha:
+                    raise MirrorReleaseError(
+                        f"Post-publish tag {mirror_repo}@{mirror_tag} resolved to tree {rb_tree}, expected {tree_sha}"
+                    )
+            rb_assets = service.list_release_assets(mirror_repo, release_id)
+            _verify_remote_assets(service, rb_assets, expected_files)
+            if make_latest == "true" and hasattr(service, "get_latest_release"):
+                rb_latest = service.get_latest_release(mirror_repo)
+                if rb_latest is not None and rb_latest.get("id") != release_id:
+                    raise MirrorReleaseError(
+                        f"Post-publish latest pointer on {mirror_repo} is id={rb_latest.get('id')}, "
+                        f"expected id={release_id}"
+                    )
             results[host] = {
                 "repo": mirror_repo,
                 "tag": mirror_tag,
@@ -519,11 +704,26 @@ def mirror_release(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source-repo", default=os.environ.get("GITHUB_REPOSITORY") or SOURCE_REPO)
-    p.add_argument("--tag", required=True, help="Source release tag (e.g. token-usage-r42)")
+    p.add_argument("--tag", required=True, help="Source release tag (e.g. token-usage-v1.7.0)")
+    p.add_argument(
+        "--approved-predecessor-file",
+        default="",
+        help="Optional JSON mapping host-> {repo, predecessor_sequence, predecessor_envelope_sha256, successor_manifest_sha256} for replacement-pin promotion",
+    )
     args = p.parse_args(list(argv) if argv is not None else None)
+    approved_pred = (
+        json.loads(Path(args.approved_predecessor_file).read_text(encoding="utf-8"))
+        if args.approved_predecessor_file
+        else None
+    )
     token = os.environ.get("MIRROR_TOKEN", "")
     service = GitHubReleaseService(token=token)
-    out = mirror_release(service, args.tag, source_repo=args.source_repo)
+    out = mirror_release(
+        service,
+        args.tag,
+        source_repo=args.source_repo,
+        approved_predecessor=approved_pred,
+    )
     print(json.dumps(out, indent=2))
     return 0
 
