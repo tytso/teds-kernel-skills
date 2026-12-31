@@ -23,13 +23,22 @@ def _make_stub_bin(bin_dir: Path, names: tuple[str, ...], log_path: Path | None 
     bin_dir.mkdir(parents=True, exist_ok=True)
     for name in names:
         tool = bin_dir / name
-        if log_path is not None:
+        log_line = f'echo "{name} $*" >> "{log_path}"\n' if log_path is not None else ""
+        if name == "claude":
             tool.write_text(
-                f'#!/bin/sh\necho "{name} $*" >> "{log_path}"\necho "{name} $*"\n',
+                f'#!/bin/sh\n{log_line}'
+                'if [ "$1 $2 $3" = "plugin list --json" ]; then\n'
+                '    printf "[]\\n"\n'
+                '    exit 0\n'
+                'fi\n'
+                f'echo "{name} $*"\n',
                 encoding="utf-8",
             )
         else:
-            tool.write_text(f'#!/bin/sh\necho "{name} $*"\n', encoding="utf-8")
+            tool.write_text(
+                f'#!/bin/sh\n{log_line}echo "{name} $*"\n',
+                encoding="utf-8",
+            )
         tool.chmod(0o755)
 
 
@@ -489,6 +498,99 @@ class TestRunAllTestsAndSyncEnvDirectoryIndependence(unittest.TestCase):
                         res.stdout.strip(),
                         f"export TOKEN_USAGE_ROLLUP_DIR='{rollup_dir}'",
                     )
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell scripts require sh/bash")
+    def test_claude_install_script_stops_on_uninstall_or_marketplace_errors(self) -> None:
+        script = SCRIPTS_DIR / "install-claude-token-usage.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            log_path = tmp_path / "calls.log"
+            claude_bin = bin_dir / "claude"
+            claude_bin.write_text(
+                '#!/bin/sh\n'
+                f'echo "claude $*" >> "{log_path}"\n'
+                'if [ "$1 $2 $3" = "plugin marketplace add" ] && [ "${FAIL_MP_ADD:-0}" = "1" ]; then\n'
+                '    echo "add boom" >&2; exit 1\n'
+                'fi\n'
+                'if [ "$1 $2" = "plugin uninstall" ] && [ "${FAIL_UNINSTALL:-0}" = "1" ]; then\n'
+                '    echo "uninstall boom" >&2; exit 1\n'
+                'fi\n'
+                'if [ "$1 $2 $3" = "plugin list --json" ]; then\n'
+                '    printf "%s\\n" "${LIST_JSON:-[]}"\n'
+                '    exit 0\n'
+                'fi\n'
+                'echo "claude $*"\n',
+                encoding="utf-8",
+            )
+            claude_bin.chmod(0o755)
+            base_env = {
+                "HOME": str(tmp_path / "home"),
+                "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+
+            # marketplace add failure must NOT trigger marketplace remove
+            for action in ("install", "install-dev"):
+                log_path.write_text("", encoding="utf-8")
+                res = subprocess.run(
+                    [str(script), action],
+                    cwd=REPO_ROOT,
+                    env={**base_env, "FAIL_MP_ADD": "1"},
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertNotIn("marketplace remove", log_path.read_text(encoding="utf-8"))
+
+            # uninstall failure must NOT trigger marketplace remove
+            log_path.write_text("", encoding="utf-8")
+            res = subprocess.run(
+                [str(script), "uninstall"],
+                cwd=tmp_path,
+                env={**base_env, "FAIL_UNINSTALL": "1"},
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn("marketplace remove", log_path.read_text(encoding="utf-8"))
+
+            # remaining registration in teds-token-usage must block marketplace remove
+            log_path.write_text("", encoding="utf-8")
+            res = subprocess.run(
+                [str(script), "uninstall"],
+                cwd=tmp_path,
+                env={
+                    **base_env,
+                    "LIST_JSON": '[{"id":"token-usage@teds-token-usage","scope":"local"}]',
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("remaining registration", res.stderr)
+            self.assertNotIn("marketplace remove", log_path.read_text(encoding="utf-8"))
+
+            # non-JSON list output must block marketplace remove
+            log_path.write_text("", encoding="utf-8")
+            res = subprocess.run(
+                [str(script), "uninstall"],
+                cwd=tmp_path,
+                env={**base_env, "LIST_JSON": "not-json"},
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn("marketplace remove", log_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

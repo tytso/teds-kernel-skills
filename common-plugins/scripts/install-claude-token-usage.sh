@@ -150,10 +150,7 @@ CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 case "${1:-}" in
     install)
 	echo "Installing the official version of token-usage"
-	if ! claude plugin marketplace add https://github.com/tytso/claude-token-usage; then
-	    claude plugin marketplace remove teds-token-usage || true
-	    claude plugin marketplace add https://github.com/tytso/claude-token-usage
-	fi
+	claude plugin marketplace add https://github.com/tytso/claude-token-usage
 	claude plugin install token-usage@teds-token-usage
 	claude plugin update token-usage
 	;;
@@ -163,10 +160,7 @@ case "${1:-}" in
 	    exit 1
 	fi
 	echo "Installing the development version of token-usage"
-	if ! claude plugin marketplace add "$REPO_ROOT/claude-plugins/token-usage"; then
-	    claude plugin marketplace remove teds-token-usage || true
-	    claude plugin marketplace add "$REPO_ROOT/claude-plugins/token-usage"
-	fi
+	claude plugin marketplace add "$REPO_ROOT/claude-plugins/token-usage"
 	claude plugin install token-usage@teds-token-usage
 	claude plugin update token-usage
 	;;
@@ -210,10 +204,40 @@ case "${1:-}" in
 		    echo "Warning: prepare-uninstall failed; continuing because --force was specified." >&2
 		fi
 	    fi
-	    claude plugin uninstall token-usage@teds-token-usage || true
+	    claude plugin uninstall token-usage@teds-token-usage
 	else
 	    echo "Uninstalling the token-usage plugin (preserving CLAUDE_PLUGIN_DATA via --keep-data and unified rollups; pass --purge-data to remove them)"
-	    claude plugin uninstall --keep-data token-usage@teds-token-usage || true
+	    claude plugin uninstall --keep-data token-usage@teds-token-usage
+	fi
+	LIST_JSON="$(claude plugin list --json)"
+	if ! python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except ValueError:
+    print("Error: `claude plugin list --json` did not return valid JSON; refusing to remove marketplace.", file=sys.stderr)
+    sys.exit(1)
+if isinstance(data, list):
+    entries = data
+elif isinstance(data, dict) and isinstance(data.get("plugins"), list):
+    entries = data["plugins"]
+elif isinstance(data, dict) and isinstance(data.get("installed"), list):
+    entries = data["installed"]
+else:
+    print("Error: `claude plugin list --json` returned an unexpected JSON shape; refusing to remove marketplace.", file=sys.stderr)
+    sys.exit(1)
+remaining = [
+    e.get("id") for e in entries
+    if isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"].endswith("@teds-token-usage")
+]
+if remaining:
+    print(
+        f"Error: refusing to remove marketplace teds-token-usage; remaining registration(s): {remaining}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+' "$LIST_JSON"; then
+	    exit 1
 	fi
 	claude plugin marketplace remove teds-token-usage
 	;;

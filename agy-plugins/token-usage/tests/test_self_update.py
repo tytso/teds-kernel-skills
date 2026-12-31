@@ -97,10 +97,12 @@ class FakeRunner:
         self.after_call = after_call
         self.fail_after_mutation = list(fail_after_mutation or [])
         self.calls: List[List[str]] = []
+        self.cwds: List[Optional[str]] = []
 
     def __call__(self, cmd, **kwargs):
         cmd = list(cmd)
         self.calls.append(cmd)
+        self.cwds.append(kwargs.get("cwd"))
         joined = " ".join(cmd[1:])
         for i, pattern in enumerate(self.fail_on):
             if joined.startswith(pattern):
@@ -696,11 +698,54 @@ class TestHelper(SelfUpdateTestBase):
     def new_archive(self, version: str = "1.5.0") -> bytes:
         return self._zip_archive("agy", version)
 
+    def _agy_stateful_runner(
+        self,
+        *,
+        version: str = "1.4.0",
+        fail_on: Optional[List[str]] = None,
+        raise_on: Optional[List[str]] = None,
+        deleting: bool = False,
+        fail_after_mutation: Optional[List[str]] = None,
+    ) -> FakeRunner:
+        root = self.root
+
+        def apply(cmd, r):
+            joined = " ".join(cmd[1:])
+            if cmd[1:3] == ["plugin", "uninstall"]:
+                if deleting and root.exists():
+                    shutil.rmtree(root)
+                r.listed = []
+            elif cmd[1:3] == ["plugin", "install"] and len(cmd) == 4:
+                src = Path(cmd[3])
+                if src.is_dir():
+                    if root.exists():
+                        shutil.rmtree(root)
+                    shutil.copytree(src, root)
+                    new_ver = json.loads((root / "plugin.json").read_text(encoding="utf-8"))["version"]
+                    r.listed = [{"name": "token-usage", "version": new_ver, "path": str(root)}]
+
+        listed = [{"name": "token-usage", "version": version, "path": str(root)}]
+        if deleting or raise_on:
+            return DeletingRunner(
+                root,
+                listed=listed,
+                fail_on=fail_on,
+                raise_on=raise_on,
+                fail_after_mutation=fail_after_mutation,
+                after_call=apply,
+            )
+        return FakeRunner(
+            listed=listed,
+            fail_on=fail_on,
+            fail_after_mutation=fail_after_mutation,
+            after_call=apply,
+        )
+
     def test_agy_success(self) -> None:
-        runner = FakeRunner(listed=[{"name": "token-usage", "version": "1.5.0", "path": str(self.root)}])
+        runner = self._agy_stateful_runner()
         helper, status, work = self.make_helper("agy", runner, self.new_archive())
         with mock.patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": ""}):
-            self.assertEqual(helper.run(), 0)
+            self.assertEqual(helper.run(), 0, status.read_text())
         new_root = (work / "new" / "agy-token-usage-1.5.0").resolve()
         self.assertEqual(
             runner.subcommands(),
@@ -718,8 +763,7 @@ class TestHelper(SelfUpdateTestBase):
         self.assertFalse(work.exists())
 
     def test_agy_refresh_mcp_localhost_only(self) -> None:
-        listed_ok = [{"name": "token-usage", "version": "1.5.0", "path": str(self.root)}]
-        runner = FakeRunner(listed=listed_ok)
+        runner = self._agy_stateful_runner()
         helper, status, _ = self.make_helper("agy", runner, self.new_archive())
 
         class FakeResp:
@@ -732,11 +776,11 @@ class TestHelper(SelfUpdateTestBase):
         with mock.patch.dict(
             os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "[::1]:5387"}
         ), mock.patch.object(self_update, "_open_local", return_value=FakeResp()) as m_open:
-            self.assertEqual(helper.run(), 0)
+            self.assertEqual(helper.run(), 0, status.read_text())
             self.assertEqual(m_open.call_count, 1)
         self.assertFalse(json.loads(status.read_text())["restart_required"])
 
-        helper2, _, _ = self.make_helper("agy", FakeRunner(listed=listed_ok), self.new_archive())
+        helper2, _, _ = self.make_helper("agy", self._agy_stateful_runner(), self.new_archive())
         with mock.patch.dict(
             os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "evil.example.com:5387"}
         ), mock.patch.object(self_update, "_open_local") as m_open:
@@ -758,19 +802,21 @@ class TestHelper(SelfUpdateTestBase):
             with self.subTest(address=address), mock.patch.dict(
                 os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": address}
             ), mock.patch.object(self_update, "_open_local") as m_open:
+                (self.root / MANIFEST).write_text(json.dumps({"name": "token-usage", "version": "1.4.0"}))
+                (self.root / "scripts" / "mcp_server.py").write_text("# old\n")
                 helper, status, _ = self.make_helper(
                     "agy",
-                    FakeRunner(listed=[{"name": "token-usage", "version": "1.5.0", "path": str(self.root)}]),
+                    self._agy_stateful_runner(),
                     self.new_archive(),
                 )
-                self.assertEqual(helper.run(), 0)
+                self.assertEqual(helper.run(), 0, status.read_text())
                 m_open.assert_not_called()
                 data = json.loads(status.read_text())
                 self.assertEqual(data["state"], "succeeded")
                 self.assertTrue(data["restart_required"])
 
     def test_agy_refresh_survives_http_errors_and_ignores_proxy(self) -> None:
-        helper, _, _ = self.make_helper("agy", FakeRunner())
+        helper, _, _ = self.make_helper("agy", self._agy_stateful_runner())
         env = {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "localhost:5387",
                "http_proxy": "http://proxy.invalid:3128"}
         with mock.patch.dict(os.environ, env):
@@ -780,7 +826,7 @@ class TestHelper(SelfUpdateTestBase):
             self.assertEqual(m_req.call_args[0][0].host, "localhost")
 
     def test_agy_rollback_double_failure_preserves_backup(self) -> None:
-        runner = FakeRunner(fail_on=["plugin install", "plugin install"])
+        runner = self._agy_stateful_runner(fail_on=["plugin install", "plugin install"])
         helper, status, work = self.make_helper("agy", runner, self.new_archive())
         self.assertEqual(helper.run(), 1)
         data = json.loads(status.read_text())
@@ -790,21 +836,21 @@ class TestHelper(SelfUpdateTestBase):
         self.assertTrue((work / "backup" / "scripts" / "mcp_server.py").is_file())
 
     def test_agy_refuses_downgrade(self) -> None:
-        runner = FakeRunner()
+        runner = self._agy_stateful_runner()
         helper, status, _ = self.make_helper("agy", runner, self.new_archive("1.4.0"), version="1.4.0")
         self.assertEqual(helper.run(), 1)
         self.assertEqual(runner.subcommands(), [])
         self.assertEqual(json.loads(status.read_text())["state"], "failed")
 
     def test_agy_validation_failure_leaves_install_alone(self) -> None:
-        runner = FakeRunner(fail_on=["plugin validate"])
+        runner = self._agy_stateful_runner(fail_on=["plugin validate"])
         helper, status, _ = self.make_helper("agy", runner, self.new_archive())
         self.assertEqual(helper.run(), 1)
         self.assertEqual(len(runner.subcommands()), 1)
         self.assertIn("validate", json.loads(status.read_text())["message"])
 
     def test_agy_install_failure_rolls_back(self) -> None:
-        runner = FakeRunner(fail_on=["plugin install"])
+        runner = self._agy_stateful_runner(fail_on=["plugin install"])
         helper, status, work = self.make_helper("agy", runner, self.new_archive())
         self.assertEqual(helper.run(), 1)
         cmds = runner.subcommands()
@@ -815,10 +861,7 @@ class TestHelper(SelfUpdateTestBase):
         self.assertIn("previous version was restored", data["message"])
 
     def test_agy_commands_survive_uninstall_deleting_plugin_root(self) -> None:
-        runner = DeletingRunner(
-            self.root,
-            listed=[{"name": "token-usage", "version": "1.5.0", "path": str(self.root)}],
-        )
+        runner = self._agy_stateful_runner(deleting=True)
         helper, status, work = self.make_helper("agy", runner, self.new_archive())
         with mock.patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": ""}):
             self.assertEqual(helper.run(), 0, status.read_text())
@@ -826,7 +869,7 @@ class TestHelper(SelfUpdateTestBase):
         self.assertEqual(set(runner.cwds), {str(work)})
 
     def test_agy_install_that_cannot_start_rolls_back(self) -> None:
-        runner = DeletingRunner(self.root, raise_on=["plugin install"])
+        runner = self._agy_stateful_runner(deleting=True, raise_on=["plugin install"])
         helper, status, work = self.make_helper("agy", runner, self.new_archive())
         self.assertEqual(helper.run(), 1)
         self.assertEqual(runner.subcommands()[-1], f"plugin install {work / 'backup'}")
@@ -836,16 +879,50 @@ class TestHelper(SelfUpdateTestBase):
         self.assertIn("previous version was restored", data["message"])
 
     def test_claude_verified_local_install_no_remote_refresh(self) -> None:
-        (self.root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
-        (self.root / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.4.0"}))
+        claude_root = self.home / ".claude" / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.4.0"
+        (claude_root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+        (claude_root / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.4.0"}))
+        new_cache = self.home / ".claude" / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.5.0"
         mp_dir = self_update.local_marketplace_dir("claude", os.environ)
+        assert mp_dir is not None
+
+        def claude_apply(cmd, r):
+            joined = " ".join(cmd[1:])
+            if joined.startswith("plugin uninstall --keep-data token-usage@teds-token-usage"):
+                r.listed = []
+            elif joined == f"plugin marketplace add {mp_dir}":
+                r.marketplaces = [{"name": "teds-token-usage", "source": "directory", "path": str(mp_dir)}]
+            elif joined.startswith("plugin install token-usage@teds-token-usage"):
+                rel = mp_dir / "releases" / "42-1.5.0"
+                if new_cache.exists():
+                    shutil.rmtree(new_cache)
+                shutil.copytree(rel, new_cache)
+                r.listed = [
+                    {
+                        "id": "token-usage@teds-token-usage",
+                        "version": "1.5.0",
+                        "scope": "user",
+                        "installPath": str(new_cache),
+                        "readFromFolder": str(rel),
+                    }
+                ]
+
         runner = FakeRunner(
-            listed=[{"id": "token-usage@teds-token-usage", "version": "1.5.0", "scope": "user"}],
+            listed=[
+                {
+                    "id": "token-usage@teds-token-usage",
+                    "version": "1.4.0",
+                    "scope": "user",
+                    "installPath": str(claude_root),
+                }
+            ],
             marketplaces=[{"name": "teds-token-usage", "source": "github", "repo": "tytso/claude-token-usage"}],
+            after_call=claude_apply,
         )
         helper, status, work = self.make_helper(
             "claude", runner, plugin_id="token-usage@teds-token-usage", marketplace="teds-token-usage", scope="user"
         )
+        helper.args.plugin_root = str(claude_root)
         self.assertEqual(helper.run(), 0, status.read_text())
         cmds = runner.subcommands()
         self.assertIn("plugin uninstall --keep-data token-usage@teds-token-usage --scope user", cmds)
@@ -856,16 +933,49 @@ class TestHelper(SelfUpdateTestBase):
         self.assertFalse(work.exists())
 
     def test_codex_verified_local_install_no_remote_upgrade(self) -> None:
-        (self.root / ".codex-plugin").mkdir(parents=True, exist_ok=True)
-        (self.root / ".codex-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.4.0"}))
+        codex_root = self.home / ".codex" / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.4.0"
+        (codex_root / ".codex-plugin").mkdir(parents=True, exist_ok=True)
+        (codex_root / ".codex-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.4.0"}))
+        new_cache = self.home / ".codex" / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.5.0"
         mp_dir = self_update.local_marketplace_dir("codex", os.environ)
+        assert mp_dir is not None
+
+        def codex_apply(cmd, r):
+            joined = " ".join(cmd[1:])
+            if joined == f"plugin marketplace add {mp_dir}":
+                r.marketplaces = {
+                    "marketplaces": [
+                        {
+                            "name": "teds-token-usage",
+                            "root": str(mp_dir),
+                            "marketplaceSource": {"sourceType": "local", "source": str(mp_dir)},
+                        }
+                    ]
+                }
+            elif joined == "plugin add token-usage@teds-token-usage":
+                if new_cache.exists():
+                    shutil.rmtree(new_cache)
+                shutil.copytree(mp_dir, new_cache)
+                r.listed = {
+                    "installed": [
+                        {
+                            "pluginId": "token-usage@teds-token-usage",
+                            "version": "1.5.0",
+                            "cachePath": str(new_cache),
+                            "marketplaceSource": {"sourceType": "local", "source": str(mp_dir)},
+                        }
+                    ],
+                    "available": [],
+                }
+
         runner = FakeRunner(
             listed={
                 "installed": [
                     {
                         "pluginId": "token-usage@teds-token-usage",
-                        "version": "1.5.0",
-                        "marketplaceSource": {"sourceType": "local", "source": str(mp_dir)},
+                        "version": "1.4.0",
+                        "cachePath": str(codex_root),
+                        "marketplaceSource": {"sourceType": "github", "source": "tytso/codex-token-usage"},
                     }
                 ],
                 "available": [],
@@ -879,10 +989,12 @@ class TestHelper(SelfUpdateTestBase):
                     }
                 ]
             },
+            after_call=codex_apply,
         )
         helper, status, work = self.make_helper(
             "codex", runner, plugin_id="token-usage@teds-token-usage", marketplace="teds-token-usage"
         )
+        helper.args.plugin_root = str(codex_root)
         self.assertEqual(helper.run(), 0, status.read_text())
         cmds = runner.subcommands()
         self.assertIn("plugin marketplace remove teds-token-usage", cmds)
@@ -1855,10 +1967,19 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
                 "--repo", "tytso/agy-token-usage", "--work-dir", str(work), "--status-file", str(spath),
             ]
         )
-        # Success path
+        # Success path: model agy copying staged files into root and updating listed version.
+        def agy_apply_install(cmd, r):
+            joined = " ".join(cmd[1:])
+            if joined == f"plugin install {staged}":
+                if root.exists():
+                    shutil.rmtree(root)
+                shutil.copytree(staged, root)
+                r.listed = [{"name": "token-usage", "version": "1.7.0", "path": str(root)}]
+
         runner = DeletingRunner(
             root,
-            listed=[{"name": "token-usage", "version": "1.7.0", "path": str(root)}],
+            listed=[{"name": "token-usage", "version": "1.6.1", "path": str(root)}],
+            after_call=agy_apply_install,
         )
         helper = self_update._Helper(args, runner=runner)
         helper._install_verified_agy(self._make_verified("agy", "1.7.0"), staged, env=env)
@@ -1866,6 +1987,8 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
         self.assertIn(f"plugin install {staged}", runner.subcommands())
 
         # Failed install rolls back to backup
+        if root.exists():
+            shutil.rmtree(root)
         root.mkdir(parents=True, exist_ok=True)
         (root / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.6.1"}))
         fail_runner = FakeRunner(
@@ -1888,6 +2011,7 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
         (old_root / ".claude-plugin" / "plugin.json").write_text(
             json.dumps({"name": "token-usage", "version": "1.5.1"})
         )
+        new_cache = claude_cfg / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.6.0"
         env = {
             "HOME": str(self.home),
             "CLAUDE_CONFIG_DIR": str(claude_cfg),
@@ -1895,7 +2019,7 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
         }
         mp_dir = self_update.local_marketplace_dir("claude", env)
         assert mp_dir is not None
-        # Seed two older releases and active catalog target pointing to 20-1.5.1
+        # Seed older releases (one still referenced by another plugin!) and active catalog target 20-1.5.1
         (mp_dir / "releases" / "10-1.5.0").mkdir(parents=True)
         (mp_dir / "releases" / "20-1.5.1").mkdir(parents=True)
         (mp_dir / ".claude-plugin").mkdir(parents=True, exist_ok=True)
@@ -1918,12 +2042,41 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
                 "--status-file", str(spath),
             ]
         )
+
+        def claude_transition(cmd, r):
+            joined = " ".join(cmd[1:])
+            if joined.startswith("plugin uninstall --keep-data token-usage@teds-token-usage"):
+                r.listed = []
+            elif joined == f"plugin marketplace add {mp_dir}":
+                r.marketplaces = [{"name": "teds-token-usage", "source": "directory", "path": str(mp_dir)}]
+            elif joined.startswith("plugin install token-usage@teds-token-usage"):
+                if new_cache.exists():
+                    shutil.rmtree(new_cache)
+                shutil.copytree(staged, new_cache)
+                r.listed = [
+                    {
+                        "id": "token-usage@teds-token-usage",
+                        "version": "1.6.0",
+                        "scope": "user",
+                        "installPath": str(new_cache),
+                        "readFromFolder": str(mp_dir / "releases" / "42-1.6.0"),
+                    }
+                ]
+
         # Simulate existing remote GitHub marketplace transitioning to private local marketplace
         runner = DeletingRunner(
             old_root,
             data_dir=data_dir,
-            listed=[{"id": "token-usage@teds-token-usage", "version": "1.6.0", "scope": "user"}],
+            listed=[
+                {
+                    "id": "token-usage@teds-token-usage",
+                    "version": "1.5.1",
+                    "scope": "user",
+                    "installPath": str(old_root),
+                }
+            ],
             marketplaces=[{"name": "teds-token-usage", "source": "github", "repo": "tytso/claude-token-usage"}],
+            after_call=claude_transition,
         )
         helper = self_update._Helper(args, runner=runner)
         helper._install_verified_claude(self._make_verified("claude", "1.6.0", seq=42), staged, env=env)
@@ -1953,6 +2106,7 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
         (old_root / ".codex-plugin" / "plugin.json").write_text(
             json.dumps({"name": "token-usage", "version": "1.2.0"})
         )
+        new_cache = codex_home / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.3.0"
         staged = self.base / "staged-codex"
         (staged / ".codex-plugin").mkdir(parents=True)
         (staged / ".codex-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.3.0"}))
@@ -1967,13 +2121,43 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
                 "--repo", "tytso/codex-token-usage", "--work-dir", str(work), "--status-file", str(spath),
             ]
         )
+
+        def codex_transition(cmd, r):
+            joined = " ".join(cmd[1:])
+            if joined == f"plugin marketplace add {mp_dir}":
+                r.marketplaces = {
+                    "marketplaces": [
+                        {
+                            "name": "teds-token-usage",
+                            "root": str(mp_dir),
+                            "marketplaceSource": {"sourceType": "local", "source": str(mp_dir)},
+                        }
+                    ]
+                }
+            elif joined == "plugin add token-usage@teds-token-usage":
+                if new_cache.exists():
+                    shutil.rmtree(new_cache)
+                shutil.copytree(staged, new_cache)
+                r.listed = {
+                    "installed": [
+                        {
+                            "pluginId": "token-usage@teds-token-usage",
+                            "version": "1.3.0",
+                            "cachePath": str(new_cache),
+                            "marketplaceSource": {"sourceType": "local", "source": str(mp_dir)},
+                        }
+                    ],
+                    "available": [],
+                }
+
         runner = FakeRunner(
             listed={
                 "installed": [
                     {
                         "pluginId": "token-usage@teds-token-usage",
-                        "version": "1.3.0",
-                        "marketplaceSource": {"sourceType": "local", "source": str(mp_dir)},
+                        "version": "1.2.0",
+                        "cachePath": str(old_root),
+                        "marketplaceSource": {"sourceType": "github", "source": "tytso/codex-token-usage"},
                     }
                 ],
                 "available": [],
@@ -1987,6 +2171,7 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
                     }
                 ]
             },
+            after_call=codex_transition,
         )
         helper = self_update._Helper(args, runner=runner)
         helper._install_verified_codex(self._make_verified("codex", "1.3.0", seq=42), staged, env=env)
@@ -2183,6 +2368,225 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
         self.assertFalse(
             any(c.startswith(("plugin uninstall", "plugin install")) for c in fail_list_runner.subcommands())
         )
+
+    def test_host_inventory_guards_multiscope_workspace_shared_mp_stale_root_and_missing_cache(self) -> None:
+        # 1. Two Claude scopes sharing a path -> refused with zero destructive CLI calls
+        claude_cfg = self.home / ".claude-ms"
+        cache_root = claude_cfg / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.5.1"
+        (cache_root / ".claude-plugin").mkdir(parents=True)
+        (cache_root / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.5.1"}))
+        staged_cl = self.base / "staged-ms"
+        (staged_cl / ".claude-plugin").mkdir(parents=True)
+        (staged_cl / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.6.0"}))
+        work_cl = self.base / "work-ms"
+        work_cl.mkdir()
+        sp_cl = self.base / "status-ms.json"
+        sp_cl.write_text("{}")
+        env_cl = {
+            "HOME": str(self.home),
+            "CLAUDE_CONFIG_DIR": str(claude_cfg),
+            "CLAUDE_BIN": "/bin/echo",
+            "PATH": "/nonexistent",
+            "TOKEN_USAGE_UPDATE_STATE_DIR": str(self.base / "state-ms"),
+        }
+        multi_listed = [
+            {
+                "id": "token-usage@teds-token-usage",
+                "version": "1.5.1",
+                "scope": "user",
+                "installPath": str(cache_root),
+            },
+            {
+                "id": "token-usage@teds-token-usage",
+                "version": "1.5.1",
+                "scope": "local",
+                "installPath": str(cache_root),
+            },
+        ]
+        ok, reason, _ = self_update.managed_install("claude", cache_root, env=env_cl, runner=FakeRunner(multi_listed))
+        self.assertFalse(ok)
+        self.assertIn("Multiple Claude Code registrations", reason)
+        args_cl = self_update._parse_helper_args(
+            [
+                "--run-helper", "--host", "claude", "--plugin-root", str(cache_root), "--cli", "/fake/claude",
+                "--plugin-id", "token-usage@teds-token-usage", "--marketplace", "teds-token-usage",
+                "--scope", "user", "--repo", "tytso/claude-token-usage", "--work-dir", str(work_cl),
+                "--status-file", str(sp_cl), "--cli-cwd", str(self.base / "ws-a"),
+            ]
+        )
+        ms_runner = FakeRunner(
+            listed=multi_listed,
+            marketplaces=[{"name": "teds-token-usage", "source": "github", "repo": "tytso/claude-token-usage"}],
+        )
+        with self.assertRaisesRegex(self_update.UpdateError, "Multiple Claude Code registrations"):
+            self_update._Helper(args_cl, runner=ms_runner)._install_verified_claude(
+                self._make_verified("claude", "1.6.0", seq=42), staged_cl, env=env_cl
+            )
+        self.assertEqual(ms_runner.subcommands(), [])
+
+        # 2. Different workspace for local scope -> refused
+        ws_other = self.base / "ws-b"
+        ws_runner = FakeRunner(
+            listed=[
+                {
+                    "id": "token-usage@teds-token-usage",
+                    "version": "1.5.1",
+                    "scope": "local",
+                    "projectPath": str(ws_other),
+                    "installPath": str(cache_root),
+                }
+            ],
+            marketplaces=[{"name": "teds-token-usage", "source": "github", "repo": "tytso/claude-token-usage"}],
+        )
+        args_ws = self_update._parse_helper_args(
+            [
+                "--run-helper", "--host", "claude", "--plugin-root", str(cache_root), "--cli", "/fake/claude",
+                "--plugin-id", "token-usage@teds-token-usage", "--marketplace", "teds-token-usage",
+                "--scope", "local", "--repo", "tytso/claude-token-usage", "--work-dir", str(work_cl),
+                "--status-file", str(sp_cl), "--cli-cwd", str(self.base / "ws-a"),
+            ]
+        )
+        with self.assertRaisesRegex(self_update.UpdateError, "belongs to workspace"):
+            self_update._Helper(args_ws, runner=ws_runner)._install_verified_claude(
+                self._make_verified("claude", "1.6.0", seq=42), staged_cl, env=env_cl
+            )
+        self.assertEqual(ws_runner.subcommands(), [])
+
+        # 3. Another plugin in the same marketplace -> refused with zero destructive calls
+        shared_runner = FakeRunner(
+            listed=[
+                {"id": "token-usage@teds-token-usage", "version": "1.5.1", "scope": "user", "installPath": str(cache_root)},
+                {"id": "other@teds-token-usage", "version": "1.0.0", "scope": "user", "installPath": str(self.base / "other")},
+            ],
+            marketplaces=[{"name": "teds-token-usage", "source": "github", "repo": "tytso/claude-token-usage"}],
+        )
+        with self.assertRaisesRegex(self_update.UpdateError, "shared with other plugin"):
+            self_update._Helper(args_cl, runner=shared_runner)._install_verified_claude(
+                self._make_verified("claude", "1.6.0", seq=42), staged_cl, env=env_cl
+            )
+        self.assertEqual(shared_runner.subcommands(), [])
+
+        # 4. Older Claude release referenced by inventory survives _claude_release_keep_names
+        rel_dir = self.base / "rel-keep"
+        for name in ("5-1.0.5", "10-1.1.0", "42-1.6.0"):
+            (rel_dir / name).mkdir(parents=True)
+        inv = {
+            "ok": True,
+            "entries": [{"id": "token-usage@teds-token-usage", "readFromFolder": str(rel_dir / "5-1.0.5")}],
+        }
+        keep = self_update._claude_release_keep_names(inv, rel_dir, "42-1.6.0")
+        assert keep is not None
+        self_update._Helper._prune_old_claude_releases(rel_dir, keep)
+        self.assertEqual(sorted(p.name for p in rel_dir.iterdir()), ["42-1.6.0", "5-1.0.5"])
+        # Incomplete inventory skips pruning
+        self.assertIsNone(self_update._claude_release_keep_names({"ok": False, "entries": []}, rel_dir, "42-1.6.0"))
+
+        # 5. Stale running agy process (active registered version != running copy) -> refused
+        agy_root = self.base / "stale-agy"
+        agy_root.mkdir()
+        (agy_root / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.5.0"}))
+        staged_agy = self.base / "stale-staged-agy"
+        staged_agy.mkdir()
+        (staged_agy / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.7.0"}))
+        work_agy = self.base / "stale-work-agy"
+        work_agy.mkdir()
+        sp_agy = self.base / "stale-status-agy.json"
+        sp_agy.write_text("{}")
+        args_agy = self_update._parse_helper_args(
+            [
+                "--run-helper", "--host", "agy", "--plugin-root", str(agy_root), "--cli", "/fake/agy",
+                "--repo", "tytso/agy-token-usage", "--work-dir", str(work_agy), "--status-file", str(sp_agy),
+            ]
+        )
+        stale_runner = FakeRunner(listed=[{"name": "token-usage", "version": "1.6.0", "path": str(agy_root)}])
+        with self.assertRaisesRegex(self_update.UpdateError, "does not match running copy"):
+            self_update._Helper(args_agy, runner=stale_runner)._install_verified_agy(
+                self._make_verified("agy", "1.7.0", seq=42),
+                staged_agy,
+                env={"HOME": str(self.home), "TOKEN_USAGE_UPDATE_STATE_DIR": str(self.base / "state-stale-agy")},
+            )
+        self.assertEqual(stale_runner.subcommands(), [])
+
+        # 6. Codex absent cache & wrong marketplaceSource rejected after activation
+        codex_home = self.home / ".codex-chk"
+        env_cx = {
+            "HOME": str(self.home),
+            "CODEX_HOME": str(codex_home),
+            "TOKEN_USAGE_UPDATE_STATE_DIR": str(self.base / "state-cx-chk"),
+        }
+        mp_cx = self_update.local_marketplace_dir("codex", env_cx)
+        assert mp_cx is not None
+        old_cx = codex_home / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.2.0"
+        (old_cx / ".codex-plugin").mkdir(parents=True)
+        (old_cx / ".codex-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.2.0"}))
+        staged_cx = self.base / "staged-cx-chk"
+        (staged_cx / ".codex-plugin").mkdir(parents=True)
+        (staged_cx / ".codex-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.3.0"}))
+        new_cx = codex_home / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.3.0"
+        missing_cache_inv = {
+            "ok": True,
+            "entries": [],
+            "plugin_entries": [
+                {
+                    "pluginId": "token-usage@teds-token-usage",
+                    "version": "1.3.0",
+                    "cachePath": str(new_cx),
+                    "marketplaceSource": {"sourceType": "local", "source": str(mp_cx)},
+                }
+            ],
+            "other_plugins_in_marketplace": [],
+        }
+        new_cx.mkdir(parents=True)
+        ok_wrong_src, reason_wrong_src, _ = self_update._resolve_active_registration(
+            "codex",
+            {
+                **missing_cache_inv,
+                "plugin_entries": [
+                    {
+                        "pluginId": "token-usage@teds-token-usage",
+                        "version": "1.3.0",
+                        "cachePath": str(new_cx),
+                        "marketplaceSource": {"sourceType": "local", "source": str(self.base / "wrong-mp")},
+                    }
+                ],
+            },
+            new_cx,
+            env_cx,
+            expected_version="1.3.0",
+            expected_mp_dir=mp_cx,
+            require_cache_exists=True,
+        )
+        self.assertFalse(ok_wrong_src)
+        self.assertIn("marketplaceSource", reason_wrong_src)
+        shutil.rmtree(new_cx)
+        ok_no_cache, reason_no_cache, _ = self_update._resolve_active_registration(
+            "codex",
+            missing_cache_inv,
+            new_cx,
+            env_cx,
+            expected_version="1.3.0",
+            expected_mp_dir=mp_cx,
+            require_cache_exists=True,
+        )
+        self.assertFalse(ok_no_cache)
+        self.assertIn("does not exist", reason_no_cache)
+
+        # 7. Installed file comparison catches mismatch while allowing __pycache__/.DS_Store/.git
+        cmp_staged = self.base / "cmp-staged"
+        cmp_active = self.base / "cmp-active"
+        (cmp_staged / "scripts").mkdir(parents=True)
+        (cmp_active / "scripts" / "__pycache__").mkdir(parents=True)
+        (cmp_staged / "scripts" / "a.py").write_text("print('ok')\n")
+        (cmp_active / "scripts" / "a.py").write_text("print('ok')\n")
+        (cmp_active / "scripts" / "__pycache__" / "a.cpython-313.pyc").write_bytes(b"pyc")
+        (cmp_active / ".DS_Store").write_bytes(b"ds")
+        (cmp_active / ".git").mkdir()
+        (cmp_active / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        self.assertEqual(self_update._verify_installed_files_match(cmp_staged, cmp_active), (True, ""))
+        (cmp_active / "scripts" / "a.py").write_text("print('tampered')\n")
+        ok_diff, reason_diff = self_update._verify_installed_files_match(cmp_staged, cmp_active)
+        self.assertFalse(ok_diff)
+        self.assertIn("differs", reason_diff)
 
 
 class TestThunkOrgComparison(SelfUpdateTestBase):

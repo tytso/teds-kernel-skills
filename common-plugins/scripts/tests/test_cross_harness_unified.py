@@ -543,7 +543,14 @@ class TestClaudeUninstallScript(unittest.TestCase):
                 (scripts / "token_usage_admin.py").write_text(f"import sys; print('ADMIN', '{version}', *sys.argv[1:])\n")
             bin_dir = root / "bin"
             bin_dir.mkdir()
-            for tool, body in (("claude", 'echo "claude $*"'), ("jq", "echo jq was called; exit 1")):
+            claude_stub = (
+                'if [ "$1 $2 $3" = "plugin list --json" ]; then\n'
+                '    printf "[]\\n"\n'
+                '    exit 0\n'
+                'fi\n'
+                'echo "claude $*"'
+            )
+            for tool, body in (("claude", claude_stub), ("jq", "echo jq was called; exit 1")):
                 (bin_dir / tool).write_text(f"#!/bin/sh\n{body}\n")
                 (bin_dir / tool).chmod(0o755)
             env = {
