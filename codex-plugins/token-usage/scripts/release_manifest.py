@@ -84,6 +84,8 @@ PRODUCTION_THUNK_INSTALL_URL = "https://thunk.org/token-usage/installation.html"
 
 MAX_ENVELOPE_BYTES = 512 * 1024
 MAX_MANIFEST_BYTES = 128 * 1024
+MAX_TRANSITION_RECORD_BYTES = 16 * 1024
+MAX_KEY_TRANSITIONS = 64
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 
 ED25519_PUBLIC_KEY_BYTES = 32
@@ -120,6 +122,19 @@ _HOST_ENTRY_KEYS = frozenset(
         "archive_sha256",
     }
 )
+_TRANSITION_ITEM_KEYS = frozenset({"record_b64", "old_signatures", "new_signatures"})
+_TRANSITION_RECORD_KEYS = frozenset(
+    {
+        "format",
+        "product",
+        "bootstrap_generation",
+        "from_key_epoch",
+        "to_key_epoch",
+        "not_before_release_seq",
+        "new_keys",
+    }
+)
+_TRANSITION_NEW_KEY_KEYS = frozenset({"ed25519_public_key_b64", "ml_dsa_65_public_key_b64"})
 
 
 class ManifestError(ValueError):
@@ -128,6 +143,10 @@ class ManifestError(ValueError):
 
 class ManifestVerificationError(ManifestError):
     """Raised when signature verification fails."""
+
+
+class ManifestConflictError(ManifestError):
+    """Raised when a forked key-transition record conflicts with previously observed history."""
 
 
 @dataclass(frozen=True)
@@ -216,6 +235,7 @@ class VerifiedRelease:
     hosts: Dict[str, HostReleaseEntry]
     host_entry: HostReleaseEntry
     active_keys: TrustedKeys
+    transition_digests: Tuple[Tuple[int, str], ...] = ()
 
 
 def _reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -367,6 +387,186 @@ def _parse_host_entry(host: str, raw_entry: Any) -> HostReleaseEntry:
     )
 
 
+def verify_key_transitions(
+    transitions: List[Any],
+    *,
+    root_keys: TrustedKeys,
+    expected_product: str = PRODUCT_NAME,
+    known_transition_digests: Optional[Dict[int, str]] = None,
+    vendor_dir: Optional[Path] = None,
+) -> Tuple[TrustedKeys, int, Dict[int, str]]:
+    """Verify cumulative numbered key-transition records in sequence.
+
+    Each newly applied transition record is verified under
+    ``TRANSITION_DOMAIN_PREAMBLE`` with both old keys (Ed25519 first, then
+    ML-DSA-65) and both new keys (Ed25519 first, then ML-DSA-65).
+
+    ``seen_epochs`` tracks all epochs present in the envelope to reject
+    duplicates (including skipped historical records), while ``observed``
+    records **only** transition digests authenticated during this run so
+    unverified skipped records are never learned into trust state.
+
+    Returns ``(active_keys, min_release_seq, observed_transition_digests)``.
+    """
+    if not isinstance(transitions, list):
+        raise ManifestError("key_transitions must be a list")
+    if len(transitions) > MAX_KEY_TRANSITIONS:
+        raise ManifestError(f"key_transitions exceeds maximum length {MAX_KEY_TRANSITIONS}")
+
+    active = root_keys
+    min_release_seq = root_keys.min_release_sequence
+    known = dict(known_transition_digests or {})
+    seen_epochs: set = set()
+    observed: Dict[int, str] = {}
+
+    for idx, raw_item in enumerate(transitions):
+        item = _require_dict(
+            raw_item,
+            f"key_transitions[{idx}]",
+            allowed_keys=_TRANSITION_ITEM_KEYS,
+            required_keys=_TRANSITION_ITEM_KEYS,
+        )
+        record_bytes = b64decode_strict(item["record_b64"], f"key_transitions[{idx}].record_b64")
+        if not record_bytes or len(record_bytes) > MAX_TRANSITION_RECORD_BYTES:
+            raise ManifestError(f"key_transitions[{idx}] record size is out of bounds")
+        record_sha256 = hashlib.sha256(record_bytes).hexdigest()
+
+        old_sigs = _require_dict(
+            item["old_signatures"],
+            f"key_transitions[{idx}].old_signatures",
+            allowed_keys=_SIGNATURE_KEYS,
+            required_keys=_SIGNATURE_KEYS,
+        )
+        old_ed = b64decode_strict(
+            old_sigs["ed25519"],
+            f"key_transitions[{idx}].old_signatures.ed25519",
+            expected_len=ED25519_SIGNATURE_BYTES,
+        )
+        old_ml = b64decode_strict(
+            old_sigs["ml-dsa-65"],
+            f"key_transitions[{idx}].old_signatures.ml-dsa-65",
+            expected_len=ML_DSA_65_SIGNATURE_BYTES,
+        )
+
+        new_sigs = _require_dict(
+            item["new_signatures"],
+            f"key_transitions[{idx}].new_signatures",
+            allowed_keys=_SIGNATURE_KEYS,
+            required_keys=_SIGNATURE_KEYS,
+        )
+        new_ed = b64decode_strict(
+            new_sigs["ed25519"],
+            f"key_transitions[{idx}].new_signatures.ed25519",
+            expected_len=ED25519_SIGNATURE_BYTES,
+        )
+        new_ml = b64decode_strict(
+            new_sigs["ml-dsa-65"],
+            f"key_transitions[{idx}].new_signatures.ml-dsa-65",
+            expected_len=ML_DSA_65_SIGNATURE_BYTES,
+        )
+
+        # Peek at from_key_epoch / to_key_epoch only to skip already-applied
+        # historical transitions when starting from a later persisted epoch.
+        preview = _require_dict(
+            strict_json_loads(record_bytes, label=f"key_transitions[{idx}].record"),
+            f"key_transitions[{idx}].record",
+            allowed_keys=_TRANSITION_RECORD_KEYS,
+            required_keys=_TRANSITION_RECORD_KEYS,
+        )
+        to_epoch = _require_int(preview["to_key_epoch"], f"key_transitions[{idx}].to_key_epoch", min_value=2)
+        from_epoch = _require_int(preview["from_key_epoch"], f"key_transitions[{idx}].from_key_epoch", min_value=1)
+
+        if to_epoch in seen_epochs:
+            raise ManifestConflictError(f"Duplicate key transition record for epoch {to_epoch}")
+        seen_epochs.add(to_epoch)
+
+        if to_epoch in known and not hmac.compare_digest(known[to_epoch], record_sha256):
+            raise ManifestConflictError(
+                f"Forked key transition record for epoch {to_epoch}; halting updates"
+            )
+
+        if to_epoch <= active.key_epoch:
+            # Already superseded by a newer trusted epoch in this generation;
+            # validate contiguous numbering and known-digest match, but never
+            # persist unverified skipped digests into observed.
+            if from_epoch + 1 != to_epoch:
+                raise ManifestError(f"Non-contiguous key transition {from_epoch} -> {to_epoch}")
+            continue
+
+        if from_epoch != active.key_epoch or to_epoch != active.key_epoch + 1:
+            raise ManifestError(
+                f"Key transition gap or mismatch: expected {active.key_epoch} -> {active.key_epoch + 1}, "
+                f"got {from_epoch} -> {to_epoch}"
+            )
+
+        # Verify old_signatures first (Ed25519 then ML-DSA-65) under the
+        # transition domain preamble before trusting anything in the record.
+        verify_dual_signature(
+            domain_preamble=TRANSITION_DOMAIN_PREAMBLE,
+            payload_bytes=record_bytes,
+            ed25519_sig=old_ed,
+            ml_dsa_65_sig=old_ml,
+            keys=active,
+            vendor_dir=vendor_dir,
+        )
+
+        if preview["format"] != TRANSITION_FORMAT:
+            raise ManifestError("Unrecognized key transition format")
+        if preview["product"] != expected_product:
+            raise ManifestError("Key transition product mismatch")
+        boot_gen = _require_int(preview["bootstrap_generation"], f"key_transitions[{idx}].bootstrap_generation", min_value=1)
+        if boot_gen != active.bootstrap_generation:
+            raise ManifestError(
+                f"Key transition bootstrap_generation {boot_gen} != pinned {active.bootstrap_generation}"
+            )
+        not_before = _require_int(preview["not_before_release_seq"], f"key_transitions[{idx}].not_before_release_seq", min_value=1)
+        if not_before < min_release_seq:
+            raise ManifestError(
+                f"Key transition not_before_release_seq {not_before} < previous floor {min_release_seq}"
+            )
+
+        raw_new = _require_dict(
+            preview["new_keys"],
+            f"key_transitions[{idx}].new_keys",
+            allowed_keys=_TRANSITION_NEW_KEY_KEYS,
+            required_keys=_TRANSITION_NEW_KEY_KEYS,
+        )
+        new_ed_pub = b64decode_strict(
+            raw_new["ed25519_public_key_b64"],
+            f"key_transitions[{idx}].new_keys.ed25519_public_key_b64",
+            expected_len=ED25519_PUBLIC_KEY_BYTES,
+        )
+        new_ml_pub = b64decode_strict(
+            raw_new["ml_dsa_65_public_key_b64"],
+            f"key_transitions[{idx}].new_keys.ml_dsa_65_public_key_b64",
+            expected_len=ML_DSA_65_PUBLIC_KEY_BYTES,
+        )
+        next_floor = max(min_release_seq, not_before)
+        candidate = TrustedKeys(
+            bootstrap_generation=boot_gen,
+            key_epoch=to_epoch,
+            ed25519_public_key=new_ed_pub,
+            ml_dsa_65_public_key=new_ml_pub,
+            min_release_sequence=next_floor,
+        )
+
+        # Verify new_signatures (proof of possession by both new keys).
+        verify_dual_signature(
+            domain_preamble=TRANSITION_DOMAIN_PREAMBLE,
+            payload_bytes=record_bytes,
+            ed25519_sig=new_ed,
+            ml_dsa_65_sig=new_ml,
+            keys=candidate,
+            vendor_dir=vendor_dir,
+        )
+
+        active = candidate
+        min_release_seq = next_floor
+        observed[to_epoch] = record_sha256
+
+    return active, min_release_seq, observed
+
+
 def verify_release_envelope(
     raw_envelope: bytes,
     *,
@@ -374,6 +574,7 @@ def verify_release_envelope(
     trusted_keys: TrustedKeys,
     expected_product: str = PRODUCT_NAME,
     expected_channel: str = DEFAULT_CHANNEL,
+    known_transition_digests: Optional[Dict[int, str]] = None,
     vendor_dir: Optional[Path] = None,
 ) -> VerifiedRelease:
     """Verify a bounded token-usage-release.json envelope and return a candidate.
@@ -401,6 +602,14 @@ def verify_release_envelope(
     if not isinstance(transitions, list):
         raise ManifestError("key_transitions must be a list")
 
+    active_keys, min_release_seq, observed_transitions = verify_key_transitions(
+        transitions,
+        root_keys=trusted_keys,
+        expected_product=expected_product,
+        known_transition_digests=known_transition_digests,
+        vendor_dir=vendor_dir,
+    )
+
     manifest_bytes = b64decode_strict(envelope["manifest_b64"], "manifest_b64")
     if not manifest_bytes or len(manifest_bytes) > MAX_MANIFEST_BYTES:
         raise ManifestError(f"Decoded manifest size {len(manifest_bytes)} is out of bounds")
@@ -421,7 +630,7 @@ def verify_release_envelope(
         payload_bytes=manifest_bytes,
         ed25519_sig=ed_sig,
         ml_dsa_65_sig=ml_sig,
-        keys=trusted_keys,
+        keys=active_keys,
         vendor_dir=vendor_dir,
     )
 
@@ -439,18 +648,19 @@ def verify_release_envelope(
         raise ManifestError(f"Manifest channel {manifest['channel']!r} != {expected_channel!r}")
 
     boot_gen = _require_int(manifest["bootstrap_generation"], "bootstrap_generation", min_value=1)
-    if boot_gen != trusted_keys.bootstrap_generation:
+    if boot_gen != active_keys.bootstrap_generation:
         raise ManifestError(
-            f"Manifest bootstrap_generation {boot_gen} != pinned {trusted_keys.bootstrap_generation}"
+            f"Manifest bootstrap_generation {boot_gen} != pinned {active_keys.bootstrap_generation}"
         )
     key_epoch = _require_int(manifest["key_epoch"], "key_epoch", min_value=1)
-    if key_epoch != trusted_keys.key_epoch:
-        raise ManifestError(f"Manifest key_epoch {key_epoch} != active {trusted_keys.key_epoch}")
+    if key_epoch != active_keys.key_epoch:
+        raise ManifestError(f"Manifest key_epoch {key_epoch} != active {active_keys.key_epoch}")
 
     release_seq = _require_int(manifest["release_sequence"], "release_sequence", min_value=1)
-    if release_seq < trusted_keys.min_release_sequence:
+    effective_floor = max(trusted_keys.min_release_sequence, min_release_seq)
+    if release_seq < effective_floor:
         raise ManifestError(
-            f"Manifest release_sequence {release_seq} < minimum {trusted_keys.min_release_sequence}"
+            f"Manifest release_sequence {release_seq} < minimum {effective_floor}"
         )
     source_commit = _require_str(manifest["source_commit"], "source_commit")
     if not _HEX40_RE.fullmatch(source_commit):
@@ -490,5 +700,6 @@ def verify_release_envelope(
         manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
         hosts=parsed_hosts,
         host_entry=parsed_hosts[host],
-        active_keys=trusted_keys,
+        active_keys=active_keys,
+        transition_digests=tuple(sorted(observed_transitions.items())),
     )

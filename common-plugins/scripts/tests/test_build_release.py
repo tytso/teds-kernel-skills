@@ -415,6 +415,66 @@ class TestBuildReleaseOffline(unittest.TestCase):
                 )
             self.assertFalse(out_conflict.exists())
 
+    def test_create_key_transition_requires_old_private_keys(self) -> None:
+        repo = self.base / "repo-trans"
+        _make_git_fixture(repo, {"agy": "1.7.0", "claude": "1.7.0", "codex": "1.7.0"})
+        present = self.base / "present.pem"
+        present.write_text("dummy")
+        with self.assertRaisesRegex(build_release.ReleaseBuildError, "thunk.org"):
+            build_release.create_key_transition(
+                repo=repo,
+                bootstrap_generation=1,
+                from_key_epoch=1,
+                to_key_epoch=2,
+                not_before_release_seq=45,
+                old_ed25519_key=self.base / "missing-old-ed.pem",
+                old_ml_dsa_65_key=present,
+                new_ed25519_key=present,
+                new_ml_dsa_65_key=present,
+            )
+
+    def test_build_release_enforces_envelope_capacity_and_epoch_chain(self) -> None:
+        repo = self.base / "repo-cap"
+        commit = _make_git_fixture(repo, {"agy": "1.7.0", "claude": "1.7.0", "codex": "1.7.0"})
+        key1 = self.base / "ed.pem"
+        key2 = self.base / "ml.pem"
+        key1.write_text("dummy")
+        key2.write_text("dummy")
+        # Claiming key_epoch=2 with empty key_transitions fails closed
+        with self.assertRaisesRegex(build_release.ReleaseBuildError, "empty key_transitions"):
+            build_release.build_and_sign_release(
+                repo=repo,
+                commit=commit,
+                release_sequence=1,
+                key_epoch=2,
+                output_dir=self.base / "out-ep",
+                ed25519_key=key1,
+                ml_dsa_65_key=key2,
+                openssl_bin="/fake/openssl",
+                trusted_keys=_test_fixture_keys(),
+            )
+        # Oversized serialized envelope fails closed before ledger/finalization
+        ledger = self.base / "cap-ledger.json"
+        out_cap = self.base / "out-cap"
+        with (
+            mock.patch.object(build_release, "_openssl_sign", side_effect=_make_fake_signer(b"\x01" * 64, b"\x02" * 3309)),
+            mock.patch.object(rm, "MAX_ENVELOPE_BYTES", 128),
+        ):
+            with self.assertRaisesRegex(build_release.ReleaseBuildError, "MAX_ENVELOPE_BYTES"):
+                build_release.build_and_sign_release(
+                    repo=repo,
+                    commit=commit,
+                    release_sequence=1,
+                    output_dir=out_cap,
+                    ed25519_key=key1,
+                    ml_dsa_65_key=key2,
+                    openssl_bin="/fake/openssl",
+                    trusted_keys=_test_fixture_keys(),
+                    sequence_ledger=ledger,
+                )
+        self.assertFalse(out_cap.exists())
+        self.assertFalse(ledger.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

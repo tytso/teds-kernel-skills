@@ -462,6 +462,131 @@ def _load_release_manifest_module(repo: Path) -> Any:
     return release_manifest
 
 
+def create_key_transition(
+    *,
+    repo: Path,
+    bootstrap_generation: int,
+    from_key_epoch: int,
+    to_key_epoch: int,
+    not_before_release_seq: int,
+    old_ed25519_key: Path,
+    old_ml_dsa_65_key: Path,
+    new_ed25519_key: Path,
+    new_ml_dsa_65_key: Path,
+    transitions_file: Optional[Path] = None,
+    openssl_bin: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    verifier_repo: Optional[Path] = None,
+    root_keys: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Create and dual-sign a planned epoch key-transition record.
+
+    Requires both old private keys and both new private keys (all outside the
+    Git checkout). If an old private key is lost, do not fabricate a transition;
+    publish a higher ``bootstrap_generation`` via ``thunk.org`` manual recovery.
+
+    When appending to an existing ``transitions_file``, verifies the full
+    cumulative chain starting from epoch 1 (continuity, generation, activation
+    floors, and envelope capacity) before writing atomically.
+    """
+    repo = Path(repo).resolve()
+    for label, kp in (
+        ("old Ed25519 key", old_ed25519_key),
+        ("old ML-DSA-65 key", old_ml_dsa_65_key),
+        ("new Ed25519 key", new_ed25519_key),
+        ("new ML-DSA-65 key", new_ml_dsa_65_key),
+    ):
+        ensure_outside_checkout(repo, Path(kp).resolve(), label)
+        if not Path(kp).is_file():
+            raise ReleaseBuildError(
+                f"Missing {label}: {kp}. Planned rotation requires all old and new private keys; "
+                "if an old key is unrecoverable, publish a higher bootstrap_generation via thunk.org recovery."
+            )
+    if to_key_epoch != from_key_epoch + 1 or from_key_epoch < 1:
+        raise ReleaseBuildError(f"Invalid key epoch transition {from_key_epoch} -> {to_key_epoch}")
+    if isinstance(not_before_release_seq, bool) or not isinstance(not_before_release_seq, int) or not_before_release_seq < 1:
+        raise ReleaseBuildError("not_before_release_seq must be a positive integer")
+
+    openssl = openssl_bin or resolve_openssl(env=env)
+    rm = _load_release_manifest_module(verifier_repo or Path(__file__).resolve().parents[2])
+
+    old_ed_pub = _extract_raw_public_key(openssl, Path(old_ed25519_key), rm.ED25519_PUBLIC_KEY_BYTES)
+    old_ml_pub = _extract_raw_public_key(openssl, Path(old_ml_dsa_65_key), rm.ML_DSA_65_PUBLIC_KEY_BYTES)
+    new_ed_pub = _extract_raw_public_key(openssl, Path(new_ed25519_key), rm.ED25519_PUBLIC_KEY_BYTES)
+    new_ml_pub = _extract_raw_public_key(openssl, Path(new_ml_dsa_65_key), rm.ML_DSA_65_PUBLIC_KEY_BYTES)
+
+    record = {
+        "format": rm.TRANSITION_FORMAT,
+        "product": rm.PRODUCT_NAME,
+        "bootstrap_generation": bootstrap_generation,
+        "from_key_epoch": from_key_epoch,
+        "to_key_epoch": to_key_epoch,
+        "not_before_release_seq": not_before_release_seq,
+        "new_keys": {
+            "ed25519_public_key_b64": base64.b64encode(new_ed_pub).decode("ascii"),
+            "ml_dsa_65_public_key_b64": base64.b64encode(new_ml_pub).decode("ascii"),
+        },
+    }
+    record_bytes = (json.dumps(record, indent=2) + "\n").encode("utf-8")
+    signing_input = rm.TRANSITION_DOMAIN_PREAMBLE + record_bytes
+
+    with tempfile.TemporaryDirectory(prefix="token-usage-transition-") as td:
+        work = Path(td)
+        old_ed_sig = _openssl_sign(openssl, Path(old_ed25519_key), signing_input, work, "old_ed")
+        old_ml_sig = _openssl_sign(openssl, Path(old_ml_dsa_65_key), signing_input, work, "old_ml")
+        new_ed_sig = _openssl_sign(openssl, Path(new_ed25519_key), signing_input, work, "new_ed")
+        new_ml_sig = _openssl_sign(openssl, Path(new_ml_dsa_65_key), signing_input, work, "new_ml")
+
+    item = {
+        "record_b64": base64.b64encode(record_bytes).decode("ascii"),
+        "old_signatures": {
+            "ed25519": base64.b64encode(old_ed_sig).decode("ascii"),
+            "ml-dsa-65": base64.b64encode(old_ml_sig).decode("ascii"),
+        },
+        "new_signatures": {
+            "ed25519": base64.b64encode(new_ed_sig).decode("ascii"),
+            "ml-dsa-65": base64.b64encode(new_ml_sig).decode("ascii"),
+        },
+    }
+
+    old_trusted = rm.TrustedKeys(bootstrap_generation, from_key_epoch, old_ed_pub, old_ml_pub)
+    active, _min_seq, _digests = rm.verify_key_transitions([item], root_keys=old_trusted)
+    if active.key_epoch != to_key_epoch or active.ed25519_public_key != new_ed_pub or active.ml_dsa_65_public_key != new_ml_pub:
+        raise ReleaseBuildError("Round-trip key transition verification produced unexpected active keys")
+
+    if transitions_file is not None:
+        tpath = Path(transitions_file).resolve()
+        ensure_outside_checkout(repo, tpath, "transitions file")
+        existing: List[Dict[str, Any]] = []
+        if tpath.is_file():
+            existing = json.loads(tpath.read_text(encoding="utf-8"))
+            if not isinstance(existing, list):
+                raise ReleaseBuildError(f"Transitions file {tpath} must contain a JSON array")
+        combined = [*existing, item]
+        if root_keys is not None:
+            full_active, _full_floor, _full_digs = rm.verify_key_transitions(
+                combined, root_keys=root_keys, expected_product=rm.PRODUCT_NAME
+            )
+            if full_active.key_epoch != to_key_epoch:
+                raise ReleaseBuildError("Cumulative transition chain did not reach target key_epoch")
+        elif existing:
+            raise ReleaseBuildError(
+                "root_keys (epoch 1) is required to verify the cumulative transition chain when appending"
+            )
+        serialized = (json.dumps(combined, indent=2) + "\n").encode("utf-8")
+        # Leave headroom for manifest_b64 + signatures inside MAX_ENVELOPE_BYTES (512 KiB).
+        if len(serialized) > rm.MAX_ENVELOPE_BYTES - 16 * 1024:
+            raise ReleaseBuildError(
+                f"Cumulative key transitions ({len(serialized)} bytes) approach the 512 KiB envelope limit"
+            )
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        tmp = tpath.with_name(f".{tpath.name}.{os.getpid()}.tmp")
+        tmp.write_bytes(serialized)
+        os.replace(tmp, tpath)
+
+    return item
+
+
 def build_and_sign_release(
     *,
     repo: Path,
@@ -519,6 +644,25 @@ def build_and_sign_release(
         )
 
     transitions = list(key_transitions or [])
+    if transitions:
+        chain_active, chain_floor, _chain_digests = rm.verify_key_transitions(
+            transitions,
+            root_keys=starting_keys,
+            expected_product=rm.PRODUCT_NAME,
+        )
+        if chain_active.key_epoch != key_epoch:
+            raise ReleaseBuildError(
+                f"Cumulative transition chain reaches epoch {chain_active.key_epoch}, "
+                f"expected key_epoch {key_epoch}"
+            )
+        if release_sequence < max(starting_keys.min_release_sequence, chain_floor):
+            raise ReleaseBuildError(
+                f"release_sequence {release_sequence} < transition floor {max(starting_keys.min_release_sequence, chain_floor)}"
+            )
+    elif key_epoch != starting_keys.key_epoch:
+        raise ReleaseBuildError(
+            f"key_epoch {key_epoch} != starting pin epoch {starting_keys.key_epoch} with empty key_transitions"
+        )
     record_bytes_list: List[bytes] = []
     for item in transitions:
         if not isinstance(item, dict) or "record_b64" not in item:
@@ -631,6 +775,11 @@ def build_and_sign_release(
                 "key_transitions": transitions,
             }
             envelope_bytes = (json.dumps(envelope, indent=2) + "\n").encode("utf-8")
+            if len(envelope_bytes) > rm.MAX_ENVELOPE_BYTES:
+                raise ReleaseBuildError(
+                    f"Serialized release envelope ({len(envelope_bytes)} bytes) exceeds "
+                    f"MAX_ENVELOPE_BYTES ({rm.MAX_ENVELOPE_BYTES})"
+                )
             (publish_stage / "token-usage-release.json").write_bytes(envelope_bytes)
 
             # Round-trip verify all three outputs against the independently approved
@@ -702,9 +851,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--channel", default="stable")
     p.add_argument("--output-dir", required=True, help="Output directory (must be outside the Git checkout)")
     p.add_argument("--sequence-ledger", help="Durable sequence ledger JSON path (must be outside checkout)")
+    p.add_argument("--transitions-file", default="", help="Optional JSON file of cumulative key transitions")
     p.add_argument("--ed25519-key", required=True, help="Path to Ed25519 private key PEM (outside checkout)")
     p.add_argument("--ml-dsa-65-key", required=True, help="Path to ML-DSA-65 private key PEM (outside checkout)")
     args = p.parse_args(list(argv) if argv is not None else None)
+    transitions = json.loads(Path(args.transitions_file).read_text(encoding="utf-8")) if args.transitions_file else None
     summary = build_and_sign_release(
         repo=Path(args.repo),
         commit=args.commit,
@@ -715,6 +866,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         bootstrap_generation=args.bootstrap_generation,
         key_epoch=args.key_epoch,
         channel=args.channel,
+        key_transitions=transitions,
         sequence_ledger=Path(args.sequence_ledger) if args.sequence_ledger else None,
     )
     print(json.dumps(summary, indent=2))

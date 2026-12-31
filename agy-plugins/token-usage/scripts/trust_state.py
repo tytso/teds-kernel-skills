@@ -378,6 +378,139 @@ def _load_self_update() -> Any:
     return mod
 
 
+def _decode_persisted_pubkey(b64_val: str, label: str, expected_len: int) -> bytes:
+    """Strictly decode a persisted Base64 public key, wrapping errors as TrustStateError."""
+    if not isinstance(b64_val, str) or not b64_val or not b64_val.isascii() or any(ch.isspace() for ch in b64_val):
+        raise TrustStateError(f"Corrupt persisted {label}")
+    try:
+        raw = base64.b64decode(b64_val.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise TrustStateError(f"Corrupt persisted {label}: {exc}") from None
+    if base64.b64encode(raw).decode("ascii") != b64_val or len(raw) != expected_len:
+        raise TrustStateError(f"Corrupt persisted {label} length or encoding")
+    return raw
+
+
+def resolve_starting_keys(baked_root_keys: Any, trust_record: Optional[TrustRecord]) -> Tuple[Any, Dict[int, str]]:
+    """Resolve active TrustedKeys and known transition digests from baked keys + persisted trust.
+
+    * First install (no trust_record): start from baked_root_keys.
+    * Higher baked bootstrap_generation (manual thunk.org recovery): supersede
+      the old key epoch and transition chain while retaining the strongest
+      sequence floor (never resetting highest_release_sequence).
+    * Lower baked bootstrap_generation: reject downgrade.
+    * Same bootstrap_generation with a higher persisted current_key_epoch:
+      use persisted active keys so retired epochs can never resume authority.
+    """
+    if trust_record is None:
+        return baked_root_keys, {}
+    if baked_root_keys.bootstrap_generation < trust_record.bootstrap_generation:
+        raise TrustRollbackError(
+            f"Refusing downgrade to older bootstrap_generation "
+            f"({baked_root_keys.bootstrap_generation} < {trust_record.bootstrap_generation})"
+        )
+    saved_floor = max(
+        getattr(baked_root_keys, "min_release_sequence", 1),
+        trust_record.highest_release_sequence,
+        1,
+    )
+    if baked_root_keys.bootstrap_generation > trust_record.bootstrap_generation:
+        recov = type(baked_root_keys)(
+            bootstrap_generation=baked_root_keys.bootstrap_generation,
+            key_epoch=baked_root_keys.key_epoch,
+            ed25519_public_key=baked_root_keys.ed25519_public_key,
+            ml_dsa_65_public_key=baked_root_keys.ml_dsa_65_public_key,
+            min_release_sequence=saved_floor,
+        )
+        return recov, {}
+    known_digests = dict(trust_record.transition_digests)
+    if trust_record.current_key_epoch > baked_root_keys.key_epoch:
+        if not trust_record.active_ed25519_public_key_b64 or not trust_record.active_ml_dsa_65_public_key_b64:
+            raise TrustStateError("Persisted trust state is missing active public keys for advanced key_epoch")
+        ed_pub = _decode_persisted_pubkey(
+            trust_record.active_ed25519_public_key_b64, "Ed25519 public key", 32
+        )
+        ml_pub = _decode_persisted_pubkey(
+            trust_record.active_ml_dsa_65_public_key_b64, "ML-DSA-65 public key", 1952
+        )
+        try:
+            active = type(baked_root_keys)(
+                bootstrap_generation=trust_record.bootstrap_generation,
+                key_epoch=trust_record.current_key_epoch,
+                ed25519_public_key=ed_pub,
+                ml_dsa_65_public_key=ml_pub,
+                min_release_sequence=saved_floor,
+            )
+        except ValueError as exc:
+            raise TrustStateError(f"Corrupt persisted active keys: {exc}") from None
+        return active, known_digests
+    carried = type(baked_root_keys)(
+        bootstrap_generation=baked_root_keys.bootstrap_generation,
+        key_epoch=baked_root_keys.key_epoch,
+        ed25519_public_key=baked_root_keys.ed25519_public_key,
+        ml_dsa_65_public_key=baked_root_keys.ml_dsa_65_public_key,
+        min_release_sequence=saved_floor,
+    )
+    return carried, known_digests
+
+
+def enroll_bootstrap_generation(
+    trust_path: Path,
+    baked_root_keys: Any,
+    *,
+    host: str,
+    channel: str = "stable",
+    lock_timeout: float = 1.5,
+) -> bool:
+    """Atomically enroll a higher baked bootstrap_generation offline.
+
+    Retains ``highest_release_sequence`` and ``manifest_sha256``, retires the
+    previous generation's transition chain, and permanently prevents older
+    packages from resuming authority. Returns True if trust state was updated.
+    """
+    su = _load_self_update()
+    key = _scope_key(host, channel)
+    if not _validate_parent_dir(trust_path.parent, allow_missing=True):
+        return False
+    with su._start_lock(trust_path.parent, timeout=lock_timeout):
+        raw = _read_hardened_file(trust_path)
+        if raw is None:
+            return False
+        entries = _parse_store(raw)
+        if key not in entries:
+            return False
+        existing = _entry_to_record(key, entries[key])
+        if baked_root_keys.bootstrap_generation < existing.bootstrap_generation:
+            raise TrustRollbackError(
+                f"Refusing downgrade to older bootstrap_generation "
+                f"({baked_root_keys.bootstrap_generation} < {existing.bootstrap_generation})"
+            )
+        if baked_root_keys.bootstrap_generation == existing.bootstrap_generation:
+            return False
+        rec = TrustRecord(
+            host=host,
+            channel=channel,
+            bootstrap_generation=baked_root_keys.bootstrap_generation,
+            current_key_epoch=baked_root_keys.key_epoch,
+            highest_release_sequence=existing.highest_release_sequence,
+            manifest_sha256=existing.manifest_sha256,
+            last_observed_host_version=existing.last_observed_host_version,
+            active_ed25519_public_key_b64=base64.b64encode(
+                baked_root_keys.ed25519_public_key
+            ).decode("ascii"),
+            active_ml_dsa_65_public_key_b64=base64.b64encode(
+                baked_root_keys.ml_dsa_65_public_key
+            ).decode("ascii"),
+            transition_digests=(),
+        )
+        entries[key] = _record_to_entry(rec)
+        payload = (
+            json.dumps({"format": TRUST_STATE_FORMAT, "entries": entries}, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        _write_hardened_atomic(trust_path, payload)
+        return True
+
+
 def observe_verified_release_locked(
     trust_path: Path,
     verified_release: Any,
@@ -433,6 +566,9 @@ def observe_verified_release_locked(
                 f"Conflicting manifest digest for release sequence {new_seq}"
             )
 
+    if transition_digests is None:
+        raw_td = getattr(verified_release, "transition_digests", ())
+        transition_digests = dict(raw_td) if raw_td else None
     if transition_digests:
         for ep, dig in transition_digests.items():
             prev = merged_td.get(ep)
