@@ -141,6 +141,31 @@ are written to `~/.gemini/config/token-usage-update/update.log`.
 After updating, restart Antigravity (or restart `token-usage_token-usage-mcp`
 under **MCP Servers** settings) so the new version is loaded.
 
+### Migration & Manual Key Recovery
+
+- **Upgrading from an older unsigned version (`< 1.7.0`):** Older versions do
+  not contain the Ed25519 + ML-DSA-65 verifiers or pinned public keys, so an
+  unsigned update cannot establish cryptographic trust. Starting with `1.7.0`,
+  all three plugin variants share unified version numbers and `v{version}`
+  release tags. Inspect any existing install (`agy plugin list --json`) before
+  performing a fresh reviewed `.zip` install (or quick install) using the steps
+  above; your preferences (`~/.gemini/config/token-usage/`) and unified rollups
+  are preserved. Restart `token-usage_token-usage-mcp` (or Antigravity) afterward.
+- **Manual recovery after unrecoverable signing-key loss:** If a signing key is
+  lost and backups cannot restore it, automatic self-updates stop rather than
+  falling back to a single signature or accepting an unchained mirror key.
+  Download the replacement archive and verify its SHA-256 directly from
+  [https://thunk.org/token-usage/installation.html](https://thunk.org/token-usage/installation.html),
+  uninstall the old copy (`agy plugin uninstall token-usage`), install the
+  verified local directory (`agy plugin install "FULL_PATH"`), and restart
+  Antigravity. The recovered package carries a higher `bootstrap_generation`,
+  offline-enrolling the replacement keys on startup while preserving
+  preferences, unified rollups, and the monotonic `highest_release_sequence`
+  floor (older `bootstrap_generation` packages are permanently rejected and
+  cannot resume authority). If the website is unreachable or the checksum fails,
+  stop and keep your current installation working—never downgrade or bypass
+  verification.
+
 ### Uninstalling
 
 Before uninstalling, run `prepare-uninstall` so your previous `agy` status line

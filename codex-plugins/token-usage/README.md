@@ -140,6 +140,39 @@ Codex's cache without performing a second remote download. Output is written to
 
 Then start a new Codex session so the new version is loaded.
 
+### Migration & Manual Key Recovery
+
+- **Upgrading from an older unsigned version (`< 1.7.0`):** Older versions do
+  not contain the Ed25519 + ML-DSA-65 verifiers or pinned public keys, so an
+  unsigned update cannot establish cryptographic trust. Starting with `1.7.0`,
+  all three plugin variants share unified version numbers and `v{version}`
+  release tags. Inspect existing registrations
+  (`codex plugin marketplace list --json`) before replacing `teds-token-usage`
+  deliberately using the reviewed local `.zip` steps above (or quick install);
+  your profile data (`~/.codex/plugins/data/token-usage/`, including
+  preferences and `history_index.sqlite3`) and unified rollups are preserved.
+  When the first verified self-update runs, it automatically transitions
+  `teds-token-usage` from the remote GitHub marketplace to a private
+  per-profile local marketplace. Start a new Codex session afterward.
+- **Manual recovery after unrecoverable signing-key loss:** If a signing key is
+  lost and backups cannot restore it, automatic self-updates stop rather than
+  falling back to a single signature or accepting an unchained mirror key.
+  Download the replacement archive and verify its SHA-256 directly from
+  [https://thunk.org/token-usage/installation.html](https://thunk.org/token-usage/installation.html),
+  inspect the current registration (`codex plugin marketplace list --json`),
+  deliberately remove the old marketplace
+  (`codex plugin marketplace remove teds-token-usage`), add your verified local
+  directory (`codex plugin marketplace add "FULL_PATH"`), verify it with
+  `codex plugin marketplace list --json`, reinstall
+  (`codex plugin add token-usage@teds-token-usage`), and start a new Codex
+  session. The recovered package carries a higher `bootstrap_generation`,
+  offline-enrolling the replacement keys on startup while preserving
+  preferences, history, unified rollups, and the monotonic
+  `highest_release_sequence` floor (older `bootstrap_generation` packages are
+  permanently rejected and cannot resume authority). If the website is
+  unreachable or the checksum fails, stop and keep your current installation
+  working—never downgrade or bypass verification.
+
 ### Uninstalling
 
 Before uninstalling, run `prepare-uninstall` so your previous status line

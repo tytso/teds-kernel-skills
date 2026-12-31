@@ -426,6 +426,77 @@ class TestTrustStatePersistence(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(entered), 4)
 
+    def test_migration_and_bootstrap_generation_recovery_preserves_data_and_monotonicity(self) -> None:
+        # Simulate migrating from an unsigned installation (< 1.7.0): preferences,
+        # >30-day history, and rollup files already exist, while release-trust.json does not.
+        data_dir = self.base / "plugin-data"
+        data_dir.mkdir(parents=True)
+        prefs = data_dir / "preferences.json"
+        hist = data_dir / "history_index.sqlite3"
+        rollup = self.base / "rollups" / "profile.sqlite3"
+        rollup.parent.mkdir(parents=True)
+        prefs.write_text('{"statusline": true}', encoding="utf-8")
+        hist.write_text("older-than-30-days-history", encoding="utf-8")
+        rollup.write_text("unified-rollup-data", encoding="utf-8")
+
+        self.assertIsNone(ts.read_trust_record(self.trust_path, host="claude"))
+
+        # 1. First verified release under bootstrap_generation=1 (seq 42, version 1.7.0)
+        gen1_keys = rm.TrustedKeys(1, 1, b"\x11" * 32, b"\x22" * 1952)
+        rel_g1 = _make_release(host="claude", seq=42, version="1.7.0", boot_gen=1, key_epoch=1)
+        ts.observe_verified_release(self.trust_path, rel_g1, installed_version="1.6.1")
+
+        # 2. Manual recovery: offline enrollment to bootstrap_generation=2 with replacement keys
+        gen2_keys = rm.TrustedKeys(2, 1, b"\x33" * 32, b"\x44" * 1952)
+        self.assertTrue(ts.enroll_bootstrap_generation(self.trust_path, gen2_keys, host="claude"))
+        # Re-enrolling the same generation is a no-op
+        self.assertFalse(ts.enroll_bootstrap_generation(self.trust_path, gen2_keys, host="claude"))
+
+        rec_enrolled = ts.read_trust_record(self.trust_path, host="claude")
+        assert rec_enrolled is not None
+        self.assertEqual(rec_enrolled.bootstrap_generation, 2)
+        self.assertEqual(rec_enrolled.current_key_epoch, 1)
+        self.assertEqual(rec_enrolled.highest_release_sequence, 42)
+        self.assertEqual(rec_enrolled.transition_digests, ())
+
+        resolved, td = ts.resolve_starting_keys(gen2_keys, rec_enrolled)
+        self.assertEqual(resolved.bootstrap_generation, 2)
+        self.assertEqual(td, {})
+
+        # 3. Restarting with an older generation-1 package cannot resume authority
+        with self.assertRaises(ts.TrustRollbackError):
+            ts.enroll_bootstrap_generation(self.trust_path, gen1_keys, host="claude")
+        with self.assertRaises(ts.TrustRollbackError):
+            ts.resolve_starting_keys(gen1_keys, rec_enrolled)
+        rel_g1_retry = _make_release(host="claude", seq=43, version="1.7.1", boot_gen=1, key_epoch=1, salt="old-gen")
+        with self.assertRaises(ts.TrustRollbackError):
+            ts.observe_verified_release(self.trust_path, rel_g1_retry, installed_version="1.7.0")
+
+        # 4. Monotonic highest_release_sequence (42) still rejects seq 41 and digest conflict at seq 42
+        rel_g2_old = _make_release(host="claude", seq=41, version="1.7.1", boot_gen=2, key_epoch=1)
+        with self.assertRaises(ts.TrustRollbackError):
+            ts.observe_verified_release(self.trust_path, rel_g2_old, installed_version="1.7.0")
+        rel_g2_conflict = _make_release(host="claude", seq=42, version="1.7.0", boot_gen=2, key_epoch=1, salt="fork")
+        with self.assertRaises((ts.TrustRollbackError, ts.TrustConflictError)):
+            ts.observe_verified_release(self.trust_path, rel_g2_conflict, installed_version="1.7.0")
+
+        # 5. Signed gen-2 upgrade (seq 43, version 1.7.1) succeeds
+        rel_g2_new = _make_release(host="claude", seq=43, version="1.7.1", boot_gen=2, key_epoch=1, salt="g2-new")
+        out = ts.observe_verified_release(self.trust_path, rel_g2_new, installed_version="1.7.0")
+        self.assertTrue(out.advanced)
+        self.assertEqual(out.record.bootstrap_generation, 2)
+        self.assertEqual(out.record.highest_release_sequence, 43)
+
+        # 6. Downgrade back to bootstrap_generation=1 remains permanently rejected
+        rec2 = ts.read_trust_record(self.trust_path, host="claude")
+        with self.assertRaises(ts.TrustRollbackError):
+            ts.resolve_starting_keys(gen1_keys, rec2)
+
+        # Preferences, >30-day history_index.sqlite3, and unified rollups remain intact
+        self.assertEqual(prefs.read_text(), '{"statusline": true}')
+        self.assertEqual(hist.read_text(), "older-than-30-days-history")
+        self.assertEqual(rollup.read_text(), "unified-rollup-data")
+
 
 if __name__ == "__main__":
     unittest.main()

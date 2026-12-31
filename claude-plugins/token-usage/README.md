@@ -175,6 +175,40 @@ is written to
 Then restart Claude Code (or start a new Code session in the desktop app) so
 the new version is loaded.
 
+### Migration & Manual Key Recovery
+
+- **Upgrading from an older unsigned version (`< 1.7.0`):** Older versions do
+  not contain the Ed25519 + ML-DSA-65 verifiers or pinned public keys, so an
+  unsigned update cannot establish cryptographic trust. Starting with `1.7.0`,
+  all three plugin variants share unified version numbers and `v{version}`
+  release tags. Inspect existing registrations
+  (`claude plugin marketplace list --json`) before replacing
+  `teds-token-usage` deliberately using the reviewed local `.zip` steps above
+  (or quick install). If you uninstall the old plugin manually first, **always
+  pass `--keep-data`**
+  (`claude plugin uninstall --keep-data token-usage@teds-token-usage`) so
+  `CLAUDE_PLUGIN_DATA` (preferences and >30-day `history_index.sqlite3`
+  records) and unified rollups survive. When the first verified self-update
+  runs, it automatically transitions `teds-token-usage` from the remote GitHub
+  marketplace to a private per-profile local marketplace using `--keep-data`.
+- **Manual recovery after unrecoverable signing-key loss:** If a signing key is
+  lost and backups cannot restore it, automatic self-updates stop rather than
+  falling back to a single signature or accepting an unchained mirror key.
+  Download the replacement archive and verify its SHA-256 directly from
+  [https://thunk.org/token-usage/installation.html](https://thunk.org/token-usage/installation.html),
+  run `claude plugin uninstall --keep-data token-usage@teds-token-usage`,
+  deliberately replace the existing `teds-token-usage` marketplace registration
+  with your verified local directory (verify with
+  `claude plugin marketplace list --json`), reinstall
+  `token-usage@teds-token-usage`, and restart Claude Code. The recovered
+  package carries a higher `bootstrap_generation`, offline-enrolling the
+  replacement keys on startup while preserving `CLAUDE_PLUGIN_DATA`,
+  preferences, unified rollups, and the monotonic `highest_release_sequence`
+  floor (older `bootstrap_generation` packages are permanently rejected and
+  cannot resume authority). If the website is unreachable or the checksum fails,
+  stop and keep your current installation working—never downgrade or bypass
+  verification.
+
 ### Uninstalling
 
 Before uninstalling, run `prepare-uninstall` so your previous status line is
