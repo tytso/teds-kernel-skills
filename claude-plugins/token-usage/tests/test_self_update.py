@@ -2185,6 +2185,214 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
         )
 
 
+class TestThunkOrgComparison(SelfUpdateTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        import release_manifest as rm
+
+        self._rm_patch = mock.patch.object(rm, "verify_release_envelope", side_effect=self._mock_verify_envelope)
+        self._rm_patch.start()
+        self.addCleanup(self._rm_patch.stop)
+
+    def _payload(self, version: str, seq: int, salt: str = "s1") -> bytes:
+        return json.dumps({"mock_name": "token-usage", "mock_version": version, "mock_seq": seq, "salt": salt}).encode()
+
+    def test_routine_and_forced_checks_never_contact_thunk_org(self) -> None:
+        seen_urls: List[str] = []
+
+        def fetch(url: str, max_bytes: int) -> bytes:
+            seen_urls.append(url)
+            return self._payload("1.5.0", 42)
+
+        self_update.check_for_update(HOST, self.root, force=False, env=self.env, fetch=fetch, runner=FakeRunner(self.listed))
+        self_update.check_for_update(HOST, self.root, force=True, env=self.env, fetch=fetch, runner=FakeRunner(self.listed))
+        self.assertTrue(seen_urls)
+        self.assertFalse(any("thunk.org" in u for u in seen_urls))
+
+        # _fetch_https_only refuses query params or fragments on thunk.org
+        with self.assertRaisesRegex(ValueError, "query string or fragment"):
+            self_update._fetch_https_only("https://thunk.org/token-usage/token-usage-release.json?v=1.4.0", 1024)
+
+    def test_comparison_match_github_behind_thunk_behind_conflict_and_incomplete(self) -> None:
+        # 1. Both agree (match)
+        same = self._payload("1.5.0", 42)
+        seen: List[str] = []
+
+        def fetch_match(url: str, max_bytes: int) -> bytes:
+            seen.append(url)
+            return same
+
+        rep = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=fetch_match, runner=FakeRunner(self.listed), compare_thunk=True
+        )
+        self.assertEqual(rep["comparison"]["status"], "match")
+        self.assertTrue(rep["update_available"])
+        self.assertTrue(any("thunk.org/token-usage/token-usage-release.json" in u and "?" not in u for u in seen))
+
+        # 2. thunk.org ahead (seq 43) vs GitHub (seq 42) -> advances shared history, blocks older GitHub
+        def fetch_th_ahead(url: str, max_bytes: int) -> bytes:
+            return self._payload("1.6.0", 43) if "thunk.org" in url else self._payload("1.5.0", 42)
+
+        rep2 = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=fetch_th_ahead, runner=FakeRunner(self.listed), compare_thunk=True
+        )
+        self.assertEqual(rep2["comparison"]["status"], "github_behind")
+        self.assertFalse(rep2["can_update"])
+        self.assertFalse(rep2["update_available"])
+        self.assertIn("thunk.org/token-usage/installation.html", rep2["comparison"]["message"])
+
+        # Subsequent ordinary GitHub check serving seq 42 is now permanently refused by trust history!
+        rep_after = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=lambda u, m: self._payload("1.5.0", 42), runner=FakeRunner(self.listed)
+        )
+        self.assertIn("check_error", rep_after)
+        self.assertFalse(rep_after["update_available"])
+
+        # 3. GitHub ahead (seq 44) vs thunk.org (seq 43) -> thunk_behind, retains newer GitHub record
+        def fetch_gh_ahead(url: str, max_bytes: int) -> bytes:
+            return self._payload("1.6.0", 43) if "thunk.org" in url else self._payload("1.7.0", 44)
+
+        rep3 = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=fetch_gh_ahead, runner=FakeRunner(self.listed), compare_thunk=True
+        )
+        self.assertEqual(rep3["comparison"]["status"], "thunk_behind")
+        self.assertTrue(rep3["update_available"])
+
+        # 4. Same sequence (45) with different signed contents -> conflict stops installation
+        def fetch_conflict(url: str, max_bytes: int) -> bytes:
+            return self._payload("1.8.0", 45, salt="a") if "thunk.org" in url else self._payload("1.8.0", 45, salt="b")
+
+        rep4 = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=fetch_conflict, runner=FakeRunner(self.listed), compare_thunk=True
+        )
+        self.assertEqual(rep4["comparison"]["status"], "conflict")
+        self.assertFalse(rep4["can_update"])
+        self.assertFalse(rep4["update_available"])
+        self.assertIn("different signed manifests", rep4["check_error"])
+
+        # Durable conflict persists on disk and blocks seq 45 until higher seq 46 arrives
+        import trust_state as ts
+        tpath = self_update.trust_state_path(HOST, self.env)
+        rec_c = ts.read_trust_record(tpath, host=HOST)
+        self.assertIsNotNone(rec_c)
+        self.assertEqual(rec_c.conflict["kind"], "manifest_collision")  # type: ignore[union-attr,index]
+        rep_blocked = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=lambda u, m: self._payload("1.8.0", 45, salt="a"), runner=FakeRunner(self.listed)
+        )
+        self.assertIn("check_error", rep_blocked)
+        rep_cleared = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=lambda u, m: self._payload("1.9.0", 46, salt="next"), runner=FakeRunner(self.listed)
+        )
+        self.assertNotIn("check_error", rep_cleared)
+        self.assertIsNone(ts.read_trust_record(tpath, host=HOST).conflict)  # type: ignore[union-attr]
+
+        # 5. Unreachable thunk.org -> incomplete (sets check_error and NEVER persists a durable conflict)
+        def fetch_incomplete(url: str, max_bytes: int) -> bytes:
+            if "thunk.org" in url:
+                raise OSError("timed out")
+            return self._payload("1.9.0", 46, salt="next")
+
+        rep5 = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=fetch_incomplete, runner=FakeRunner(self.listed), compare_thunk=True
+        )
+        self.assertEqual(rep5["comparison"]["status"], "incomplete")
+        self.assertIn("check_error", rep5)
+        self.assertFalse(rep5["update_available"])
+        self.assertIsNone(ts.read_trust_record(tpath, host=HOST).conflict)  # type: ignore[union-attr]
+
+    def test_dual_site_comparison_fetches_concurrently(self) -> None:
+        # Both sites sleep 0.15s; concurrent execution should finish well under 0.28s (sequential would be >= 0.30s).
+        def slow_fetch(url: str, max_bytes: int) -> bytes:
+            time.sleep(0.15)
+            raise OSError("timeout")
+
+        t0 = time.monotonic()
+        rep = self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=slow_fetch, runner=FakeRunner(self.listed), compare_thunk=True
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(rep["comparison"]["status"], "incomplete")
+        self.assertLess(elapsed, 0.28, f"expected concurrent fetches, took {elapsed:.3f}s")
+
+    def test_mcp_check_tool_compare_thunk_and_app_html_button(self) -> None:
+        fake = {
+            "installed_version": "1.4.0",
+            "latest_version": "1.5.0",
+            "update_available": False,
+            "check_error": "Comparison incomplete: thunk.org failed (offline).",
+            "comparison": {"status": "incomplete", "message": "Comparison incomplete: thunk.org failed (offline)."},
+        }
+        with mock.patch.object(self_update, "check_for_update", return_value=fake) as m_chk:
+            res = _call_tool(mcp_server.CHECK_UPDATE_TOOL_NAME, {"compare_thunk": True})
+        self.assertFalse(res["isError"])
+        self.assertTrue(m_chk.call_args.kwargs.get("compare_thunk"))
+        text = res["content"][0]["text"]
+        self.assertIn("Comparison incomplete", text)
+        self.assertIn("comparison (incomplete)", text)
+        self.assertNotIn("could not check GitHub", text)
+        self.assertNotIn("up to date", text)
+
+        html = (SCRIPTS_DIR.parent / "ui" / "app.html").read_text(encoding="utf-8")
+        self.assertIn("Compare thunk.org", html)
+        self.assertIn("compare_thunk", html)
+
+    def test_key_fork_at_unequal_sequences_and_cache_invalidation(self) -> None:
+        import hashlib
+        import release_manifest as rm
+        import trust_state as ts
+
+        # Differing transition_digests at shared epoch 2 across unequal sequences (43 vs 44)
+        def fork_verify(raw, *, host, trusted_keys, known_transition_digests=None, vendor_dir=None):
+            data = json.loads(raw.decode("utf-8"))
+            entry = rm.HostReleaseEntry(
+                host=host, tree_sha="1" * 40, version=data["v"],
+                archive_filename=f"{host}-token-usage-{data['v']}.zip",
+                archive_size=10, archive_sha256="b" * 64,
+            )
+            return rm.VerifiedRelease(
+                product="token-usage", channel="stable", bootstrap_generation=1, key_epoch=2,
+                release_sequence=data["seq"], source_commit="c" * 40, manifest_bytes=raw,
+                manifest_sha256=hashlib.sha256(raw).hexdigest(),
+                hosts={"agy": entry, "claude": entry, "codex": entry},
+                host_entry=entry, active_keys=trusted_keys,
+                transition_digests=((2, data["td"]),),
+            )
+
+        def fetch_fork(url: str, max_bytes: int) -> bytes:
+            if "thunk.org" in url:
+                return json.dumps({"v": "1.7.1", "seq": 44, "td": "2" * 64}).encode()
+            return json.dumps({"v": "1.7.0", "seq": 43, "td": "1" * 64}).encode()
+
+        with mock.patch.object(rm, "verify_release_envelope", side_effect=fork_verify):
+            rep = self_update.check_for_update(
+                HOST, self.root, force=True, env=self.env, fetch=fetch_fork, runner=FakeRunner(self.listed), compare_thunk=True
+            )
+            self.assertEqual(rep["comparison"]["status"], "conflict")
+            self.assertIn("epoch 2", rep["comparison"]["message"])
+            tpath = self_update.trust_state_path(HOST, self.env)
+            self.assertEqual(ts.read_trust_record(tpath, host=HOST).conflict["kind"], "key_fork")  # type: ignore[union-attr,index]
+
+            # Even a higher sequence in the same bootstrap_generation is blocked by unresolved key_fork
+            rep_next = self_update.check_for_update(
+                HOST, self.root, force=True, env=self.env,
+                fetch=lambda u, m: json.dumps({"v": "1.9.0", "seq": 99, "td": "1" * 64}).encode(),
+                runner=FakeRunner(self.listed),
+            )
+            self.assertIn("key fork", rep_next.get("check_error", ""))
+
+        # Cache invalidation: comparing on a failing response clears prior cache
+        self_update.clear_check_cache()
+        self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env, fetch=lambda u, m: self._payload("1.5.0", 42), runner=FakeRunner(self.listed)
+        )
+        self_update.check_for_update(
+            HOST, self.root, force=True, env=self.env,
+            fetch=lambda u, m: (_ for _ in ()).throw(OSError("offline")),
+            runner=FakeRunner(self.listed), compare_thunk=True,
+        )
+        self.assertEqual(len(self_update._check_cache), 0)
+
+
 class TestSharedModule(unittest.TestCase):
     # Files every plugin variant carries byte-for-byte. self_update.py
     # shares its update logic; cost_attribution.py shares the cost

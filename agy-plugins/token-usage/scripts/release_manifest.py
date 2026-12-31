@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import json
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -316,23 +317,27 @@ def b64decode_strict(val: Any, label: str, *, expected_len: Optional[int] = None
     return raw
 
 
+_SV_LOCK = threading.Lock()
+
+
 def _load_signature_verify() -> Any:
     """Lazy-import signature_verify from the same directory (works under python -I)."""
     import importlib.util
     import sys
 
     mod_name = "signature_verify"
-    existing = sys.modules.get(mod_name)
-    if existing is not None:
-        return existing
-    path = Path(__file__).resolve().parent / "signature_verify.py"
-    spec = importlib.util.spec_from_file_location(mod_name, str(path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not locate signature_verify.py at {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = module
-    spec.loader.exec_module(module)
-    return module
+    with _SV_LOCK:
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            return existing
+        path = Path(__file__).resolve().parent / "signature_verify.py"
+        spec = importlib.util.spec_from_file_location(mod_name, str(path))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not locate signature_verify.py at {path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = module
+        spec.loader.exec_module(module)
+        return module
 
 
 def verify_dual_signature(

@@ -46,6 +46,7 @@ Zero dependencies: standard library only (Python 3.9+).
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import errno
 import hashlib
@@ -95,6 +96,7 @@ DEFAULT_REF = "main"
 # panel's Check button (force=True) bypasses it.
 CHECK_CACHE_TTL_SECONDS = 24 * 60 * 60
 HTTP_TIMEOUT_SECONDS = 15
+COMPARE_TIMEOUT_SECONDS = 6
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 # Limits on the unpacked archive, so a small download cannot fill the disk.
@@ -520,7 +522,7 @@ def _validate_https_url(
         raise ValueError("Refusing non-443 HTTPS port")
     if allowed_hosts is not None and host not in allowed_hosts:
         raise ValueError(f"Refusing disallowed host {host!r}")
-    if forbid_query_or_fragment and (parsed.query or parsed.fragment):
+    if (forbid_query_or_fragment or host == "thunk.org") and (parsed.query or parsed.fragment):
         raise ValueError("Refusing URL with query string or fragment")
     return parsed
 
@@ -1108,6 +1110,257 @@ def managed_install(
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+def _compare_with_thunk(
+    *,
+    host: str,
+    repo: str,
+    installed_version: Optional[str],
+    environ: Mapping[str, str],
+    fetch: Optional[Fetcher] = None,
+    timeout: float = COMPARE_TIMEOUT_SECONDS,
+) -> Dict[str, Any]:
+    """Fetch GitHub & thunk.org concurrently under one deadline, verify serially.
+
+    Sends zero query parameters, profile identifiers, or local version headers
+    to thunk.org. Compares authenticated ``transition_digests`` at shared epochs
+    before ranking sequences, persists confirmed authenticated conflicts under
+    lock, and never initiates an install.
+    """
+    rm = _load_local_module("release_manifest")
+    ts = _load_local_module("trust_state")
+    pinned = rm.production_trusted_keys()
+    tpath = trust_state_path(host, environ)
+    ts.enroll_bootstrap_generation(tpath, pinned, host=host)
+    existing_rec = ts.read_trust_record(tpath, host=host)
+    start_keys, known_td = ts.resolve_starting_keys(pinned, existing_rec)
+
+    gh_url = release_envelope_url(repo)
+    thunk_url = rm.PRODUCTION_THUNK_MANIFEST_URL
+    deadline = time.monotonic() + max(0.1, timeout)
+
+    def _fetch_one(url: str, *, is_thunk: bool) -> Tuple[Optional[bytes], Optional[str]]:
+        try:
+            if fetch is not None:
+                return fetch(url, rm.MAX_ENVELOPE_BYTES), None
+            if is_thunk:
+                return (
+                    _fetch_https_only(
+                        url,
+                        rm.MAX_ENVELOPE_BYTES,
+                        allowed_hosts=THUNK_ALLOWED_HOSTS,
+                        forbid_query_or_fragment=True,
+                        deadline=deadline,
+                    ),
+                    None,
+                )
+            return (
+                _fetch_https_only(
+                    url,
+                    rm.MAX_ENVELOPE_BYTES,
+                    allowed_hosts=GITHUB_ALLOWED_ASSET_HOSTS,
+                    deadline=deadline,
+                ),
+                None,
+            )
+        except Exception as exc:
+            return None, str(exc)
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    f_gh = pool.submit(_fetch_one, gh_url, is_thunk=False)
+    f_th = pool.submit(_fetch_one, thunk_url, is_thunk=True)
+    try:
+        remaining = max(0.0, deadline - time.monotonic())
+        concurrent.futures.wait((f_gh, f_th), timeout=remaining)
+    finally:
+        pool.shutdown(wait=False)
+
+    gh_raw, gh_err = f_gh.result() if f_gh.done() else (None, f"timed out fetching {gh_url}")
+    th_raw, th_err = f_th.result() if f_th.done() else (None, f"timed out fetching {thunk_url}")
+
+    # Verify both envelopes serially on the calling thread (never run pure-Python
+    # ML-DSA-65 verification concurrently across threads).
+    def _verify_one(raw: Optional[bytes], fetch_err: Optional[str]) -> Tuple[Optional[Any], Optional[str]]:
+        if raw is None:
+            return None, fetch_err or "unavailable"
+        try:
+            ver = rm.verify_release_envelope(
+                raw,
+                host=host,
+                trusted_keys=start_keys,
+                known_transition_digests=known_td,
+            )
+            return ver, None
+        except Exception as exc:
+            return None, str(exc)
+
+    gh_ver, gh_err = _verify_one(gh_raw, gh_err)
+    th_ver, th_err = _verify_one(th_raw, th_err)
+
+    def _meta(ver: Optional[Any], err: Optional[str], url: str) -> Dict[str, Any]:
+        if ver is None:
+            return {"url": url, "verified": False, "error": err or "unavailable"}
+        return {
+            "url": url,
+            "verified": True,
+            "release_sequence": ver.release_sequence,
+            "version": ver.host_entry.version,
+            "manifest_sha256": ver.manifest_sha256,
+            "key_epoch": ver.key_epoch,
+            "bootstrap_generation": ver.bootstrap_generation,
+        }
+
+    comp: Dict[str, Any] = {
+        "github": _meta(gh_ver, gh_err, gh_url),
+        "thunk_org": _meta(th_ver, th_err, thunk_url),
+        "install_url": rm.PRODUCTION_THUNK_INSTALL_URL,
+    }
+    remote_part: Dict[str, Any] = {"checked_at": _now_iso(), "comparison": comp}
+
+    if gh_ver is None or th_ver is None:
+        missing = []
+        if gh_ver is None:
+            missing.append(f"GitHub ({gh_err})")
+        if th_ver is None:
+            missing.append(f"thunk.org ({th_err})")
+        comp["status"] = "incomplete"
+        comp["message"] = f"Comparison incomplete: could not verify {'; '.join(missing)}."
+        remote_part["verified"] = False
+        remote_part["latest_version"] = None
+        remote_part["check_error"] = comp["message"]
+        return remote_part
+
+    # Compare authenticated transition_digests at shared epochs BEFORE ranking sequences.
+    gh_td = dict(getattr(gh_ver, "transition_digests", ()))
+    th_td = dict(getattr(th_ver, "transition_digests", ()))
+    for ep in sorted(set(gh_td.keys()) & set(th_td.keys())):
+        if gh_td[ep] != th_td[ep]:
+            reason = (
+                f"GitHub and thunk.org present conflicting key-transition chains for epoch {ep} "
+                f"(GitHub seq {gh_ver.release_sequence}, thunk.org seq {th_ver.release_sequence})."
+            )
+            ts.record_conflict(
+                tpath,
+                host=host,
+                kind="key_fork",
+                reason=reason,
+                sequence=max(gh_ver.release_sequence, th_ver.release_sequence),
+                bootstrap_generation=gh_ver.bootstrap_generation,
+                key_epoch=start_keys.key_epoch,
+            )
+            comp["status"] = "conflict"
+            comp["message"] = reason
+            remote_part["verified"] = False
+            remote_part["latest_version"] = None
+            remote_part["check_error"] = reason
+            return remote_part
+
+    if gh_ver.release_sequence == th_ver.release_sequence:
+        if gh_ver.manifest_sha256 != th_ver.manifest_sha256:
+            reason = (
+                f"GitHub and thunk.org serve different signed manifests for release sequence "
+                f"{gh_ver.release_sequence} (GitHub {gh_ver.manifest_sha256[:12]}, thunk.org {th_ver.manifest_sha256[:12]})."
+            )
+            ts.record_conflict(
+                tpath,
+                host=host,
+                kind="manifest_collision",
+                reason=reason,
+                sequence=gh_ver.release_sequence,
+                bootstrap_generation=gh_ver.bootstrap_generation,
+                key_epoch=gh_ver.key_epoch,
+            )
+            comp["status"] = "conflict"
+            comp["message"] = reason
+            remote_part["verified"] = False
+            remote_part["latest_version"] = None
+            remote_part["check_error"] = reason
+            return remote_part
+        try:
+            ts.observe_verified_release(tpath, gh_ver, installed_version=installed_version)
+        except ts.TrustStateError as exc:
+            comp["status"] = "conflict"
+            comp["message"] = f"Trust history rejected release {gh_ver.release_sequence}: {exc}"
+            remote_part["verified"] = False
+            remote_part["latest_version"] = None
+            remote_part["check_error"] = comp["message"]
+            return remote_part
+        comp["status"] = "match"
+        comp["message"] = (
+            f"GitHub and thunk.org match on signed release {gh_ver.release_sequence} "
+            f"({gh_ver.host_entry.version})."
+        )
+        remote_part.update(
+            {
+                "verified": True,
+                "latest_version": gh_ver.host_entry.version,
+                "release_sequence": gh_ver.release_sequence,
+                "manifest_sha256": gh_ver.manifest_sha256,
+                "bootstrap_generation": gh_ver.bootstrap_generation,
+                "key_epoch": gh_ver.key_epoch,
+                "archive_filename": gh_ver.host_entry.archive_filename,
+                "archive_sha256": gh_ver.host_entry.archive_sha256,
+            }
+        )
+        return remote_part
+
+    if th_ver.release_sequence > gh_ver.release_sequence:
+        try:
+            ts.observe_verified_release(tpath, th_ver, installed_version=installed_version)
+        except ts.TrustStateError as exc:
+            comp["status"] = "conflict"
+            comp["message"] = f"Trust history rejected thunk.org release {th_ver.release_sequence}: {exc}"
+            remote_part["verified"] = False
+            remote_part["latest_version"] = None
+            remote_part["check_error"] = comp["message"]
+            return remote_part
+        comp["status"] = "github_behind"
+        comp["message"] = (
+            f"thunk.org has signed release {th_ver.release_sequence} ({th_ver.host_entry.version}), "
+            f"while GitHub still serves release {gh_ver.release_sequence} ({gh_ver.host_entry.version}). "
+            f"Wait for GitHub to catch up or download manually from {rm.PRODUCTION_THUNK_INSTALL_URL}."
+        )
+        remote_part.update(
+            {
+                "verified": True,
+                "latest_version": th_ver.host_entry.version,
+                "release_sequence": th_ver.release_sequence,
+                "manifest_sha256": th_ver.manifest_sha256,
+                "check_error": comp["message"],
+            }
+        )
+        return remote_part
+
+    # GitHub is ahead of thunk.org: retain the newer authenticated GitHub record.
+    try:
+        ts.observe_verified_release(tpath, gh_ver, installed_version=installed_version)
+    except ts.TrustStateError as exc:
+        comp["status"] = "conflict"
+        comp["message"] = f"Trust history rejected GitHub release {gh_ver.release_sequence}: {exc}"
+        remote_part["verified"] = False
+        remote_part["latest_version"] = None
+        remote_part["check_error"] = comp["message"]
+        return remote_part
+    comp["status"] = "thunk_behind"
+    comp["message"] = (
+        f"GitHub is ahead of thunk.org: GitHub has signed release {gh_ver.release_sequence} "
+        f"({gh_ver.host_entry.version}), while thunk.org shows release {th_ver.release_sequence} "
+        f"({th_ver.host_entry.version}). This may reflect normal publication delay."
+    )
+    remote_part.update(
+        {
+            "verified": True,
+            "latest_version": gh_ver.host_entry.version,
+            "release_sequence": gh_ver.release_sequence,
+            "manifest_sha256": gh_ver.manifest_sha256,
+            "bootstrap_generation": gh_ver.bootstrap_generation,
+            "key_epoch": gh_ver.key_epoch,
+            "archive_filename": gh_ver.host_entry.archive_filename,
+            "archive_sha256": gh_ver.host_entry.archive_sha256,
+        }
+    )
+    return remote_part
+
+
 def check_for_update(
     host: str,
     plugin_root: Path,
@@ -1116,6 +1369,7 @@ def check_for_update(
     fetch: Optional[Fetcher] = None,
     runner: Optional[Runner] = None,
     running_version: Optional[str] = None,
+    compare_thunk: bool = False,
 ) -> Dict[str, Any]:
     """Compare the installed version with the latest dual-signed release on GitHub."""
     environ = _env(env)
@@ -1153,11 +1407,32 @@ def check_for_update(
         result["error"] = f"Could not read the installed manifest: {exc}"
 
     if source_error:
+        _check_cache.pop(cache_key, None)
         remote_part: Dict[str, Any] = {
             "checked_at": _now_iso(),
             "latest_version": None,
             "check_error": source_error,
         }
+    elif compare_thunk:
+        _check_cache.pop(cache_key, None)
+        try:
+            remote_part = _compare_with_thunk(
+                host=host,
+                repo=repo,
+                installed_version=result.get("installed_version"),
+                environ=environ,
+                fetch=fetch,
+            )
+            if "check_error" not in remote_part and (remote_part.get("comparison") or {}).get("status") in ("match", "thunk_behind"):
+                _check_cache[cache_key] = (time.monotonic(), remote_part)
+        except Exception as exc:
+            remote_part = {
+                "checked_at": _now_iso(),
+                "latest_version": None,
+                "verified": False,
+                "check_error": f"Comparison failed: {exc}",
+                "comparison": {"status": "incomplete", "message": f"Comparison failed: {exc}"},
+            }
     else:
         cached = _check_cache.get(cache_key)
         cache_valid = False
@@ -1234,17 +1509,24 @@ def check_for_update(
                 remote_part["check_error"] = f"Could not verify signed release from {url}: {exc}"
             if "check_error" not in remote_part:
                 _check_cache[cache_key] = (time.monotonic(), remote_part)
+            else:
+                _check_cache.pop(cache_key, None)
     result.update(remote_part)
 
     installed_v = parse_version(result.get("installed_version"))
     latest_v = parse_version(result.get("latest_version"))
     running_v = parse_version(running_version) if running_version else None
-    result["ahead_of_signed_release"] = bool(installed_v and latest_v and installed_v > latest_v)
-    result["update_available"] = bool(installed_v and latest_v and latest_v > installed_v)
+    comp_status = (result.get("comparison") or {}).get("status") if isinstance(result.get("comparison"), dict) else None
+    blocked_by_comparison = comp_status in ("conflict", "github_behind", "incomplete")
+    result["ahead_of_signed_release"] = bool(installed_v and latest_v and installed_v > latest_v and not blocked_by_comparison)
+    result["update_available"] = bool(installed_v and latest_v and latest_v > installed_v and not blocked_by_comparison)
 
     if self_update_disabled(environ):
         result["can_update"] = False
         result["cannot_update_reason"] = self_update_disabled_reason(environ)
+    elif comp_status in ("conflict", "github_behind"):
+        result["can_update"] = False
+        result["cannot_update_reason"] = str((result.get("comparison") or {}).get("message") or "Update blocked by comparison.")
     else:
         ok, reason, _details = managed_install(host, root, environ, runner=runner)
         result["can_update"] = ok

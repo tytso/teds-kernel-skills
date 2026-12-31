@@ -64,6 +64,7 @@ class TrustRecord:
     active_ed25519_public_key_b64: Optional[str] = None
     active_ml_dsa_65_public_key_b64: Optional[str] = None
     transition_digests: Tuple[Tuple[int, str], ...] = ()
+    conflict: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -307,6 +308,14 @@ def _entry_to_record(key: str, entry: Any) -> TrustRecord:
             raise TrustStateError("Corrupt transition_digests entry in trust state")
         td_items.append((int(k), v))
     td_items.sort()
+    raw_conflict = entry.get("conflict")
+    if raw_conflict is not None:
+        if (
+            not isinstance(raw_conflict, dict)
+            or raw_conflict.get("kind") not in ("manifest_collision", "key_fork")
+            or not isinstance(raw_conflict.get("reason"), str)
+        ):
+            raise TrustStateError("Corrupt conflict entry in trust state")
     return TrustRecord(
         host=host,
         channel=channel,
@@ -318,6 +327,7 @@ def _entry_to_record(key: str, entry: Any) -> TrustRecord:
         active_ed25519_public_key_b64=ed_b64,
         active_ml_dsa_65_public_key_b64=ml_b64,
         transition_digests=tuple(td_items),
+        conflict=dict(raw_conflict) if raw_conflict is not None else None,
     )
 
 
@@ -337,6 +347,8 @@ def _record_to_entry(rec: TrustRecord) -> Dict[str, Any]:
         out["active_ml_dsa_65_public_key_b64"] = rec.active_ml_dsa_65_public_key_b64
     if rec.transition_digests:
         out["transition_digests"] = {str(k): v for k, v in rec.transition_digests}
+    if rec.conflict is not None:
+        out["conflict"] = dict(rec.conflict)
     return out
 
 
@@ -511,6 +523,67 @@ def enroll_bootstrap_generation(
         return True
 
 
+def record_conflict(
+    trust_path: Path,
+    *,
+    host: str,
+    channel: str = "stable",
+    kind: str,
+    reason: str,
+    sequence: Optional[int] = None,
+    bootstrap_generation: int = 1,
+    key_epoch: int = 1,
+    lock_timeout: float = 1.5,
+) -> None:
+    """Persist an authenticated conflict under lock (key_fork or manifest_collision).
+
+    Call ONLY for cryptographically verified conflicts, never for unverified or
+    incomplete network responses.
+    """
+    if kind not in ("manifest_collision", "key_fork"):
+        raise ValueError(f"Unsupported conflict kind: {kind!r}")
+    su = _load_self_update()
+    key = _scope_key(host, channel)
+    _ensure_secure_dir(trust_path.parent)
+    with su._start_lock(trust_path.parent, timeout=lock_timeout):
+        raw = _read_hardened_file(trust_path)
+        entries: Dict[str, Dict[str, Any]] = {} if raw is None else _parse_store(raw)
+        existing = _entry_to_record(key, entries[key]) if key in entries else None
+        conflict_doc: Dict[str, Any] = {"kind": kind, "reason": reason[:400]}
+        if sequence is not None:
+            conflict_doc["sequence"] = int(sequence)
+        if existing is None:
+            rec = TrustRecord(
+                host=host,
+                channel=channel,
+                bootstrap_generation=bootstrap_generation,
+                current_key_epoch=key_epoch,
+                highest_release_sequence=0,
+                manifest_sha256="",
+                last_observed_host_version="",
+                conflict=conflict_doc,
+            )
+        else:
+            rec = TrustRecord(
+                host=existing.host,
+                channel=existing.channel,
+                bootstrap_generation=existing.bootstrap_generation,
+                current_key_epoch=existing.current_key_epoch,
+                highest_release_sequence=existing.highest_release_sequence,
+                manifest_sha256=existing.manifest_sha256,
+                last_observed_host_version=existing.last_observed_host_version,
+                active_ed25519_public_key_b64=existing.active_ed25519_public_key_b64,
+                active_ml_dsa_65_public_key_b64=existing.active_ml_dsa_65_public_key_b64,
+                transition_digests=existing.transition_digests,
+                conflict=conflict_doc,
+            )
+        entries[key] = _record_to_entry(rec)
+        payload = (
+            json.dumps({"format": TRUST_STATE_FORMAT, "entries": entries}, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        _write_hardened_atomic(trust_path, payload)
+
+
 def observe_verified_release_locked(
     trust_path: Path,
     verified_release: Any,
@@ -542,20 +615,36 @@ def observe_verified_release_locked(
     new_ver = verified_release.host_entry.version
 
     merged_td: Dict[int, str] = dict(existing.transition_digests) if existing else {}
+    pending_conflict: Optional[Dict[str, Any]] = existing.conflict if existing is not None else None
     if existing is not None:
         if new_gen < existing.bootstrap_generation:
             raise TrustRollbackError(
                 f"Refusing bootstrap_generation downgrade ({new_gen} < {existing.bootstrap_generation})"
             )
         if new_gen == existing.bootstrap_generation:
+            if pending_conflict is not None:
+                ckind = pending_conflict.get("kind")
+                cseq = pending_conflict.get("sequence")
+                if ckind == "key_fork":
+                    raise TrustConflictError(
+                        f"Unresolved authenticated key fork blocks updates: {pending_conflict.get('reason')}"
+                    )
+                if ckind == "manifest_collision" and isinstance(cseq, int):
+                    if new_seq <= cseq:
+                        raise TrustConflictError(
+                            f"Unresolved manifest collision at sequence {cseq}: {pending_conflict.get('reason')}"
+                        )
+                    # Strictly higher unambiguous continuation clears manifest collision.
+                    pending_conflict = None
             if new_epoch < existing.current_key_epoch:
                 raise TrustRollbackError(
                     f"Refusing retired key_epoch ({new_epoch} < {existing.current_key_epoch})"
                 )
         else:
-            # Higher bootstrap_generation supersedes old transition chain while
-            # preserving highest_release_sequence monotonicity.
+            # Higher bootstrap_generation supersedes old transition chain and conflicts
+            # while preserving highest_release_sequence monotonicity.
             merged_td = {}
+            pending_conflict = None
 
         if new_seq < existing.highest_release_sequence:
             raise TrustRollbackError(
@@ -588,6 +677,7 @@ def observe_verified_release_locked(
         or new_epoch > existing.current_key_epoch
         or new_seq > existing.highest_release_sequence
         or tuple(sorted(merged_td.items())) != existing.transition_digests
+        or pending_conflict != existing.conflict
     )
 
     rec = TrustRecord(
@@ -605,6 +695,7 @@ def observe_verified_release_locked(
             verified_release.active_keys.ml_dsa_65_public_key
         ).decode("ascii"),
         transition_digests=tuple(sorted(merged_td.items())),
+        conflict=pending_conflict,
     )
     if advanced or existing is None:
         entries[key] = _record_to_entry(rec)

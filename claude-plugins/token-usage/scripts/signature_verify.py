@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, Optional, Tuple
@@ -32,6 +33,7 @@ _ED25519_Q = 2**255 - 19
 _ED25519_L = 2**252 + 27742317777372353535851937790883648493
 
 _VENDOR_CACHE: Dict[Tuple[str, str], ModuleType] = {}
+_VENDOR_LOCK = threading.Lock()
 
 
 class VerifierUnavailableError(RuntimeError):
@@ -48,39 +50,41 @@ def _load_vendor_module(name: str, filename: str, vendor_dir: Optional[Path] = N
     vdir = _vendor_dir(vendor_dir)
     path = vdir / filename
     cache_key = (name, str(path))
-    cached = _VENDOR_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    if not path.is_file():
-        raise VerifierUnavailableError(f"Bundled {name} verifier is missing: {path}")
-    mod_name = f"_token_usage_vendor_{name}"
-    try:
-        spec = importlib.util.spec_from_file_location(mod_name, str(path))
-        if spec is None or spec.loader is None:
-            raise VerifierUnavailableError(f"Could not create module spec for {name} verifier: {path}")
-        module = importlib.util.module_from_spec(spec)
-        # Register temporarily in sys.modules during exec so dataclass / type
-        # introspection (e.g. Python 3.9+ annotations) resolves cleanly.
-        prev = sys.modules.get(mod_name)
-        sys.modules[mod_name] = module
+    with _VENDOR_LOCK:
+        cached = _VENDOR_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        if not path.is_file():
+            raise VerifierUnavailableError(f"Bundled {name} verifier is missing: {path}")
+        mod_name = f"_token_usage_vendor_{name}"
         try:
-            spec.loader.exec_module(module)
-        finally:
-            if prev is None:
-                sys.modules.pop(mod_name, None)
-            else:
-                sys.modules[mod_name] = prev
-    except VerifierUnavailableError:
-        raise
-    except Exception as exc:
-        raise VerifierUnavailableError(f"Failed to load bundled {name} verifier ({path}): {exc}") from exc
-    _VENDOR_CACHE[cache_key] = module
-    return module
+            spec = importlib.util.spec_from_file_location(mod_name, str(path))
+            if spec is None or spec.loader is None:
+                raise VerifierUnavailableError(f"Could not create module spec for {name} verifier: {path}")
+            module = importlib.util.module_from_spec(spec)
+            # Register temporarily in sys.modules during exec so dataclass / type
+            # introspection (e.g. Python 3.9+ annotations) resolves cleanly.
+            prev = sys.modules.get(mod_name)
+            sys.modules[mod_name] = module
+            try:
+                spec.loader.exec_module(module)
+            finally:
+                if prev is None:
+                    sys.modules.pop(mod_name, None)
+                else:
+                    sys.modules[mod_name] = prev
+        except VerifierUnavailableError:
+            raise
+        except Exception as exc:
+            raise VerifierUnavailableError(f"Failed to load bundled {name} verifier ({path}): {exc}") from exc
+        _VENDOR_CACHE[cache_key] = module
+        return module
 
 
 def clear_verifier_cache() -> None:
     """Clear cached vendor module objects (for tests)."""
-    _VENDOR_CACHE.clear()
+    with _VENDOR_LOCK:
+        _VENDOR_CACHE.clear()
 
 
 def _as_bytes(value: Any) -> Optional[bytes]:

@@ -803,6 +803,14 @@ CHECK_UPDATE_TOOL_DEFINITION: Dict[str, Any] = {
                 "description": "Bypass the one-day cache and query GitHub again (default: false).",
                 "default": False,
             },
+            "compare_thunk": {
+                "type": "boolean",
+                "description": (
+                    "Explicitly fetch and compare the dual-signed release manifest from both "
+                    "GitHub and thunk.org concurrently (default: false; routine checks never contact thunk.org)."
+                ),
+                "default": False,
+            },
             "format": PANEL_FORMAT_PROPERTY,
         },
         "additionalProperties": False,
@@ -953,20 +961,35 @@ def _handle_check_update_tool(params: Mapping[str, Any], arguments: Mapping[str,
     bad_format = _format_error(fmt)
     if bad_format:
         return bad_format
-    unknown = sorted(set(arguments.keys()) - {"force"})
+    unknown = sorted(set(arguments.keys()) - {"force", "compare_thunk"})
     if unknown:
         return _tool_error(f"Unknown argument(s): {', '.join(unknown)}")
     force = arguments.get("force", False)
     if not isinstance(force, bool):
         return _tool_error("force must be a boolean.")
+    compare_thunk = arguments.get("compare_thunk", False)
+    if not isinstance(compare_thunk, bool):
+        return _tool_error("compare_thunk must be a boolean.")
     hc_env = preferences.host_config_env()
     report = self_update.check_for_update(
-        SELF_UPDATE_HOST, preferences.get_plugin_root(), force=force, running_version=SERVER_VERSION, env=hc_env
+        SELF_UPDATE_HOST,
+        preferences.get_plugin_root(),
+        force=force,
+        running_version=SERVER_VERSION,
+        env=hc_env,
+        compare_thunk=compare_thunk,
     )
     installed = report.get("installed_version") or "unknown"
     latest = report.get("latest_version") or "unknown"
+    comp = report.get("comparison") if isinstance(report.get("comparison"), dict) else None
     if report.get("check_error"):
-        summary = f"Installed token-usage {installed}; could not check GitHub: {report['check_error']}"
+        if comp and comp.get("status"):
+            summary = (
+                f"Installed token-usage {installed}; comparison ({comp.get('status')}): "
+                f"{comp.get('message') or report['check_error']}"
+            )
+        else:
+            summary = f"Installed token-usage {installed}; could not check GitHub: {report['check_error']}"
     elif report.get("update_available"):
         summary = f"token-usage {latest} is available (installed: {installed})."
         if not report.get("can_update"):
@@ -982,6 +1005,8 @@ def _handle_check_update_tool(params: Mapping[str, Any], arguments: Mapping[str,
         )
     else:
         summary = f"token-usage {installed} is up to date (latest signed release: {latest})."
+    if comp and comp.get("message") and comp["message"] not in summary:
+        summary += f"\nComparison ({comp.get('status')}): {comp['message']}"
     if report.get("source_overridden"):
         summary += (
             f"\nSigned releases are fetched from github.com/{report.get('repo')}, set by "

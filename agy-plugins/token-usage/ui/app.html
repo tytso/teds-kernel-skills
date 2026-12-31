@@ -1642,7 +1642,9 @@
         } else if (running) {
           desc = (last && last.message) || "Update in progress...";
         } else if (u.check_error) {
-          desc = "Installed " + versionLabel(u.installed_version) + ". Could not reach GitHub to check for updates.";
+          desc = "Installed " + versionLabel(u.installed_version) + ". " + u.check_error;
+        } else if (u.ahead_of_signed_release) {
+          desc = "Installed " + versionLabel(u.installed_version) + " is ahead of the latest signed release (" + versionLabel(u.latest_version) + ").";
         } else if (u.update_available) {
           desc = versionLabel(u.latest_version) + " is available (installed " + versionLabel(u.installed_version) + ").";
           if (!u.can_update && u.cannot_update_reason) desc += " " + u.cannot_update_reason;
@@ -1655,6 +1657,9 @@
           desc = "Installed " + versionLabel(u.installed_version) + " is the latest version.";
         }
         info.appendChild(makeEl("div", "settings-desc", desc));
+        if (u && u.comparison && u.comparison.message && (!u.check_error || u.check_error.indexOf(u.comparison.message) === -1)) {
+          info.appendChild(makeEl("div", "settings-desc", u.comparison.message));
+        }
         if (u && u.repo) {
           info.appendChild(makeEl("div", "settings-desc", "Source: github.com/" + u.repo + " (" + (u.ref || "main") + ")"));
         }
@@ -1685,6 +1690,15 @@
             checkForPluginUpdate(true);
           });
           actions.appendChild(checkBtn);
+          var cmpBtn = makeEl("button", "btn", "Compare thunk.org");
+          cmpBtn.type = "button";
+          cmpBtn.title = "Compare signed release metadata on GitHub and thunk.org";
+          cmpBtn.disabled = state.updateBusy || running;
+          cmpBtn.addEventListener("click", function () {
+            state.updateMessage = "";
+            checkForPluginUpdate(true, true);
+          });
+          actions.appendChild(cmpBtn);
           if (u && u.update_available && u.can_update && !running) {
             var updBtn = makeEl("button", "btn", "Update to " + versionLabel(u.latest_version));
             updBtn.type = "button";
@@ -1732,11 +1746,14 @@
         }
       }
 
-      function checkForPluginUpdate(force) {
+      function checkForPluginUpdate(force, compareThunk) {
         if (!state.hostCapabilities || !state.hostCapabilities.serverTools) return Promise.resolve();
+        if (state.updateBusy) return Promise.resolve();
         state.updateBusy = true;
         renderSettingsPanel();
-        return sendRequest("tools/call", { name: TOOL_CHECK_UPDATE, arguments: { force: Boolean(force) } }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
+        var checkArgs = { force: Boolean(force) };
+        if (compareThunk) checkArgs.compare_thunk = true;
+        return sendRequest("tools/call", { name: TOOL_CHECK_UPDATE, arguments: checkArgs }, UPDATE_REQUEST_TIMEOUT_MS).then(function (res) {
           state.updateBusy = false;
           var unwrapped = unwrapToolResult(res);
           if (unwrapped && !unwrapped.isError && unwrapped.structuredContent) {
