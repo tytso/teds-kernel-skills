@@ -5010,5 +5010,55 @@ class TestHostCliBinValidation(unittest.TestCase):
                         preferences._validate_cli_bin_value(str(cli))
 
 
+class TestAdminWizardErrorVisibility(unittest.TestCase):
+    def test_wizard_pauses_on_tty_and_shows_last_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "HOME": tmp,
+                "PATH": "/usr/bin:/bin",
+                "TOKEN_USAGE_ROLLUP_DIR": str(Path(tmp) / "rollups"),
+            }
+            # 1) TTY: invalid cli_bin pauses with Press Enter and repeats Last error on redraw.
+            prompts: list[str] = []
+            answers = iter(["4", "cli_bin", "not-abs", "", "4", "cli_bin=/bin/sh", "", "0"])
+
+            def fake_input(prompt: str = "") -> str:
+                prompts.append(prompt)
+                return next(answers)
+
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("builtins.input", side_effect=fake_input), \
+                 mock.patch.object(token_usage_admin.sys.stdin, "isatty", return_value=True), \
+                 mock.patch.object(token_usage_admin.sys, "stdout", out), \
+                 mock.patch.object(token_usage_admin.sys, "stderr", err):
+                rc = token_usage_admin._run_wizard(env)
+            self.assertEqual(rc, 0)
+            self.assertEqual(prompts.count("Press Enter to continue..."), 2, prompts)
+            # Invalid key with '=' fails immediately without asking for a value.
+            self.assertFalse(any(p.startswith("Value for cli_bin=/bin/sh") for p in prompts), prompts)
+            self.assertIn("absolute executable path", err.getvalue())
+            self.assertIn("Enter only the key name first", err.getvalue())
+            self.assertIn("Last error:", out.getvalue())
+
+            # 2) Non-TTY: does not block on Press Enter, still surfaces Last error.
+            prompts2: list[str] = []
+            answers2 = iter(["4", "cli_bin", "relative/bin", "0"])
+
+            def fake_input2(prompt: str = "") -> str:
+                prompts2.append(prompt)
+                return next(answers2)
+
+            out2, err2 = io.StringIO(), io.StringIO()
+            with mock.patch("builtins.input", side_effect=fake_input2), \
+                 mock.patch.object(token_usage_admin.sys.stdin, "isatty", return_value=False), \
+                 mock.patch.object(token_usage_admin.sys, "stdout", out2), \
+                 mock.patch.object(token_usage_admin.sys, "stderr", err2):
+                rc2 = token_usage_admin._run_wizard(env)
+            self.assertEqual(rc2, 0)
+            self.assertNotIn("Press Enter to continue...", prompts2)
+            self.assertIn("Last error:", out2.getvalue())
+            self.assertIn("Error:", err2.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

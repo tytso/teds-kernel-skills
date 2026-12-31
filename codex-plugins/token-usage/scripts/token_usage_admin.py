@@ -1616,7 +1616,21 @@ def _cmd_prepare_uninstall(args: argparse.Namespace, env: Dict[str, str]) -> int
 # ---------------------------------------------------------------------------
 
 
+def _pause_wizard_on_error() -> bool:
+    """Flush output and pause on interactive TTYs so errors don't scroll off-screen."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if not sys.stdin.isatty():
+        return True
+    try:
+        input("Press Enter to continue...")
+    except EOFError:
+        return False
+    return True
+
+
 def _run_wizard(env: Dict[str, str]) -> int:
+    last_error: Optional[str] = None
     while True:
         prefs = preferences.load_preferences(env=env)
         hc = prefs.get("host_config") or {}
@@ -1648,6 +1662,9 @@ def _run_wizard(env: Dict[str, str]) -> int:
         print("  5) Install / remove optional `token-usage-ctl` launcher on PATH")
         print("  6) Prepare for clean uninstall")
         print("  0) Exit")
+        if last_error:
+            print(f"\nLast error: {last_error}")
+            last_error = None
 
         try:
             choice = input("Select action [0-6]: ").strip()
@@ -1658,16 +1675,20 @@ def _run_wizard(env: Dict[str, str]) -> int:
             return 0
         if choice == "1":
             ns = argparse.Namespace(label=None, format="text")
-            if prefs["unified_rollup"]:
-                _cmd_disable_unified(ns, env)
-            else:
-                _cmd_enable_unified(ns, env)
+            rc = _cmd_disable_unified(ns, env) if prefs["unified_rollup"] else _cmd_enable_unified(ns, env)
+            if rc != 0:
+                last_error = "Unified rollup update failed (see error above)."
+                if not _pause_wizard_on_error():
+                    return 0
         elif choice == "2":
             try:
                 raw_label = input("Profile label (1-32 ASCII chars, empty to clear): ")
             except EOFError:
                 return 0
-            _cmd_set_label(raw_label, "text", env)
+            if _cmd_set_label(raw_label, "text", env) != 0:
+                last_error = "Profile label update failed (see error above)."
+                if not _pause_wizard_on_error():
+                    return 0
         elif choice == "3":
             print("  a) Toggle Codex TUI status line provider")
             print("  b) Toggle prompt titles")
@@ -1689,7 +1710,11 @@ def _run_wizard(env: Dict[str, str]) -> int:
                 print("Updated.")
             except (ValueError, PermissionError, OSError) as exc:
                 print(f"Error: {exc}", file=sys.stderr)
+                last_error = str(exc)
+                if not _pause_wizard_on_error():
+                    return 0
         elif choice == "4":
+            print(f"File: {hc.get('path') or preferences.get_host_config_path(env=env)}")
             print("Keys: cli_bin, disable_self_update, model_catalog")
             try:
                 key = input("Key to set (or 'clear <key>', blank to cancel): ").strip()
@@ -1699,27 +1724,53 @@ def _run_wizard(env: Dict[str, str]) -> int:
                 continue
             try:
                 if key.startswith("clear "):
-                    preferences.save_host_config({}, clear_keys=(key[6:].strip(),), env=env)
+                    clear_key = key[6:].strip()
+                    if clear_key not in preferences.HOST_CONFIG_KEYS:
+                        raise ValueError(
+                            f"Unknown host.json key {clear_key!r}. "
+                            f"Valid keys: {', '.join(sorted(preferences.HOST_CONFIG_KEYS))}."
+                        )
+                    saved = preferences.save_host_config({}, clear_keys=(clear_key,), env=env)
+                    print(f"Cleared {clear_key} in {saved['path']}.")
                 else:
+                    if key not in preferences.HOST_CONFIG_KEYS:
+                        hint = (
+                            " Enter only the key name first (e.g. cli_bin); you will be prompted for the value next."
+                            if "=" in key
+                            else ""
+                        )
+                        raise ValueError(
+                            f"Unknown host.json key {key!r}. "
+                            f"Valid keys: {', '.join(sorted(preferences.HOST_CONFIG_KEYS))}.{hint}"
+                        )
                     try:
                         val_raw = input(f"Value for {key}: ").strip()
                     except EOFError:
                         return 0
                     val: Any = preferences.parse_bool_value(val_raw) if key == "disable_self_update" else val_raw
-                    preferences.save_host_config({key: val}, env=env)
-                print("Saved host.json.")
+                    saved = preferences.save_host_config({key: val}, env=env)
+                    print(f"Saved {saved['path']}.")
             except (ValueError, PermissionError, OSError) as exc:
                 print(f"Error: {exc}", file=sys.stderr)
+                last_error = str(exc)
+                if not _pause_wizard_on_error():
+                    return 0
         elif choice == "5":
             ns = argparse.Namespace(
                 dir=str(launcher.parent) if launcher is not None else None,
                 remove=bool(launcher),
                 format="text",
             )
-            _cmd_install_cli(ns, env)
+            if _cmd_install_cli(ns, env) != 0:
+                last_error = "Launcher update failed (see error above)."
+                if not _pause_wizard_on_error():
+                    return 0
         elif choice == "6":
             ns = argparse.Namespace(yes=False, remove_state=False, format="text")
-            _cmd_prepare_uninstall(ns, env)
+            if _cmd_prepare_uninstall(ns, env) != 0:
+                last_error = "Uninstall preparation finished with errors (see above)."
+                if not _pause_wizard_on_error():
+                    return 0
         else:
             print("Unknown selection.")
 
