@@ -855,7 +855,9 @@ class TestHelper(SelfUpdateTestBase):
         self.assertEqual(helper.run(), 1)
         cmds = runner.subcommands()
         self.assertEqual(cmds[-1], f"plugin install {work / 'backup'}")
-        self.assertEqual((work / "backup" / "scripts" / "mcp_server.py").read_text(), "# old\n")
+        self.assertEqual((self.root / "scripts" / "mcp_server.py").read_text(), "# old\n")
+        # Confirmed restoration deletes the backup directory.
+        self.assertFalse((work / "backup").exists())
         data = json.loads(status.read_text())
         self.assertEqual(data["state"], "failed")
         self.assertIn("previous version was restored", data["message"])
@@ -1986,19 +1988,239 @@ class TestVerifiedLocalInstallAdapters(unittest.TestCase):
         self.assertEqual(helper.status["state"], "succeeded")
         self.assertIn(f"plugin install {staged}", runner.subcommands())
 
-        # Failed install rolls back to backup
+        # Failed install rolls back to backup and confirms restored files
         if root.exists():
             shutil.rmtree(root)
         root.mkdir(parents=True, exist_ok=True)
         (root / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.6.1"}))
+
+        def agy_apply_rollback(cmd, r):
+            if cmd[1:3] == ["plugin", "install"] and len(cmd) == 4:
+                src = Path(cmd[3])
+                if src.is_dir():
+                    if root.exists():
+                        shutil.rmtree(root)
+                    shutil.copytree(src, root)
+                    v = json.loads((root / "plugin.json").read_text(encoding="utf-8"))["version"]
+                    r.listed = [{"name": "token-usage", "version": v, "path": str(root)}]
+
         fail_runner = FakeRunner(
             listed=[{"name": "token-usage", "version": "1.6.1", "path": str(root)}],
             fail_on=[f"plugin install {staged}"],
+            after_call=agy_apply_rollback,
         )
         helper2 = self_update._Helper(args, runner=fail_runner)
         with self.assertRaisesRegex(self_update.UpdateError, "previous version was restored"):
             helper2._install_verified_agy(self._make_verified("agy", "1.7.0"), staged, env=env)
         self.assertTrue(any("backup" in s for s in fail_runner.subcommands()))
+        self.assertFalse((work / "backup").exists())
+        self.assertEqual(json.loads((root / "plugin.json").read_text())["version"], "1.6.1")
+
+    def test_recoverable_activation_status_failure_post_mutation_sqlite_and_codex_truthful_recovery(self) -> None:
+        import sqlite3
+        import trust_state as ts
+
+        # 1. Antigravity: plugin uninstall fails post-mutation -> rollback restores cleanly;
+        #    also status-write failure during completion does NOT roll back confirmed target.
+        agy_root = self.base / "rec-agy"
+        agy_root.mkdir()
+        (agy_root / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.6.0"}))
+        staged_agy = self.base / "rec-staged-agy"
+        staged_agy.mkdir()
+        (staged_agy / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.7.0"}))
+        work_agy = self.base / "rec-work-agy"
+        work_agy.mkdir()
+        sp_agy = self.base / "rec-status-agy.json"
+        sp_agy.write_text("{}")
+        env_agy = {"HOME": str(self.home), "TOKEN_USAGE_UPDATE_STATE_DIR": str(self.base / "rec-state-agy")}
+        args_agy = self_update._parse_helper_args(
+            [
+                "--run-helper", "--host", "agy", "--plugin-root", str(agy_root), "--cli", "/fake/agy",
+                "--repo", "tytso/agy-token-usage", "--work-dir", str(work_agy), "--status-file", str(sp_agy),
+            ]
+        )
+
+        def agy_apply(cmd, r):
+            if cmd[1:3] == ["plugin", "uninstall"]:
+                if agy_root.exists():
+                    shutil.rmtree(agy_root)
+                r.listed = []
+            elif cmd[1:3] == ["plugin", "install"] and len(cmd) == 4:
+                src = Path(cmd[3])
+                if agy_root.exists():
+                    shutil.rmtree(agy_root)
+                shutil.copytree(src, agy_root)
+                v = json.loads((agy_root / "plugin.json").read_text())["version"]
+                r.listed = [{"name": "token-usage", "version": v, "path": str(agy_root)}]
+
+        # Post-mutation failure on uninstall triggers rollback and confirms 1.6.0 restored.
+        un_fail_runner = DeletingRunner(
+            agy_root,
+            listed=[{"name": "token-usage", "version": "1.6.0", "path": str(agy_root)}],
+            fail_after_mutation=["plugin uninstall"],
+            after_call=agy_apply,
+        )
+        with self.assertRaisesRegex(self_update.UpdateError, "previous version was restored"):
+            self_update._Helper(args_agy, runner=un_fail_runner)._install_verified_agy(
+                self._make_verified("agy", "1.7.0", seq=42), staged_agy, env=env_agy
+            )
+        self.assertEqual(json.loads((agy_root / "plugin.json").read_text())["version"], "1.6.0")
+        self.assertFalse((work_agy / "backup").exists())
+
+        # Post-mutation failure on install (files DID land!) confirms 1.7.0 and does NOT roll back.
+        inst_pm_runner = DeletingRunner(
+            agy_root,
+            listed=[{"name": "token-usage", "version": "1.6.0", "path": str(agy_root)}],
+            fail_after_mutation=[f"plugin install {staged_agy}"],
+            after_call=agy_apply,
+        )
+        h_pm = self_update._Helper(args_agy, runner=inst_pm_runner)
+        h_pm._install_verified_agy(self._make_verified("agy", "1.7.0", seq=43), staged_agy, env=env_agy)
+        self.assertEqual(h_pm.status["state"], "succeeded")
+        self.assertEqual(json.loads((agy_root / "plugin.json").read_text())["version"], "1.7.0")
+        self.assertFalse((work_agy / "backup").exists())
+
+        # Status-write failure during rollback must not abort rollback.
+        (agy_root / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.6.0"}))
+        rb_status_runner = DeletingRunner(
+            agy_root,
+            listed=[{"name": "token-usage", "version": "1.6.0", "path": str(agy_root)}],
+            fail_on=[f"plugin install {staged_agy}"],
+            after_call=agy_apply,
+        )
+        with mock.patch.object(self_update, "_write_status", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(self_update.UpdateError, "previous version was restored"):
+                self_update._Helper(args_agy, runner=rb_status_runner)._install_verified_agy(
+                    self._make_verified("agy", "1.7.0", seq=44), staged_agy, env=env_agy
+                )
+        self.assertEqual(json.loads((agy_root / "plugin.json").read_text())["version"], "1.6.0")
+
+        # 2. Claude: remote-to-local switch snapshots live SQLite & prefs, NEVER rolls back trust state,
+        #    and retains backup + exact local recovery command when restoration fails.
+        claude_cfg = self.home / ".claude-rec"
+        data_dir = claude_cfg / "plugins" / "data" / "token-usage-teds-token-usage"
+        data_dir.mkdir(parents=True)
+        db_path = data_dir / "history_index.sqlite3"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, tokens INT)")
+        conn.execute("INSERT INTO sessions VALUES ('s1', 42)")
+        conn.commit()
+        conn.close()
+        (data_dir / "preferences.json").write_text('{"theme":"dark"}')
+        sdir_cl = data_dir / "update"
+        tpath_cl = sdir_cl / "release-trust.json"
+        v_newer = self._make_verified("claude", "1.6.0", seq=50)
+        ts.observe_verified_release(tpath_cl, v_newer, installed_version="1.5.0")
+        trust_before = tpath_cl.read_text(encoding="utf-8")
+
+        old_cl = claude_cfg / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.5.0"
+        (old_cl / ".claude-plugin").mkdir(parents=True)
+        (old_cl / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.5.0"}))
+        staged_cl = self.base / "rec-staged-cl"
+        (staged_cl / ".claude-plugin").mkdir(parents=True)
+        (staged_cl / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.6.0"}))
+        env_cl = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(claude_cfg), "CLAUDE_PLUGIN_DATA": str(data_dir)}
+        work_parent = self_update._helper_work_parent("claude", env_cl, sdir_cl)
+        self.assertNotIn(data_dir.resolve(), work_parent.resolve().parents)
+        work_cl = work_parent / "job-1"
+        work_cl.mkdir(parents=True)
+        sp_cl = sdir_cl / "status.json"
+        sp_cl.write_text("{}")
+        args_cl = self_update._parse_helper_args(
+            [
+                "--run-helper", "--host", "claude", "--plugin-root", str(old_cl), "--cli", "/fake/claude",
+                "--plugin-id", "token-usage@teds-token-usage", "--marketplace", "teds-token-usage",
+                "--scope", "user", "--repo", "tytso/claude-token-usage", "--work-dir", str(work_cl),
+                "--status-file", str(sp_cl),
+            ]
+        )
+
+        # Simulate marketplace remove wiping CLAUDE_PLUGIN_DATA and marketplace add failing.
+        def cl_wipe(cmd, r):
+            joined = " ".join(cmd[1:])
+            if joined.startswith("plugin uninstall --keep-data"):
+                r.listed = []
+            elif joined == "plugin marketplace remove teds-token-usage":
+                r.marketplaces = []
+                # Wipe everything except update/release-trust.json to simulate partial host deletion
+                for p in (db_path, data_dir / "preferences.json"):
+                    if p.exists():
+                        p.unlink()
+
+        cl_runner = FakeRunner(
+            listed=[{"id": "token-usage@teds-token-usage", "version": "1.5.0", "scope": "user", "installPath": str(old_cl)}],
+            marketplaces=[{"name": "teds-token-usage", "source": "github", "repo": "tytso/claude-token-usage"}],
+            fail_on=["plugin marketplace add", "plugin marketplace add"],
+            after_call=cl_wipe,
+        )
+        with self.assertRaises(self_update.UpdateError) as ctx:
+            self_update._Helper(args_cl, runner=cl_runner)._install_verified_claude(
+                v_newer, staged_cl, env=env_cl, trust_path=tpath_cl
+            )
+        msg = str(ctx.exception)
+        self.assertIn("claude plugin marketplace add", msg)
+        self.assertIn("--scope user", msg)
+        self.assertIn("backup_claude_mp", msg)
+        # Missing SQLite DB and preferences were restored from the snapshot; trust record untouched!
+        self.assertTrue(db_path.is_file())
+        c2 = sqlite3.connect(str(db_path))
+        self.assertEqual(c2.execute("SELECT tokens FROM sessions WHERE id='s1'").fetchone()[0], 42)
+        c2.close()
+        self.assertEqual((data_dir / "preferences.json").read_text(), '{"theme":"dark"}')
+        self.assertEqual(tpath_cl.read_text(encoding="utf-8"), trust_before)
+
+        # 3. Codex first remote-to-local migration failure never falsely claims restored.
+        codex_home = self.home / ".codex-rec"
+        env_cx = {"HOME": str(self.home), "CODEX_HOME": str(codex_home), "TOKEN_USAGE_UPDATE_STATE_DIR": str(self.base / "state-cx-rec")}
+        old_cx = codex_home / "plugins" / "cache" / "teds-token-usage" / "token-usage" / "1.2.0"
+        (old_cx / ".codex-plugin").mkdir(parents=True)
+        (old_cx / ".codex-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.2.0"}))
+        staged_cx = self.base / "rec-staged-cx"
+        (staged_cx / ".codex-plugin").mkdir(parents=True)
+        (staged_cx / ".codex-plugin" / "plugin.json").write_text(json.dumps({"name": "token-usage", "version": "1.3.0"}))
+        work_cx = self.base / "rec-work-cx"
+        work_cx.mkdir()
+        sp_cx = self.base / "rec-status-cx.json"
+        sp_cx.write_text("{}")
+        args_cx = self_update._parse_helper_args(
+            [
+                "--run-helper", "--host", "codex", "--plugin-root", str(old_cx), "--cli", "/fake/codex",
+                "--plugin-id", "token-usage@teds-token-usage", "--marketplace", "teds-token-usage",
+                "--repo", "tytso/codex-token-usage", "--work-dir", str(work_cx), "--status-file", str(sp_cx),
+            ]
+        )
+        cx_runner = FakeRunner(
+            listed={
+                "installed": [
+                    {
+                        "pluginId": "token-usage@teds-token-usage",
+                        "version": "1.2.0",
+                        "cachePath": str(old_cx),
+                        "marketplaceSource": {"sourceType": "github", "source": "tytso/codex-token-usage"},
+                    }
+                ],
+                "available": [],
+            },
+            marketplaces={
+                "marketplaces": [
+                    {
+                        "name": "teds-token-usage",
+                        "root": "/remote/git",
+                        "marketplaceSource": {"sourceType": "github", "source": "tytso/codex-token-usage"},
+                    }
+                ]
+            },
+            fail_on=["plugin marketplace add", "plugin marketplace add"],
+        )
+        with self.assertRaises(self_update.UpdateError) as cx_ctx:
+            self_update._Helper(args_cx, runner=cx_runner)._install_verified_codex(
+                self._make_verified("codex", "1.3.0", seq=42), staged_cx, env=env_cx
+            )
+        cx_msg = str(cx_ctx.exception)
+        self.assertIn("NOT confirmed restored", cx_msg)
+        self.assertNotIn("was restored.", cx_msg)
+        self.assertIn("codex plugin marketplace add", cx_msg)
+        self.assertTrue((work_cx / "backup_codex_mp").is_dir())
 
     def test_claude_verified_local_install_remote_to_local_transition_keeps_data_and_prunes(self) -> None:
         claude_cfg = self.home / ".claude"

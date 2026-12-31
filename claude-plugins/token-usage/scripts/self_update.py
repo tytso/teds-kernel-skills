@@ -57,6 +57,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -1992,6 +1993,183 @@ def start_update(
         }
 
 
+def _helper_work_parent(host: str, environ: Mapping[str, str], sdir: Path) -> Path:
+    """Return a workspace parent directory outside any subtree the host may delete.
+
+    For Claude Code, removing a marketplace can delete ``CLAUDE_PLUGIN_DATA``,
+    so helper workspaces and rollback copies must live outside that subtree.
+    """
+    if host == "claude":
+        cfg_dir = _validated_dir_path(_env_str(environ, "CLAUDE_CONFIG_DIR"), environ) or (_home(environ) / ".claude")
+        data_root = _claude_data_dir(environ)
+        try:
+            sdir_res = sdir.resolve()
+            data_res = data_root.resolve()
+            if sdir_res == data_res or data_res in sdir_res.parents:
+                alt = cfg_dir / "plugins" / ".token-usage-update-work"
+                alt.mkdir(parents=True, exist_ok=True)
+                if hasattr(os, "chmod") and hasattr(os, "getuid"):
+                    os.chmod(alt, 0o700)
+                return alt
+        except OSError:
+            pass
+    return sdir
+
+
+def _claude_data_dir(environ: Mapping[str, str]) -> Path:
+    explicit = _validated_dir_path(_env_str(environ, "CLAUDE_PLUGIN_DATA"), environ)
+    if explicit is not None:
+        return explicit
+    cfg_dir = _validated_dir_path(_env_str(environ, "CLAUDE_CONFIG_DIR"), environ) or (_home(environ) / ".claude")
+    return cfg_dir / "plugins" / "data" / "token-usage-teds-token-usage"
+
+
+def _is_sqlite_filename(name: str) -> bool:
+    low = name.lower()
+    return low.endswith((".sqlite", ".sqlite3", ".db"))
+
+
+def _snapshot_sqlite_file(src: Path, dst: Path) -> None:
+    """Take a consistent online backup of a SQLite database."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    encoded = urllib.parse.quote(str(src.resolve()), safe="/:")
+    src_uri = f"file:{encoded}?mode=ro"
+    src_conn = sqlite3.connect(src_uri, uri=True, timeout=10.0)
+    try:
+        dst_conn = sqlite3.connect(str(dst), timeout=10.0)
+        try:
+            src_conn.backup(dst_conn)
+            dst_conn.commit()
+        finally:
+            dst_conn.close()
+    finally:
+        src_conn.close()
+
+
+def _snapshot_user_data(data_dir: Path, backup_dir: Path) -> List[str]:
+    """Snapshot private user data (with consistent SQLite backups) outside host-deletable dirs.
+
+    Skips transient lock/temp files and never treats ``release-trust.json`` as
+    rollbackable state. Returns the list of captured relative paths.
+    """
+    if backup_dir.exists():
+        shutil.rmtree(backup_dir)
+    if not data_dir.is_dir():
+        return []
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    if hasattr(os, "chmod") and hasattr(os, "getuid"):
+        os.chmod(backup_dir, 0o700)
+
+    captured: List[str] = []
+    sqlite_rels = set()
+    for cur, dirs, files in os.walk(data_dir):
+        cur_p = Path(cur)
+        rel_dir = cur_p.relative_to(data_dir)
+        dirs[:] = sorted(
+            d for d in dirs
+            if not (rel_dir == Path(".") and d == "update")
+            and not d.startswith("update-")
+        )
+        for fname in sorted(files):
+            if fname.endswith(("-wal", "-shm", "-journal")):
+                continue
+            rel = rel_dir / fname if rel_dir != Path(".") else Path(fname)
+            src = cur_p / fname
+            if src.is_symlink() or not src.is_file():
+                continue
+            if rel.name == "release-trust.json" or rel.name == ".update.lock":
+                continue
+            dst = backup_dir / rel
+            if _is_sqlite_filename(fname):
+                # Validate sqlite header before using sqlite3.backup so plain-text test
+                # fixtures or non-DB files named .sqlite3 are still safely copied as bytes.
+                try:
+                    with open(src, "rb") as fh:
+                        header = fh.read(16)
+                except OSError as exc:
+                    raise UpdateError(f"Could not read user data file {src} for backup: {exc}") from None
+                if header == b"SQLite format 3\x00":
+                    try:
+                        _snapshot_sqlite_file(src, dst)
+                    except (sqlite3.Error, OSError) as exc:
+                        raise UpdateError(f"Could not snapshot SQLite database {src}: {exc}") from None
+                    sqlite_rels.add(rel.as_posix())
+                    captured.append(rel.as_posix())
+                    continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy2(src, dst)
+            except OSError as exc:
+                raise UpdateError(f"Could not copy user data file {src} for backup: {exc}") from None
+            captured.append(rel.as_posix())
+
+    # Also capture update/status.json and update/update.log if present, never release-trust.json.
+    return captured
+
+
+def _verify_user_data_present(backup_dir: Path, data_dir: Path, captured: Sequence[str]) -> Tuple[bool, str]:
+    if not captured:
+        return True, ""
+    if not data_dir.is_dir():
+        return False, f"User data directory {data_dir} is missing."
+    for rel_s in captured:
+        target = data_dir / rel_s
+        if not target.is_file():
+            return False, f"User data file {target} is missing."
+    return True, ""
+
+
+def _restore_user_data_if_needed(backup_dir: Path, data_dir: Path, captured: Sequence[str]) -> Tuple[bool, str]:
+    """Restore missing private user data from backup without ever overwriting trust state."""
+    if not captured or not backup_dir.is_dir():
+        return True, ""
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        for rel_s in captured:
+            if Path(rel_s).name == "release-trust.json":
+                continue
+            src = backup_dir / rel_s
+            dst = data_dir / rel_s
+            if not src.is_file() or dst.is_file():
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            if _is_sqlite_filename(dst.name):
+                try:
+                    with open(dst, "rb") as fh:
+                        header = fh.read(16)
+                    if header == b"SQLite format 3\x00":
+                        conn = sqlite3.connect(str(dst), timeout=5.0)
+                        try:
+                            row = conn.execute("PRAGMA quick_check").fetchone()
+                            if not row or row[0] != "ok":
+                                return False, f"Restored SQLite database {dst} failed quick_check: {row!r}"
+                        finally:
+                            conn.close()
+                except (sqlite3.Error, OSError) as exc:
+                    return False, f"Could not verify restored SQLite database {dst}: {exc}"
+    except OSError as exc:
+        return False, f"Could not restore user data into {data_dir}: {exc}"
+    return _verify_user_data_present(backup_dir, data_dir, captured)
+
+
+def _format_observed_state(inv: Mapping[str, Any]) -> str:
+    if not inv.get("ok"):
+        return f"registration state unknown ({inv.get('error') or 'list failed'})"
+    entries = inv.get("plugin_entries") or []
+    if not entries:
+        return "no token-usage registration reported"
+    parts = []
+    for e in entries:
+        ident = e.get("id") or e.get("pluginId") or e.get("name") or PLUGIN_NAME
+        ver = e.get("version") or "unknown"
+        scope = e.get("scope")
+        parts.append(f"{ident} {ver}" + (f" [scope={scope}]" if scope else ""))
+    return "observed: " + ", ".join(parts)
+
+
 def _start_update_locked(
     *,
     host: str,
@@ -2017,7 +2195,8 @@ def _start_update_locked(
         spath = sdir / "status.json"
         log_path = sdir / "update.log"
         _rotate_log_if_needed(log_path)
-        work_dir = Path(tempfile.mkdtemp(prefix="update-", dir=str(sdir)))
+        work_parent = _helper_work_parent(host, environ, sdir)
+        work_dir = Path(tempfile.mkdtemp(prefix="update-", dir=str(work_parent)))
 
         # Stage a private copy of self_update and all trusted verifiers so the
         # helper runs under python -I independently of the replaced plugin dir.
@@ -2083,7 +2262,7 @@ def _start_update_locked(
                 "stdout": log_fh,
                 "stderr": subprocess.STDOUT,
                 "env": child_env,
-                "cwd": str(sdir),
+                "cwd": str(work_dir if host == "claude" else sdir),
                 "close_fds": True,
             }
             if os.name == "nt":
@@ -2253,6 +2432,28 @@ class _Helper:
         except (OSError, ValueError):
             self.status = {}
         self.status.update({"state": "running", "pid": os.getpid(), "host": args.host})
+
+    def _safe_stage(self, stage: str, message: str) -> Optional[str]:
+        print(f"[{_now_iso()}] {stage}: {message}", flush=True)
+        self.status.update({"stage": stage, "message": message})
+        try:
+            _write_status(self.status_file, self.status)
+            return None
+        except OSError as exc:
+            err = f"status write failed during {stage}: {exc}"
+            print(f"[{_now_iso()}] warning: {err}", flush=True)
+            return err
+
+    def _safe_finish(self, state: str, message: str, **extra: Any) -> Optional[str]:
+        print(f"[{_now_iso()}] {state}: {message}", flush=True)
+        self.status.update({"state": state, "message": message, "finished_at": _now_iso()}, **extra)
+        try:
+            _write_status(self.status_file, self.status)
+            return None
+        except OSError as exc:
+            err = f"status write failed during {state}: {exc}"
+            print(f"[{_now_iso()}] warning: {err}", flush=True)
+            return err
 
     def stage(self, stage: str, message: str) -> None:
         print(f"[{_now_iso()}] {stage}: {message}", flush=True)
@@ -2503,24 +2704,31 @@ class _Helper:
         sdir = state_dir("agy", environ)
 
         with _start_lock(sdir):
-            self._recheck_before_activation_locked(
+            preflight = self._recheck_before_activation_locked(
                 verified, host="agy", installed_root=root, env=environ, trust_path=trust_path
             )
+            prev_version = str(preflight["registration"].get("version") or "")
+            if not prev_version:
+                prev_version = str(read_local_manifest("agy", root).get("version") or "")
 
-            self.stage("validating", f"Validating verified token-usage {new_version}...")
+            self._safe_stage("validating", f"Validating verified token-usage {new_version}...")
             self.cli("plugin", "validate", "--strict", str(staged_root))
 
-            self.stage("backing_up", "Backing up the installed copy...")
+            self._safe_stage("backing_up", "Backing up the installed copy...")
             backup = work / "backup"
             if backup.exists():
                 shutil.rmtree(backup)
             shutil.copytree(root, backup, symlinks=True)
 
-            self.stage("uninstalling", "Uninstalling the old version...")
-            self.cli("plugin", "uninstall", PLUGIN_NAME)
-
-            self.stage("installing", f"Installing verified token-usage {new_version}...")
+            # Full rollback boundary starts before the FIRST destructive mutation.
+            confirmed_success = False
+            confirmed_rollback = False
+            status_warning: Optional[str] = None
             try:
+                self._safe_stage("uninstalling", "Uninstalling the old version...")
+                self.cli("plugin", "uninstall", PLUGIN_NAME)
+
+                self._safe_stage("installing", f"Installing verified token-usage {new_version}...")
                 self.cli("plugin", "install", str(staged_root))
                 post_inv = self._query_inventory("agy", environ)
                 ok, reason, details = _resolve_active_registration(
@@ -2536,8 +2744,9 @@ class _Helper:
                 files_ok, files_err = _verify_installed_files_match(staged_root, active_root)
                 if not files_ok:
                     raise UpdateError(files_err)
+                confirmed_success = True
                 refreshed = self._refresh_agy_mcp()
-                self.finish(
+                status_warning = self._safe_finish(
                     "succeeded",
                     f"Updated token-usage to {new_version}. "
                     + (
@@ -2549,16 +2758,64 @@ class _Helper:
                     restart_required=not refreshed,
                 )
             except Exception as exc:
-                self.stage("rolling_back", "Install failed; restoring the previous version...")
+                # State-verified recovery: a timeout, nonzero exit, or status-write
+                # error may still have activated the target version cleanly.
+                check_inv = self._query_inventory("agy", environ)
+                ok_new, _, det_new = _resolve_active_registration(
+                    "agy", check_inv, root, environ, expected_version=new_version
+                )
+                if ok_new:
+                    new_active = Path(det_new["path"]).resolve()
+                    f_ok, _ = _verify_installed_files_match(staged_root, new_active)
+                    if f_ok:
+                        confirmed_success = True
+                        refreshed = self._refresh_agy_mcp()
+                        self._safe_finish(
+                            "succeeded",
+                            f"Updated token-usage to {new_version} (logging error: {exc}). "
+                            + (
+                                "The MCP server was reloaded."
+                                if refreshed
+                                else "Restart token-usage_token-usage-mcp under MCP Servers settings (or restart Antigravity) to load it."
+                            ),
+                            to_version=new_version,
+                            restart_required=not refreshed,
+                        )
+                        shutil.rmtree(backup, ignore_errors=True)
+                        return
+
+                self._safe_stage("rolling_back", "Install failed; restoring the previous version...")
+                rollback_err: Optional[str] = None
                 try:
-                    self.cli("plugin", "install", str(backup))
+                    self.cli("plugin", "install", str(backup), check=True)
                 except UpdateError as exc2:
-                    raise UpdateError(
-                        f"{exc}; restoring the previous version also failed ({exc2}). "
-                        f"A backup is kept at {backup}; reinstall it with `agy plugin install {backup}`."
-                    ) from None
-                raise UpdateError(f"{exc}; the previous version was restored.") from None
-            shutil.rmtree(backup, ignore_errors=True)
+                    rollback_err = str(exc2)
+                rb_inv = self._query_inventory("agy", environ)
+                ok_old, reason_old, det_old = _resolve_active_registration(
+                    "agy",
+                    rb_inv,
+                    root,
+                    environ,
+                    expected_version=prev_version or None,
+                )
+                files_restored = False
+                if ok_old:
+                    files_restored, reason_old = _verify_installed_files_match(backup, Path(det_old["path"]).resolve())
+                if ok_old and files_restored:
+                    confirmed_rollback = True
+                    shutil.rmtree(backup, ignore_errors=True)
+                    raise UpdateError(f"{exc}; the previous version was restored.") from None
+                state_desc = _format_observed_state(rb_inv)
+                detail = rollback_err or reason_old or "restoration could not be verified"
+                raise UpdateError(
+                    f"{exc}; restoring the previous version also failed ({detail}; {state_desc}). "
+                    f"A backup is kept at {backup}; reinstall it with `agy plugin install {backup}`."
+                ) from None
+
+            if confirmed_success or confirmed_rollback:
+                shutil.rmtree(backup, ignore_errors=True)
+            if status_warning:
+                print(f"[{_now_iso()}] warning: {status_warning}", flush=True)
 
     @staticmethod
     def _claude_release_seq_key(name: str) -> Tuple[int, int, str]:
@@ -2601,6 +2858,8 @@ class _Helper:
             raise UpdateError("Could not resolve Claude Code local marketplace directory.")
         environ = _env(env)
         sdir = state_dir("claude", environ)
+        work = Path(self.args.work_dir)
+        data_dir = _claude_data_dir(environ)
         marketplace_name = self.args.marketplace or SUPPORTED_MARKETPLACE
         if marketplace_name != SUPPORTED_MARKETPLACE:
             raise UpdateError(
@@ -2608,6 +2867,7 @@ class _Helper:
             )
         plugin_id = f"{PLUGIN_NAME}@{marketplace_name}"
         scope_args = ["--scope", self.args.scope] if self.args.scope else []
+        scope_hint = f" --scope {self.args.scope}" if self.args.scope else ""
         running_root = Path(self.args.plugin_root).resolve()
 
         with _start_lock(sdir):
@@ -2624,6 +2884,8 @@ class _Helper:
             if os.path.lexists(str(mp_dir)) and os.path.islink(str(mp_dir)):
                 raise UpdateError(f"Refusing symlinked local marketplace path: {mp_dir}")
 
+            prev_reg = preflight["registration"]
+            prev_version = str(prev_reg.get("version") or "")
             parsed_mp = preflight["inventory"]["marketplaces"] or []
             existing_mp = None
             for item in parsed_mp:
@@ -2631,15 +2893,72 @@ class _Helper:
                     existing_mp = item
                     break
 
-            releases_dir = mp_dir / "releases"
-            releases_dir.mkdir(parents=True, exist_ok=True)
-            if hasattr(os, "chmod") and hasattr(os, "getuid"):
-                os.chmod(mp_dir, 0o700)
+            same_local_mp = (
+                isinstance(existing_mp, dict)
+                and existing_mp.get("source") == "directory"
+                and _same_path(existing_mp.get("path") or existing_mp.get("installLocation"), mp_dir)
+            )
 
+            # Place rollback copies outside CLAUDE_PLUGIN_DATA so marketplace
+            # removal cannot wipe our recovery artifacts.
+            recovery_parent = mp_dir.parent
+            recovery_parent.mkdir(parents=True, exist_ok=True)
+            rollback_mp = work / "backup_claude_mp"
+            backup_data_dir = work / "backup_claude_data"
+            try:
+                if data_dir.resolve() in work.resolve().parents or work.resolve() == data_dir.resolve():
+                    recovery_base = recovery_parent / f".recovery-{os.getpid()}"
+                    recovery_base.mkdir(parents=True, exist_ok=True)
+                    if hasattr(os, "chmod") and hasattr(os, "getuid"):
+                        os.chmod(recovery_base, 0o700)
+                    rollback_mp = recovery_base / "backup_claude_mp"
+                    backup_data_dir = recovery_base / "backup_claude_data"
+            except OSError:
+                pass
+
+            captured_data: List[str] = []
+            had_rollback_mp = False
+            if not same_local_mp and existing_mp is not None:
+                # Capture a usable local reinstall copy and consistent user-data snapshot
+                # BEFORE any metadata write or destructive CLI call.
+                captured_data = _snapshot_user_data(data_dir, backup_data_dir)
+                if rollback_mp.exists():
+                    shutil.rmtree(rollback_mp)
+                rb_rel_name = f"rollback-{prev_version or 'prev'}"
+                rb_rel_dir = rollback_mp / "releases" / rb_rel_name
+                rb_rel_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(running_root, rb_rel_dir, symlinks=True)
+                rb_meta = rollback_mp / ".claude-plugin"
+                rb_meta.mkdir(parents=True, exist_ok=True)
+                (rb_meta / "marketplace.json").write_text(
+                    json.dumps(
+                        {
+                            "name": marketplace_name,
+                            "owner": {"name": "Theodore Y. Ts'o"},
+                            "metadata": {
+                                "description": "Local rollback copy of token-usage",
+                                "version": prev_version or "0.0.0",
+                            },
+                            "plugins": [
+                                {
+                                    "name": PLUGIN_NAME,
+                                    "source": f"./releases/{rb_rel_name}",
+                                    "description": "Token usage and cost attribution for Claude Code",
+                                    "version": prev_version or "0.0.0",
+                                }
+                            ],
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                had_rollback_mp = True
+
+            releases_dir = mp_dir / "releases"
             rel_name = f"{seq}-{new_version}"
             target_rel = releases_dir / rel_name
             mp_meta_dir = mp_dir / ".claude-plugin"
-            mp_meta_dir.mkdir(parents=True, exist_ok=True)
             mp_json_path = mp_meta_dir / "marketplace.json"
             old_mp_json = mp_json_path.read_text(encoding="utf-8") if mp_json_path.is_file() else None
             previous_active_name: Optional[str] = None
@@ -2662,53 +2981,102 @@ class _Helper:
             except ValueError:
                 pass
 
-            # Stage into a fresh versioned subdirectory so running MCP/statusline
-            # files in the previous subdirectory are never overwritten in place.
-            stage_tmp = releases_dir / f".staging-{rel_name}-{os.getpid()}"
-            if stage_tmp.exists():
-                shutil.rmtree(stage_tmp)
-            shutil.copytree(staged_root, stage_tmp)
-            if target_rel.exists():
-                shutil.rmtree(target_rel)
-            os.replace(stage_tmp, target_rel)
-
-            mp_doc = {
-                "name": marketplace_name,
-                "owner": {"name": "Theodore Y. Ts'o"},
-                "metadata": {"description": "Verified local token-usage marketplace", "version": new_version},
-                "plugins": [
-                    {
-                        "name": PLUGIN_NAME,
-                        "source": f"./releases/{rel_name}",
-                        "description": "Token usage and cost attribution for Claude Code",
-                        "version": new_version,
-                    }
-                ],
-            }
-            mp_json_tmp = mp_meta_dir / f".marketplace.json.{os.getpid()}.tmp"
-            mp_json_tmp.write_text(json.dumps(mp_doc, indent=2) + "\n", encoding="utf-8")
-            os.replace(mp_json_tmp, mp_json_path)
-
-            same_local_mp = (
-                isinstance(existing_mp, dict)
-                and existing_mp.get("source") == "directory"
-                and _same_path(existing_mp.get("path") or existing_mp.get("installLocation"), mp_dir)
-            )
-
-            self.stage("installing", f"Installing verified {plugin_id} ({new_version}) locally...")
+            confirmed_success = False
+            confirmed_rollback = False
+            status_warning: Optional[str] = None
+            created_target_rel = False
             uninstalled = False
+
+            def _cleanup_claude_backups() -> None:
+                if had_rollback_mp and rollback_mp.exists():
+                    shutil.rmtree(rollback_mp, ignore_errors=True)
+                if backup_data_dir.exists():
+                    shutil.rmtree(backup_data_dir, ignore_errors=True)
+                parent = rollback_mp.parent
+                if parent != work and parent.name.startswith(".recovery-"):
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        pass
+
+            def _confirm_claude_target() -> Tuple[bool, str]:
+                post_inv = self._query_inventory("claude", environ, marketplace=marketplace_name)
+                if not post_inv.get("ok"):
+                    return False, str(post_inv.get("error") or "`claude plugin list --json` failed after install.")
+                ok, reason, details = _resolve_active_registration(
+                    "claude",
+                    post_inv,
+                    target_rel,
+                    environ,
+                    marketplace=marketplace_name,
+                    scope=self.args.scope or None,
+                    cli_cwd=getattr(self.args, "cli_cwd", "") or None,
+                    expected_version=new_version,
+                    expected_read_from=target_rel,
+                )
+                if not ok:
+                    return False, reason
+                active_install_path = details.get("install_path")
+                if active_install_path:
+                    f_ok, f_err = _verify_installed_files_match(staged_root, Path(active_install_path))
+                    if not f_ok:
+                        return False, f_err
+                rf_ok, rf_err = _verify_installed_files_match(staged_root, target_rel)
+                if not rf_ok:
+                    return False, rf_err
+                if captured_data:
+                    d_ok, d_err = _verify_user_data_present(backup_data_dir, data_dir, captured_data)
+                    if not d_ok:
+                        return False, d_err
+                keep = _claude_release_keep_names(
+                    post_inv, releases_dir, rel_name, previous_active_name, running_rel_name
+                )
+                if keep is not None:
+                    self._prune_old_claude_releases(releases_dir, keep)
+                return True, ""
+
             try:
+                # Full rollback boundary begins before staging into mp_dir and metadata writes.
+                releases_dir.mkdir(parents=True, exist_ok=True)
+                if hasattr(os, "chmod") and hasattr(os, "getuid"):
+                    os.chmod(mp_dir, 0o700)
+                mp_meta_dir.mkdir(parents=True, exist_ok=True)
+
+                stage_tmp = releases_dir / f".staging-{rel_name}-{os.getpid()}"
+                if stage_tmp.exists():
+                    shutil.rmtree(stage_tmp)
+                shutil.copytree(staged_root, stage_tmp)
+                if target_rel.exists():
+                    shutil.rmtree(target_rel)
+                os.replace(stage_tmp, target_rel)
+                created_target_rel = True
+
+                mp_doc = {
+                    "name": marketplace_name,
+                    "owner": {"name": "Theodore Y. Ts'o"},
+                    "metadata": {"description": "Verified local token-usage marketplace", "version": new_version},
+                    "plugins": [
+                        {
+                            "name": PLUGIN_NAME,
+                            "source": f"./releases/{rel_name}",
+                            "description": "Token usage and cost attribution for Claude Code",
+                            "version": new_version,
+                        }
+                    ],
+                }
+                mp_json_tmp = mp_meta_dir / f".marketplace.json.{os.getpid()}.tmp"
+                mp_json_tmp.write_text(json.dumps(mp_doc, indent=2) + "\n", encoding="utf-8")
+                os.replace(mp_json_tmp, mp_json_path)
+
+                self._safe_stage("installing", f"Installing verified {plugin_id} ({new_version}) locally...")
                 if same_local_mp:
                     self.cli("plugin", "marketplace", "update", marketplace_name)
                     self.cli("plugin", "update", plugin_id, *scope_args)
                 else:
                     if existing_mp is not None:
-                        # CRITICAL: always pass --keep-data so CLAUDE_PLUGIN_DATA (history_index.sqlite3) survives!
+                        # CRITICAL: always pass --keep-data so CLAUDE_PLUGIN_DATA survives!
                         self.cli("plugin", "uninstall", "--keep-data", plugin_id, *scope_args)
                         uninstalled = True
-                        # Re-list to prove zero remaining registrations reference this marketplace
-                        # before removing it (removing a marketplace with another scope still
-                        # registered can delete CLAUDE_PLUGIN_DATA).
                         after_un_inv = self._query_inventory("claude", environ, marketplace=marketplace_name)
                         if not after_un_inv.get("ok"):
                             raise UpdateError(
@@ -2728,59 +3096,141 @@ class _Helper:
                     self.cli("plugin", "marketplace", "add", str(mp_dir))
                     self.cli("plugin", "install", plugin_id, *scope_args)
 
-                # Verify Claude Code registered the new local version and active files match.
-                post_inv = self._query_inventory("claude", environ, marketplace=marketplace_name)
-                if not post_inv.get("ok"):
-                    raise UpdateError(str(post_inv.get("error") or "`claude plugin list --json` failed after install."))
-                ok, reason, details = _resolve_active_registration(
-                    "claude",
-                    post_inv,
-                    target_rel,
-                    environ,
-                    marketplace=marketplace_name,
-                    scope=self.args.scope or None,
-                    cli_cwd=getattr(self.args, "cli_cwd", "") or None,
-                    expected_version=new_version,
-                    expected_read_from=target_rel,
-                )
-                if not ok:
-                    raise UpdateError(reason)
-                active_install_path = details.get("install_path")
-                if active_install_path:
-                    files_ok, files_err = _verify_installed_files_match(staged_root, Path(active_install_path))
-                    if not files_ok:
-                        raise UpdateError(files_err)
-                rf_ok, rf_err = _verify_installed_files_match(staged_root, target_rel)
-                if not rf_ok:
-                    raise UpdateError(rf_err)
+                ok_post, reason_post = _confirm_claude_target()
+                if not ok_post:
+                    raise UpdateError(reason_post)
 
-                keep = _claude_release_keep_names(
-                    post_inv, releases_dir, rel_name, previous_active_name, running_rel_name
-                )
-                if keep is not None:
-                    self._prune_old_claude_releases(releases_dir, keep)
-                self.finish(
+                confirmed_success = True
+                status_warning = self._safe_finish(
                     "succeeded",
                     f"Updated {plugin_id} to {new_version}. Restart Claude Code to load it.",
                     to_version=new_version,
                     restart_required=True,
                 )
             except Exception as exc:
-                if old_mp_json is not None:
-                    mp_json_path.write_text(old_mp_json, encoding="utf-8")
+                # Re-query before rolling back in case a command mutated state before exiting nonzero.
+                ok_new, _ = _confirm_claude_target()
+                if ok_new:
+                    confirmed_success = True
+                    self._safe_finish(
+                        "succeeded",
+                        f"Updated {plugin_id} to {new_version} (logging error: {exc}). Restart Claude Code to load it.",
+                        to_version=new_version,
+                        restart_required=True,
+                    )
+                    _cleanup_claude_backups()
+                    return
+
+                self._safe_stage("rolling_back", "Install failed; restoring the previous local state...")
+                # Restore user data only if missing/damaged; never roll back release-trust.json.
+                data_ok, data_err = _restore_user_data_if_needed(backup_data_dir, data_dir, captured_data)
+
+                if old_mp_json is not None and mp_meta_dir.is_dir():
+                    try:
+                        mp_json_path.write_text(old_mp_json, encoding="utf-8")
+                    except OSError:
+                        pass
+
+                rb_err: Optional[str] = None
                 if same_local_mp and old_mp_json is not None:
                     try:
-                        self.cli("plugin", "marketplace", "update", marketplace_name, check=False)
-                        self.cli("plugin", "update", plugin_id, *scope_args, check=False)
-                    except UpdateError:
-                        pass
-                detail = (
-                    "Data was kept via --keep-data; re-run `claude plugin install "
-                    f"{plugin_id}` to restore."
-                    if uninstalled
-                    else "Local marketplace metadata was restored."
-                )
-                raise UpdateError(f"{exc}; {detail}") from None
+                        self.cli("plugin", "marketplace", "update", marketplace_name, check=True)
+                        self.cli("plugin", "update", plugin_id, *scope_args, check=True)
+                    except UpdateError as exc2:
+                        rb_err = str(exc2)
+                    rb_inv = self._query_inventory("claude", environ, marketplace=marketplace_name)
+                    ok_old, reason_old, _ = _resolve_active_registration(
+                        "claude",
+                        rb_inv,
+                        running_root,
+                        environ,
+                        marketplace=marketplace_name,
+                        scope=self.args.scope or None,
+                        cli_cwd=getattr(self.args, "cli_cwd", "") or None,
+                        expected_version=prev_version or None,
+                    )
+                    if ok_old and data_ok:
+                        if created_target_rel and target_rel.exists():
+                            shutil.rmtree(target_rel, ignore_errors=True)
+                        confirmed_rollback = True
+                        _cleanup_claude_backups()
+                        raise UpdateError(f"{exc}; previous local Claude Code state was restored.") from None
+                    state_desc = _format_observed_state(rb_inv)
+                    raise UpdateError(
+                        f"{exc}; restoring previous local state failed "
+                        f"({rb_err or reason_old or data_err}; {state_desc}). "
+                        f"Re-run `claude plugin marketplace update {marketplace_name}` and "
+                        f"`claude plugin update {plugin_id}{scope_hint}`."
+                    ) from None
+
+                if had_rollback_mp:
+                    rb_inv = self._query_inventory(
+                        "claude", environ, marketplace=marketplace_name, include_marketplaces=True
+                    )
+                    has_mp = any(
+                        isinstance(m, dict) and m.get("name") == marketplace_name
+                        for m in (rb_inv.get("marketplaces") or [])
+                    )
+                    if rb_inv.get("marketplace_ok") and not has_mp:
+                        try:
+                            self.cli("plugin", "marketplace", "add", str(rollback_mp), check=True)
+                            self.cli("plugin", "install", plugin_id, *scope_args, check=True)
+                        except UpdateError as exc2:
+                            rb_err = str(exc2)
+                    elif rb_inv.get("marketplace_ok") and has_mp and not rb_inv.get("plugin_entries"):
+                        # Marketplace is registered locally (or pointing elsewhere); only reinstall if it matches rollback_mp.
+                        mp_entry = next(
+                            (m for m in (rb_inv.get("marketplaces") or []) if m.get("name") == marketplace_name),
+                            {},
+                        )
+                        if _same_path(mp_entry.get("path") or mp_entry.get("installLocation"), rollback_mp):
+                            try:
+                                self.cli("plugin", "install", plugin_id, *scope_args, check=True)
+                            except UpdateError as exc2:
+                                rb_err = str(exc2)
+                    rb_after = self._query_inventory("claude", environ, marketplace=marketplace_name)
+                    rb_rel = rollback_mp / "releases" / f"rollback-{prev_version or 'prev'}"
+                    ok_old, reason_old, _ = _resolve_active_registration(
+                        "claude",
+                        rb_after,
+                        rb_rel,
+                        environ,
+                        marketplace=marketplace_name,
+                        scope=self.args.scope or None,
+                        cli_cwd=getattr(self.args, "cli_cwd", "") or None,
+                        expected_version=prev_version or None,
+                        expected_read_from=rb_rel,
+                    )
+                    if ok_old and data_ok:
+                        confirmed_rollback = True
+                        raise UpdateError(
+                            f"{exc}; previous version {prev_version or 'copy'} was restored locally from {rollback_mp} "
+                            "(kept on disk so Claude Code can continue reading it)."
+                        ) from None
+                    state_desc = _format_observed_state(rb_after)
+                    recovery_note = (
+                        f"Local recovery copy is kept at {rollback_mp}"
+                        + (f" and user data backup at {backup_data_dir}" if captured_data else "")
+                        + f". Restore locally with: `claude plugin marketplace add \"{rollback_mp}\"` "
+                        + f"and `claude plugin install {plugin_id}{scope_hint}`."
+                    )
+                    raise UpdateError(
+                        f"{exc}; automatic restoration failed "
+                        f"({rb_err or reason_old or data_err}; {state_desc}). {recovery_note}"
+                    ) from None
+
+                rb_after = self._query_inventory("claude", environ, marketplace=marketplace_name)
+                state_desc = _format_observed_state(rb_after)
+                raise UpdateError(
+                    f"{exc}; restoration could not be completed ({state_desc}). "
+                    f"Re-add local marketplace `{mp_dir}` with `claude plugin marketplace add \"{mp_dir}\"` "
+                    f"and run `claude plugin install {plugin_id}{scope_hint}`."
+                ) from None
+
+            if confirmed_success or confirmed_rollback:
+                _cleanup_claude_backups()
+            if status_warning:
+                print(f"[{_now_iso()}] warning: {status_warning}", flush=True)
 
     def _install_verified_codex(
         self,
@@ -2818,30 +3268,13 @@ class _Helper:
             if os.path.lexists(str(mp_dir)) and os.path.islink(str(mp_dir)):
                 raise UpdateError(f"Refusing symlinked local marketplace path: {mp_dir}")
 
+            prev_version = str(preflight["registration"].get("version") or "")
             items = preflight["inventory"]["marketplaces"] or []
             existing_mp = None
             for item in items:
                 if isinstance(item, dict) and item.get("name") == marketplace_name:
                     existing_mp = item
                     break
-
-            mp_dir.parent.mkdir(parents=True, exist_ok=True)
-            backup_mp = work / "backup_codex_mp"
-            if backup_mp.exists():
-                shutil.rmtree(backup_mp)
-            had_prev_mp = mp_dir.is_dir()
-            if had_prev_mp:
-                shutil.copytree(mp_dir, backup_mp)
-
-            stage_mp = mp_dir.parent / f".staging-{marketplace_name}-{os.getpid()}"
-            if stage_mp.exists():
-                shutil.rmtree(stage_mp)
-            shutil.copytree(staged_root, stage_mp)
-            if mp_dir.exists():
-                shutil.rmtree(mp_dir)
-            os.replace(stage_mp, mp_dir)
-            if hasattr(os, "chmod") and hasattr(os, "getuid"):
-                os.chmod(mp_dir, 0o700)
 
             src_info = existing_mp.get("marketplaceSource") if isinstance(existing_mp, dict) else None
             same_local_mp = (
@@ -2850,18 +3283,29 @@ class _Helper:
                 and _same_path(src_info.get("source") or existing_mp.get("root"), mp_dir)
             )
 
-            self.stage("installing", f"Installing verified {plugin_id} ({new_version}) locally...")
-            try:
-                if not same_local_mp:
-                    if existing_mp is not None:
-                        self.cli("plugin", "marketplace", "remove", marketplace_name)
-                    self.cli("plugin", "marketplace", "add", str(mp_dir))
-                self.cli("plugin", "add", plugin_id)
+            backup_mp = work / "backup_codex_mp"
+            if backup_mp.exists():
+                shutil.rmtree(backup_mp)
+            had_prev_mp = mp_dir.is_dir()
+            has_rollback_copy = False
+            if had_prev_mp:
+                shutil.copytree(mp_dir, backup_mp, symlinks=True)
+                has_rollback_copy = True
+            elif running_root.is_dir():
+                # First remote-to-local migration: capture running copy so rollback
+                # can restore locally without touching the network.
+                shutil.copytree(running_root, backup_mp, symlinks=True)
+                has_rollback_copy = True
 
+            confirmed_success = False
+            confirmed_rollback = False
+            status_warning: Optional[str] = None
+            expected_cache = _codex_cache_dir(environ) / marketplace_name / PLUGIN_NAME / new_version
+
+            def _confirm_codex_target() -> Tuple[bool, str]:
                 post_inv = self._query_inventory("codex", environ, marketplace=marketplace_name)
                 if not post_inv.get("ok"):
-                    raise UpdateError(str(post_inv.get("error") or "`codex plugin list --json` failed after install."))
-                expected_cache = _codex_cache_dir(environ) / marketplace_name / PLUGIN_NAME / new_version
+                    return False, str(post_inv.get("error") or "`codex plugin list --json` failed after install.")
                 ok, reason, details = _resolve_active_registration(
                     "codex",
                     post_inv,
@@ -2873,23 +3317,122 @@ class _Helper:
                     require_cache_exists=True,
                 )
                 if not ok:
-                    raise UpdateError(reason)
+                    return False, reason
                 active_cache = details.get("cache_path") or expected_cache
-                files_ok, files_err = _verify_installed_files_match(staged_root, Path(active_cache))
-                if not files_ok:
-                    raise UpdateError(files_err)
-                self.finish(
+                f_ok, f_err = _verify_installed_files_match(staged_root, Path(active_cache))
+                if not f_ok:
+                    return False, f_err
+                return True, ""
+
+            try:
+                # Full rollback boundary begins before replacing mp_dir.
+                mp_dir.parent.mkdir(parents=True, exist_ok=True)
+                stage_mp = mp_dir.parent / f".staging-{marketplace_name}-{os.getpid()}"
+                if stage_mp.exists():
+                    shutil.rmtree(stage_mp)
+                shutil.copytree(staged_root, stage_mp)
+                if mp_dir.exists():
+                    shutil.rmtree(mp_dir)
+                os.replace(stage_mp, mp_dir)
+                if hasattr(os, "chmod") and hasattr(os, "getuid"):
+                    os.chmod(mp_dir, 0o700)
+
+                self._safe_stage("installing", f"Installing verified {plugin_id} ({new_version}) locally...")
+                if not same_local_mp:
+                    if existing_mp is not None:
+                        self.cli("plugin", "marketplace", "remove", marketplace_name)
+                    self.cli("plugin", "marketplace", "add", str(mp_dir))
+                self.cli("plugin", "add", plugin_id)
+
+                ok_post, reason_post = _confirm_codex_target()
+                if not ok_post:
+                    raise UpdateError(reason_post)
+
+                confirmed_success = True
+                status_warning = self._safe_finish(
                     "succeeded",
                     f"Updated {plugin_id} to {new_version}. Start a new Codex session to load it.",
                     to_version=new_version,
                     restart_required=True,
                 )
             except Exception as exc:
-                if had_prev_mp and backup_mp.is_dir():
-                    shutil.rmtree(mp_dir, ignore_errors=True)
-                    shutil.copytree(backup_mp, mp_dir)
-                raise UpdateError(f"{exc}; previous local Codex marketplace state was restored.") from None
-            shutil.rmtree(backup_mp, ignore_errors=True)
+                ok_new, _ = _confirm_codex_target()
+                if ok_new:
+                    confirmed_success = True
+                    self._safe_finish(
+                        "succeeded",
+                        f"Updated {plugin_id} to {new_version} (logging error: {exc}). Start a new Codex session to load it.",
+                        to_version=new_version,
+                        restart_required=True,
+                    )
+                    if backup_mp.exists():
+                        shutil.rmtree(backup_mp, ignore_errors=True)
+                    return
+
+                self._safe_stage("rolling_back", "Install failed; restoring the previous local Codex state...")
+                rb_err: Optional[str] = None
+                if has_rollback_copy and backup_mp.is_dir():
+                    try:
+                        if mp_dir.exists():
+                            shutil.rmtree(mp_dir)
+                        shutil.copytree(backup_mp, mp_dir, symlinks=True)
+                        if not same_local_mp:
+                            rb_mp_inv = self._query_inventory(
+                                "codex", environ, marketplace=marketplace_name, include_marketplaces=True
+                            )
+                            has_mp = any(
+                                isinstance(m, dict) and m.get("name") == marketplace_name
+                                for m in (rb_mp_inv.get("marketplaces") or [])
+                            )
+                            if rb_mp_inv.get("marketplace_ok") and has_mp:
+                                self.cli("plugin", "marketplace", "remove", marketplace_name, check=True)
+                            self.cli("plugin", "marketplace", "add", str(mp_dir), check=True)
+                        self.cli("plugin", "add", plugin_id, check=True)
+                    except (OSError, UpdateError) as exc2:
+                        rb_err = str(exc2)
+
+                rb_inv = self._query_inventory("codex", environ, marketplace=marketplace_name)
+                prev_cache = (
+                    _codex_cache_dir(environ) / marketplace_name / PLUGIN_NAME / prev_version
+                    if prev_version
+                    else running_root
+                )
+                ok_old, reason_old, det_old = _resolve_active_registration(
+                    "codex",
+                    rb_inv,
+                    prev_cache,
+                    environ,
+                    marketplace=marketplace_name,
+                    expected_version=prev_version or None,
+                    expected_mp_dir=mp_dir if has_rollback_copy else None,
+                    require_cache_exists=True,
+                )
+                files_restored = False
+                if ok_old and has_rollback_copy:
+                    files_restored, reason_old = _verify_installed_files_match(
+                        backup_mp, Path(det_old.get("cache_path") or prev_cache)
+                    )
+                if ok_old and files_restored and not rb_err:
+                    confirmed_rollback = True
+                    shutil.rmtree(backup_mp, ignore_errors=True)
+                    raise UpdateError(f"{exc}; previous local Codex marketplace state was restored.") from None
+
+                state_desc = _format_observed_state(rb_inv)
+                backup_note = (
+                    f"Backup is kept at {backup_mp}. Restore locally with: "
+                    f"`codex plugin marketplace add \"{backup_mp}\"` and `codex plugin add {plugin_id}`."
+                    if has_rollback_copy and backup_mp.is_dir()
+                    else "No local rollback backup was available."
+                )
+                raise UpdateError(
+                    f"{exc}; previous Codex state was NOT confirmed restored "
+                    f"({rb_err or reason_old}; {state_desc}). {backup_note}"
+                ) from None
+
+            if confirmed_success or confirmed_rollback:
+                shutil.rmtree(backup_mp, ignore_errors=True)
+            if status_warning:
+                print(f"[{_now_iso()}] warning: {status_warning}", flush=True)
 
     # -- agy / claude / codex verified entry points ------------------------
 
