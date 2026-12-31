@@ -851,13 +851,62 @@ def build_statusline_command(
     return f"python3 {shlex.quote(script_path)}"
 
 
+_CLAUDE_STATUSLINE_PATH_RE = re.compile(
+    r"teds-token-usage/(?:releases/[^/\"'\s]+|token-usage/[^/\"'\s]+)/scripts/statusline\.py"
+)
+
+
 def _is_our_statusline_command(command: Any, script_path: Path) -> bool:
     if not isinstance(command, str) or not command.strip():
         return False
     norm_cmd = os.path.normcase(command.strip())
     if os.path.normcase(str(script_path)) in norm_cmd:
         return True
-    return "token-usage/scripts/statusline.py" in norm_cmd.replace("\\", "/")
+    slash_cmd = norm_cmd.replace("\\", "/")
+    return "token-usage/scripts/statusline.py" in slash_cmd or bool(
+        _CLAUDE_STATUSLINE_PATH_RE.search(slash_cmd)
+    )
+
+
+def ensure_claude_statusline_synced(
+    plugin_root: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Re-point an existing token-usage statusLine to the active plugin root on startup.
+
+    Honors ``TOKEN_USAGE_DISABLE_PREFS_WRITE``, ``get_profile_isolation_warning()``,
+    custom user statusLine commands, and saved previous settings under ``_settings_lock()``.
+    """
+    environ = env if env is not None else os.environ
+    if env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE", env=environ):
+        return {"synced": False, "changed": False, "skipped": "prefs_write_disabled", "error": None}
+    iso_warn = get_profile_isolation_warning(env=environ)
+    if iso_warn is not None:
+        return {"synced": False, "changed": False, "skipped": "profile_isolation", "error": iso_warn}
+    try:
+        with _settings_lock(env=environ):
+            settings_path = get_claude_settings_path(env=environ)
+            raw = _read_settings(settings_path)
+            if raw is None:
+                return {"synced": True, "changed": False, "skipped": "no_settings", "error": None}
+            current = raw.get("statusLine")
+            script_path = get_statusline_script_path(plugin_root=plugin_root, env=environ)
+            if not isinstance(current, Mapping) or not _is_our_statusline_command(
+                current.get("command"), script_path
+            ):
+                # Never overwrite a custom user statusLine command on startup.
+                return {"synced": True, "changed": False, "skipped": "custom_or_absent", "error": None}
+            prefs = load_preferences(env=environ)
+            if not prefs.get("statusline"):
+                return {"synced": True, "changed": False, "skipped": "disabled", "error": None}
+            return sync_claude_statusline(
+                True,
+                plugin_root=plugin_root,
+                env=environ,
+                previous_statusline=prefs.get("previous_statusline"),
+            )
+    except (OSError, PermissionError, TimeoutError, ValueError) as exc:
+        return {"synced": False, "changed": False, "error": str(exc)}
 
 
 def _read_settings(settings_path: Path) -> Optional[Dict[str, Any]]:

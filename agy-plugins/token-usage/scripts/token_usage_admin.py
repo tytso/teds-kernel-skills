@@ -212,6 +212,14 @@ def _find_installed_admins_by_harness() -> Dict[str, List[Path]]:
                 _add("claude", child / "scripts" / "token_usage_admin.py")
         except OSError:
             pass
+    claude_local_mp = claude_base / "plugins" / "local-marketplaces" / "teds-token-usage" / "releases"
+    if claude_local_mp.is_dir():
+        try:
+            children = sorted((c for c in claude_local_mp.iterdir() if c.is_dir()), key=_semver_key, reverse=True)
+            for child in children:
+                _add("claude", child / "scripts" / "token_usage_admin.py")
+        except OSError:
+            pass
 
     codex_base = Path(os.environ.get("CODEX_HOME") or str(HOME / ".codex"))
     codex_cache = codex_base / "plugins" / "cache" / "teds-token-usage" / "token-usage"
@@ -222,6 +230,9 @@ def _find_installed_admins_by_harness() -> Dict[str, List[Path]]:
                 _add("codex", child / "scripts" / "token_usage_admin.py")
         except OSError:
             pass
+    codex_local_mp = codex_base / "plugins" / "local-marketplaces" / "teds-token-usage"
+    if codex_local_mp.is_dir():
+        _add("codex", codex_local_mp / "scripts" / "token_usage_admin.py")
 
     # 2. Fallback hint paths for the installing harness (e.g. dev/custom install).
     if DEFAULT_HARNESS in by_harness:

@@ -4154,5 +4154,82 @@ assert(String(r.fill.className).includes('ok'), r.fill.className);
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
+class TestStatuslineMigrationAndAdminCleanup(unittest.TestCase):
+    def test_ensure_claude_statusline_synced_migrates_and_respects_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / "home"
+            cfg = home / ".claude"
+            cfg.mkdir(parents=True)
+            data = base / "data"
+            data.mkdir()
+            env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(cfg), "CLAUDE_PLUGIN_DATA": str(data)}
+
+            new_root = base / "new-plugin"
+            (new_root / "scripts").mkdir(parents=True)
+            (new_root / "scripts" / "statusline.py").write_text("# new\n", encoding="utf-8")
+
+            # Enable statusline pref pointing to an old release path
+            preferences.save_preferences({"statusline": True}, env=env)
+            settings_path = cfg / "settings.json"
+            old_cmd = f"python3 {cfg}/plugins/local-marketplaces/teds-token-usage/releases/10-1.6.0/scripts/statusline.py"
+            settings_path.write_text(json.dumps({"statusLine": {"type": "command", "command": old_cmd}}), encoding="utf-8")
+
+            # Write-guard disables mutation
+            res_guarded = preferences.ensure_claude_statusline_synced(
+                plugin_root=new_root,
+                env={**env, "TOKEN_USAGE_DISABLE_PREFS_WRITE": "1"},
+            )
+            self.assertEqual(res_guarded.get("skipped"), "prefs_write_disabled")
+            self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8"))["statusLine"]["command"], old_cmd)
+
+            # Migrates old teds-token-usage/releases/... path to active root
+            res_ok = preferences.ensure_claude_statusline_synced(plugin_root=new_root, env=env)
+            self.assertTrue(res_ok.get("synced"))
+            self.assertTrue(res_ok.get("changed"))
+            updated_cmd = json.loads(settings_path.read_text(encoding="utf-8"))["statusLine"]["command"]
+            self.assertIn(str(new_root / "scripts" / "statusline.py"), updated_cmd)
+
+            # Custom user statusLine command is never overwritten on startup
+            custom_cmd = "my-custom-statusline --color"
+            settings_path.write_text(json.dumps({"statusLine": {"type": "command", "command": custom_cmd}}), encoding="utf-8")
+            res_custom = preferences.ensure_claude_statusline_synced(plugin_root=new_root, env=env)
+            self.assertEqual(res_custom.get("skipped"), "custom_or_absent")
+            self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8"))["statusLine"]["command"], custom_cmd)
+
+    def test_prepare_uninstall_remove_state_imports_shutil_and_protects_scratch_override(self) -> None:
+        import subprocess
+
+        admin_script = Path(__file__).resolve().parents[1] / "scripts" / "token_usage_admin.py"
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / "home"
+            cfg = home / ".claude"
+            live_mp = cfg / "plugins" / "local-marketplaces" / "teds-token-usage"
+            live_mp.mkdir(parents=True)
+            (live_mp / "sentinel.txt").write_text("live", encoding="utf-8")
+            scratch_data = base / "scratch-data"
+            scratch_data.mkdir()
+            env = {**os.environ, "HOME": str(home), "CLAUDE_CONFIG_DIR": str(cfg)}
+
+            # Scratch --plugin-data outside active profile must NOT delete live marketplace
+            proc1 = subprocess.run(
+                [sys.executable, str(admin_script), "--plugin-data", str(scratch_data), "prepare-uninstall", "--yes", "--remove-state", "--format", "json"],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(proc1.returncode, 0, proc1.stderr or proc1.stdout)
+            self.assertTrue((live_mp / "sentinel.txt").is_file())
+
+            # Normal profile-scoped prepare-uninstall --yes --remove-state removes live_mp cleanly
+            proc2 = subprocess.run(
+                [sys.executable, str(admin_script), "prepare-uninstall", "--yes", "--remove-state", "--format", "json"],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr or proc2.stdout)
+            out2 = json.loads(proc2.stdout)
+            self.assertTrue(out2.get("local_marketplace_removed"))
+            self.assertFalse(live_mp.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

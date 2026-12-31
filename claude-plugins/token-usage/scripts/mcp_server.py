@@ -1644,6 +1644,12 @@ def main() -> int:
     if sync and sync.get("error"):
         print(f"[token-usage mcp] could not add panel permission rules: {sync['error']}", file=sys.stderr)
     try:
+        sl_sync = preferences.ensure_claude_statusline_synced()
+        if sl_sync and sl_sync.get("error"):
+            print(f"[token-usage mcp] could not re-sync statusLine: {sl_sync['error']}", file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+    try:
         for raw_line in sys.stdin:
             line = raw_line.strip()
             if not line:

@@ -901,6 +901,78 @@ def _same_path(a: Any, b: Path) -> bool:
         return False
 
 
+def local_marketplace_dir(host: str, env: Optional[Mapping[str, str]] = None) -> Optional[Path]:
+    """Return the per-profile private local marketplace directory for Claude/Codex."""
+    environ = _env(env)
+    if host == "claude":
+        cfg_dir = _validated_dir_path(_env_str(environ, "CLAUDE_CONFIG_DIR"), environ) or (_home(environ) / ".claude")
+        return cfg_dir / "plugins" / "local-marketplaces" / "teds-token-usage"
+    if host == "codex":
+        codex_home = _validated_dir_path(_env_str(environ, "CODEX_HOME"), environ) or (_home(environ) / ".codex")
+        return codex_home / "plugins" / "local-marketplaces" / "teds-token-usage"
+    return None
+
+
+SUPPORTED_MARKETPLACE = "teds-token-usage"
+MANAGED_CHECK_TIMEOUT_SECONDS = 10
+
+
+def _extract_json_list(data: Any, *wrapper_keys: str) -> Optional[List[Any]]:
+    """Return a list from raw JSON array or known dict wrapper keys, else None."""
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in wrapper_keys:
+            if key in data and isinstance(data[key], list):
+                return data[key]
+    return None
+
+
+def _is_git_checkout(path: Path, *, stop_dirs: Sequence[Path] = ()) -> bool:
+    """Return True if path sits inside a Git repository, worktree, or monorepo checkout.
+
+    Stops ancestor walks before entering any proven host-managed plugin root in
+    ``stop_dirs`` so a dotfiles repo at ``$HOME/.git`` never blocks updates of
+    host-installed plugins.
+    """
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        return False
+    stops = set()
+    for d in stop_dirs:
+        try:
+            stops.add(Path(d).resolve())
+        except OSError:
+            pass
+    for candidate in (resolved, *resolved.parents):
+        if candidate in stops:
+            return False
+        git_marker = candidate / ".git"
+        if git_marker.is_dir() or git_marker.is_file():
+            return True
+    return False
+
+
+def _host_managed_stop_dirs(host: str, environ: Mapping[str, str]) -> List[Path]:
+    """Return parent directories above which host-managed installs shouldn't walk for .git."""
+    stops: List[Path] = []
+    if host == "agy":
+        stops.append(_home(environ) / ".gemini" / "config" / "plugins")
+    elif host == "claude":
+        cfg_dir = _validated_dir_path(_env_str(environ, "CLAUDE_CONFIG_DIR"), environ) or (_home(environ) / ".claude")
+        stops.append(cfg_dir / "plugins" / "cache")
+        stops.append(cfg_dir / "plugins" / "local-marketplaces")
+        stops.append(cfg_dir / "plugins")
+    elif host == "codex":
+        codex_home = _validated_dir_path(_env_str(environ, "CODEX_HOME"), environ) or (_home(environ) / ".codex")
+        stops.append(codex_home / "plugins" / "cache")
+        stops.append(codex_home / "plugins" / "local-marketplaces")
+        stops.append(codex_home / "plugins")
+    stops.append(_home(environ))
+    return stops
+
+
 def managed_install(
     host: str,
     plugin_root: Path,
@@ -910,11 +982,20 @@ def managed_install(
     """Return (ok, reason, details): is plugin_root the host-managed install?
 
     Updating a plugin that was loaded from a source checkout (workspace
-    discovery, --plugin-dir, a local marketplace) would replace the
-    published copy instead, or delete the user's work, so it is refused.
+    discovery, --plugin-dir, a Git checkout/worktree, or a monorepo root)
+    would replace the published copy instead, or delete the user's work, so
+    it is refused.
     """
     environ = _env(env)
     cfg = _host_config(host)
+    root = Path(plugin_root).resolve()
+    stop_dirs = _host_managed_stop_dirs(host, environ)
+    if _is_git_checkout(root, stop_dirs=stop_dirs):
+        return (
+            False,
+            f"This copy ({root}) is inside a Git checkout or worktree; refusing automatic update.",
+            {},
+        )
     cli, cli_reason = _find_cli_with_reason(host, environ)
     if not cli:
         return (
@@ -922,7 +1003,6 @@ def managed_install(
             cli_reason or f"The `{cfg['cli']}` CLI was not found on PATH (set {cfg['cli_env'][0]}).",
             {},
         )
-    root = Path(plugin_root).resolve()
 
     if host == "codex":
         codex_home = Path(_env_str(environ, "CODEX_HOME") or (_home(environ) / ".codex")).expanduser()
@@ -934,23 +1014,61 @@ def managed_install(
         parts = rel.parts
         if len(parts) < 2 or parts[1] != PLUGIN_NAME:
             return False, f"Unexpected Codex plugin cache path {root}.", {"cli": cli}
-        return True, "", {"cli": cli, "marketplace": parts[0], "plugin_id": f"{PLUGIN_NAME}@{parts[0]}"}
+        marketplace = parts[0]
+        if marketplace != SUPPORTED_MARKETPLACE:
+            return (
+                False,
+                f"Unsupported Codex marketplace {marketplace!r}; expected {SUPPORTED_MARKETPLACE!r}.",
+                {"cli": cli},
+            )
+        if not root.is_dir():
+            return False, f"Codex plugin cache directory does not exist: {root}.", {"cli": cli}
+        list_cmd = [cli, "plugin", "list", "--marketplace", marketplace, "--json"]
+        try:
+            proc = _run(list_cmd, runner=runner, timeout=MANAGED_CHECK_TIMEOUT_SECONDS)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"Could not run `{' '.join(list_cmd[1:])}`: {exc}", {"cli": cli}
+        if proc.returncode != 0:
+            return (
+                False,
+                f"`codex plugin list --marketplace {marketplace} --json` failed: "
+                f"{(proc.stderr or proc.stdout).strip()[:300]}",
+                {"cli": cli},
+            )
+        try:
+            parsed = json.loads(proc.stdout)
+        except ValueError:
+            return False, "`codex plugin list --json` did not return JSON.", {"cli": cli}
+        listed = _extract_json_list(parsed, "installed", "plugins")
+        if listed is None:
+            return False, "`codex plugin list --json` returned an unexpected JSON shape.", {"cli": cli}
+        plugin_id = f"{PLUGIN_NAME}@{marketplace}"
+        matched = [
+            e for e in listed
+            if isinstance(e, dict) and e.get("pluginId") == plugin_id
+        ]
+        if not matched:
+            return (
+                False,
+                f"Codex does not report {plugin_id} as installed (stale cache at {root}).",
+                {"cli": cli},
+            )
+        return True, "", {"cli": cli, "marketplace": marketplace, "plugin_id": plugin_id}
 
     args = [cli, "plugin", "list", "--json"]
     try:
-        proc = _run(args, runner=runner)
+        proc = _run(args, runner=runner, timeout=MANAGED_CHECK_TIMEOUT_SECONDS)
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"Could not run `{' '.join(args[1:])}`: {exc}", {"cli": cli}
     if proc.returncode != 0:
         return False, f"`{cfg['cli']} plugin list --json` failed: {(proc.stderr or proc.stdout).strip()[:300]}", {"cli": cli}
     try:
-        listed = json.loads(proc.stdout)
+        parsed = json.loads(proc.stdout)
     except ValueError:
         return False, f"`{cfg['cli']} plugin list --json` did not return JSON.", {"cli": cli}
-    if isinstance(listed, dict):
-        listed = listed.get("plugins") or listed.get("installed") or []
-    if not isinstance(listed, list):
-        listed = []
+    listed = _extract_json_list(parsed, "plugins", "installed")
+    if listed is None:
+        return False, f"`{cfg['cli']} plugin list --json` returned an unexpected JSON shape.", {"cli": cli}
 
     for entry in listed:
         if not isinstance(entry, dict):
@@ -960,14 +1078,27 @@ def managed_install(
                 return True, "", {"cli": cli, "plugin_id": PLUGIN_NAME}
         elif host == "claude":
             pid = entry.get("id")
-            if isinstance(pid, str) and pid.split("@", 1)[0] == PLUGIN_NAME and _same_path(entry.get("installPath"), root):
-                marketplace = pid.split("@", 1)[1] if "@" in pid else cfg.get("marketplace", "")
-                return True, "", {
-                    "cli": cli,
-                    "plugin_id": pid,
-                    "marketplace": marketplace,
-                    "scope": entry.get("scope"),
-                }
+            if not isinstance(pid, str) or pid.split("@", 1)[0] != PLUGIN_NAME:
+                continue
+            marketplace = pid.split("@", 1)[1] if "@" in pid else cfg.get("marketplace", "")
+            matches_install = _same_path(entry.get("installPath"), root)
+            matches_read_from = bool(entry.get("readFromFolder")) and _same_path(entry.get("readFromFolder"), root)
+            if not (matches_install or matches_read_from):
+                continue
+            if marketplace != SUPPORTED_MARKETPLACE:
+                return (
+                    False,
+                    f"Unsupported Claude Code marketplace {marketplace!r}; expected {SUPPORTED_MARKETPLACE!r}.",
+                    {"cli": cli},
+                )
+            return True, "", {
+                "cli": cli,
+                "plugin_id": pid,
+                "marketplace": marketplace,
+                "scope": entry.get("scope"),
+                "install_path": entry.get("installPath"),
+                "read_from_folder": entry.get("readFromFolder"),
+            }
     return (
         False,
         f"This copy ({root}) is not the {cfg['display']}-installed plugin; it looks like a development "
@@ -1551,6 +1682,432 @@ class _Helper:
                 f"Staged plugin version {staged_manifest.get('version')!r} does not match signed manifest version {entry.version!r}"
             )
         return verified, staged_root
+
+    # -- Verified local installation adapters (private until Patch 10) -----
+
+    def _recheck_before_activation_locked(
+        self,
+        verified: Any,
+        *,
+        host: str,
+        installed_root: Path,
+        trust_path: Optional[Path] = None,
+    ) -> None:
+        """Revalidate trust invariants and installed version while holding the single lock.
+
+        Calls ``trust_state.observe_verified_release_locked()`` (no recursive
+        locking) so concurrent trust advances, epoch retirements, or manual
+        installs of a newer version abort cleanly before any host mutation.
+        """
+        installed_raw = read_local_manifest(host, installed_root).get("version")
+        installed = parse_version(installed_raw)
+        if installed is None:
+            raise UpdateError(f"Could not read a valid installed version from {installed_root}.")
+        new_version = verified.host_entry.version
+        parsed_new = parse_version(new_version)
+        if not parsed_new or parsed_new <= installed:
+            raise UpdateError(
+                f"Verified version {new_version!r} is not newer than the installed version {installed_raw!r}."
+            )
+        if trust_path is not None:
+            helper_dir = Path(__file__).resolve().parent
+            sys.modules.setdefault("self_update", sys.modules[__name__])
+            ts = _load_local_module("trust_state", helper_dir)
+            try:
+                outcome = ts.observe_verified_release_locked(
+                    trust_path,
+                    verified,
+                    installed_version=str(installed_raw),
+                )
+            except ts.TrustStateError as exc:
+                raise UpdateError(str(exc)) from None
+            if not outcome.should_install:
+                raise UpdateError(
+                    f"Verified release version {new_version!r} is not newer than installed version {installed_raw!r}."
+                )
+
+    def _install_verified_agy(
+        self,
+        verified: Any,
+        staged_root: Path,
+        env: Optional[Mapping[str, str]] = None,
+        *,
+        trust_path: Optional[Path] = None,
+    ) -> None:
+        work = Path(self.args.work_dir)
+        root = Path(self.args.plugin_root)
+        new_version = verified.host_entry.version
+        sdir = state_dir("agy", env)
+
+        with _start_lock(sdir):
+            self._recheck_before_activation_locked(
+                verified, host="agy", installed_root=root, trust_path=trust_path
+            )
+
+            self.stage("validating", f"Validating verified token-usage {new_version}...")
+            self.cli("plugin", "validate", "--strict", str(staged_root))
+
+            # Inspect current registration before mutating anything on disk.
+            pre_proc = self.cli("plugin", "list", "--json", check=True)
+            try:
+                pre_listed = _extract_json_list(json.loads(pre_proc.stdout), "plugins", "installed")
+            except ValueError:
+                pre_listed = None
+            if pre_listed is None:
+                raise UpdateError("`agy plugin list --json` returned invalid or unexpected JSON before install.")
+
+            self.stage("backing_up", "Backing up the installed copy...")
+            backup = work / "backup"
+            if backup.exists():
+                shutil.rmtree(backup)
+            shutil.copytree(root, backup, symlinks=True)
+
+            self.stage("uninstalling", "Uninstalling the old version...")
+            self.cli("plugin", "uninstall", PLUGIN_NAME)
+
+            self.stage("installing", f"Installing verified token-usage {new_version}...")
+            try:
+                self.cli("plugin", "install", str(staged_root))
+                post_proc = self.cli("plugin", "list", "--json", check=True)
+                try:
+                    post_listed = _extract_json_list(json.loads(post_proc.stdout), "plugins", "installed")
+                except ValueError:
+                    post_listed = None
+                if post_listed is None:
+                    raise UpdateError("`agy plugin list --json` returned invalid or unexpected JSON after install.")
+                matched = [
+                    e for e in post_listed
+                    if isinstance(e, dict) and e.get("name") == PLUGIN_NAME and e.get("version") == new_version
+                ]
+                if not matched:
+                    raise UpdateError(
+                        f"Antigravity did not report {PLUGIN_NAME} at verified version {new_version} after install."
+                    )
+                refreshed = self._refresh_agy_mcp()
+                self.finish(
+                    "succeeded",
+                    f"Updated token-usage to {new_version}. "
+                    + (
+                        "The MCP server was reloaded."
+                        if refreshed
+                        else "Restart token-usage_token-usage-mcp under MCP Servers settings (or restart Antigravity) to load it."
+                    ),
+                    to_version=new_version,
+                    restart_required=not refreshed,
+                )
+            except Exception as exc:
+                self.stage("rolling_back", "Install failed; restoring the previous version...")
+                try:
+                    self.cli("plugin", "install", str(backup))
+                except UpdateError as exc2:
+                    raise UpdateError(
+                        f"{exc}; restoring the previous version also failed ({exc2}). "
+                        f"A backup is kept at {backup}; reinstall it with `agy plugin install {backup}`."
+                    ) from None
+                raise UpdateError(f"{exc}; the previous version was restored.") from None
+            shutil.rmtree(backup, ignore_errors=True)
+
+    @staticmethod
+    def _claude_release_seq_key(name: str) -> Tuple[int, int, str]:
+        prefix = name.split("-", 1)[0]
+        if prefix.isdigit():
+            return (1, int(prefix), name)
+        return (0, 0, name)
+
+    @staticmethod
+    def _prune_old_claude_releases(releases_dir: Path, keep_names: Sequence[str], *, retain_extra: int = 0) -> None:
+        if not releases_dir.is_dir():
+            return
+        keep = {n for n in keep_names if n}
+        inactive = []
+        for child in releases_dir.iterdir():
+            # Ignore dot-prefixed staging/metadata directories.
+            if child.name.startswith(".") or not child.is_dir():
+                continue
+            if child.name in keep:
+                continue
+            inactive.append(child)
+        # Sort inactive releases by numeric sequence descending so 9 -> 10 -> 11
+        # and 99 -> 100 -> 101 prune strictly oldest-first.
+        inactive.sort(key=lambda p: _Helper._claude_release_seq_key(p.name), reverse=True)
+        for child in inactive[retain_extra:]:
+            shutil.rmtree(child, ignore_errors=True)
+
+    def _install_verified_claude(
+        self,
+        verified: Any,
+        staged_root: Path,
+        env: Optional[Mapping[str, str]] = None,
+        *,
+        trust_path: Optional[Path] = None,
+    ) -> None:
+        new_version = verified.host_entry.version
+        seq = verified.release_sequence
+        mp_dir = local_marketplace_dir("claude", env)
+        if mp_dir is None:
+            raise UpdateError("Could not resolve Claude Code local marketplace directory.")
+        sdir = state_dir("claude", env)
+        marketplace_name = self.args.marketplace or SUPPORTED_MARKETPLACE
+        if marketplace_name != SUPPORTED_MARKETPLACE:
+            raise UpdateError(
+                f"Unsupported Claude Code marketplace {marketplace_name!r}; expected {SUPPORTED_MARKETPLACE!r}."
+            )
+        plugin_id = f"{PLUGIN_NAME}@{marketplace_name}"
+        scope_args = ["--scope", self.args.scope] if self.args.scope else []
+        running_root = Path(self.args.plugin_root).resolve()
+
+        with _start_lock(sdir):
+            self._recheck_before_activation_locked(
+                verified, host="claude", installed_root=running_root, trust_path=trust_path
+            )
+            if os.path.lexists(str(mp_dir)) and os.path.islink(str(mp_dir)):
+                raise UpdateError(f"Refusing symlinked local marketplace path: {mp_dir}")
+
+            # Inspect existing marketplace registration with check=True BEFORE mutating files.
+            mp_list_proc = self.cli("plugin", "marketplace", "list", "--json", check=True)
+            try:
+                parsed_mp = _extract_json_list(json.loads(mp_list_proc.stdout), "marketplaces")
+            except ValueError:
+                parsed_mp = None
+            if parsed_mp is None:
+                raise UpdateError("`claude plugin marketplace list --json` returned invalid or unexpected JSON.")
+            existing_mp = None
+            for item in parsed_mp:
+                if isinstance(item, dict) and item.get("name") == marketplace_name:
+                    existing_mp = item
+                    break
+
+            releases_dir = mp_dir / "releases"
+            releases_dir.mkdir(parents=True, exist_ok=True)
+            if hasattr(os, "chmod") and hasattr(os, "getuid"):
+                os.chmod(mp_dir, 0o700)
+
+            rel_name = f"{seq}-{new_version}"
+            target_rel = releases_dir / rel_name
+            mp_meta_dir = mp_dir / ".claude-plugin"
+            mp_meta_dir.mkdir(parents=True, exist_ok=True)
+            mp_json_path = mp_meta_dir / "marketplace.json"
+            old_mp_json = mp_json_path.read_text(encoding="utf-8") if mp_json_path.is_file() else None
+            previous_active_name: Optional[str] = None
+            if old_mp_json is not None:
+                try:
+                    old_mp_doc = json.loads(old_mp_json)
+                    for p in old_mp_doc.get("plugins", []):
+                        if isinstance(p, dict) and p.get("name") == PLUGIN_NAME:
+                            src_str = str(p.get("source") or "")
+                            if src_str.startswith("./releases/"):
+                                previous_active_name = src_str[len("./releases/"):].strip("/")
+                            break
+                except ValueError:
+                    pass
+            running_rel_name: Optional[str] = None
+            try:
+                rel_to_releases = running_root.relative_to(releases_dir.resolve())
+                if rel_to_releases.parts:
+                    running_rel_name = rel_to_releases.parts[0]
+            except ValueError:
+                pass
+
+            # Stage into a fresh versioned subdirectory so running MCP/statusline
+            # files in the previous subdirectory are never overwritten in place.
+            stage_tmp = releases_dir / f".staging-{rel_name}-{os.getpid()}"
+            if stage_tmp.exists():
+                shutil.rmtree(stage_tmp)
+            shutil.copytree(staged_root, stage_tmp)
+            if target_rel.exists():
+                shutil.rmtree(target_rel)
+            os.replace(stage_tmp, target_rel)
+
+            mp_doc = {
+                "name": marketplace_name,
+                "owner": {"name": "Theodore Y. Ts'o"},
+                "metadata": {"description": "Verified local token-usage marketplace", "version": new_version},
+                "plugins": [
+                    {
+                        "name": PLUGIN_NAME,
+                        "source": f"./releases/{rel_name}",
+                        "description": "Token usage and cost attribution for Claude Code",
+                        "version": new_version,
+                    }
+                ],
+            }
+            mp_json_tmp = mp_meta_dir / f".marketplace.json.{os.getpid()}.tmp"
+            mp_json_tmp.write_text(json.dumps(mp_doc, indent=2) + "\n", encoding="utf-8")
+            os.replace(mp_json_tmp, mp_json_path)
+
+            same_local_mp = (
+                isinstance(existing_mp, dict)
+                and existing_mp.get("source") == "directory"
+                and _same_path(existing_mp.get("path") or existing_mp.get("installLocation"), mp_dir)
+            )
+
+            self.stage("installing", f"Installing verified {plugin_id} ({new_version}) locally...")
+            uninstalled = False
+            try:
+                if same_local_mp:
+                    self.cli("plugin", "marketplace", "update", marketplace_name)
+                    self.cli("plugin", "update", plugin_id, *scope_args)
+                else:
+                    if existing_mp is not None:
+                        # CRITICAL: always pass --keep-data so CLAUDE_PLUGIN_DATA (history_index.sqlite3) survives!
+                        self.cli("plugin", "uninstall", "--keep-data", plugin_id, *scope_args)
+                        uninstalled = True
+                        self.cli("plugin", "marketplace", "remove", marketplace_name)
+                    self.cli("plugin", "marketplace", "add", str(mp_dir))
+                    self.cli("plugin", "install", plugin_id, *scope_args)
+
+                # Verify Claude Code registered the new local version.
+                verify_proc = self.cli("plugin", "list", "--json", check=True)
+                try:
+                    listed = _extract_json_list(json.loads(verify_proc.stdout), "plugins", "installed")
+                except ValueError:
+                    listed = None
+                if listed is None:
+                    raise UpdateError("`claude plugin list --json` returned invalid or unexpected JSON after install.")
+                matched = [
+                    e for e in listed
+                    if isinstance(e, dict)
+                    and e.get("id") == plugin_id
+                    and e.get("version") == new_version
+                    and (not self.args.scope or e.get("scope") == self.args.scope)
+                ]
+                if not matched:
+                    raise UpdateError(
+                        f"Claude Code did not report {plugin_id} at verified version {new_version} after install."
+                    )
+
+                keep = [n for n in (rel_name, previous_active_name, running_rel_name) if n]
+                self._prune_old_claude_releases(releases_dir, keep)
+                self.finish(
+                    "succeeded",
+                    f"Updated {plugin_id} to {new_version}. Restart Claude Code to load it.",
+                    to_version=new_version,
+                    restart_required=True,
+                )
+            except Exception as exc:
+                if old_mp_json is not None:
+                    mp_json_path.write_text(old_mp_json, encoding="utf-8")
+                if same_local_mp and old_mp_json is not None:
+                    try:
+                        self.cli("plugin", "marketplace", "update", marketplace_name, check=False)
+                        self.cli("plugin", "update", plugin_id, *scope_args, check=False)
+                    except UpdateError:
+                        pass
+                detail = (
+                    "Data was kept via --keep-data; re-run `claude plugin install "
+                    f"{plugin_id}` to restore."
+                    if uninstalled
+                    else "Local marketplace metadata was restored."
+                )
+                raise UpdateError(f"{exc}; {detail}") from None
+
+    def _install_verified_codex(
+        self,
+        verified: Any,
+        staged_root: Path,
+        env: Optional[Mapping[str, str]] = None,
+        *,
+        trust_path: Optional[Path] = None,
+    ) -> None:
+        new_version = verified.host_entry.version
+        mp_dir = local_marketplace_dir("codex", env)
+        if mp_dir is None:
+            raise UpdateError("Could not resolve Codex local marketplace directory.")
+        sdir = state_dir("codex", env)
+        work = Path(self.args.work_dir)
+        marketplace_name = self.args.marketplace or SUPPORTED_MARKETPLACE
+        if marketplace_name != SUPPORTED_MARKETPLACE:
+            raise UpdateError(
+                f"Unsupported Codex marketplace {marketplace_name!r}; expected {SUPPORTED_MARKETPLACE!r}."
+            )
+        plugin_id = f"{PLUGIN_NAME}@{marketplace_name}"
+        running_root = Path(self.args.plugin_root).resolve()
+
+        with _start_lock(sdir):
+            self._recheck_before_activation_locked(
+                verified, host="codex", installed_root=running_root, trust_path=trust_path
+            )
+            if os.path.lexists(str(mp_dir)) and os.path.islink(str(mp_dir)):
+                raise UpdateError(f"Refusing symlinked local marketplace path: {mp_dir}")
+
+            # Inspect existing marketplace registration with check=True BEFORE mutating files.
+            mp_list_proc = self.cli("plugin", "marketplace", "list", "--json", check=True)
+            try:
+                items = _extract_json_list(json.loads(mp_list_proc.stdout), "marketplaces")
+            except ValueError:
+                items = None
+            if items is None:
+                raise UpdateError("`codex plugin marketplace list --json` returned invalid or unexpected JSON.")
+            existing_mp = None
+            for item in items:
+                if isinstance(item, dict) and item.get("name") == marketplace_name:
+                    existing_mp = item
+                    break
+
+            mp_dir.parent.mkdir(parents=True, exist_ok=True)
+            backup_mp = work / "backup_codex_mp"
+            if backup_mp.exists():
+                shutil.rmtree(backup_mp)
+            had_prev_mp = mp_dir.is_dir()
+            if had_prev_mp:
+                shutil.copytree(mp_dir, backup_mp)
+
+            stage_mp = mp_dir.parent / f".staging-{marketplace_name}-{os.getpid()}"
+            if stage_mp.exists():
+                shutil.rmtree(stage_mp)
+            shutil.copytree(staged_root, stage_mp)
+            if mp_dir.exists():
+                shutil.rmtree(mp_dir)
+            os.replace(stage_mp, mp_dir)
+            if hasattr(os, "chmod") and hasattr(os, "getuid"):
+                os.chmod(mp_dir, 0o700)
+
+            src_info = existing_mp.get("marketplaceSource") if isinstance(existing_mp, dict) else None
+            same_local_mp = (
+                isinstance(src_info, dict)
+                and src_info.get("sourceType") == "local"
+                and _same_path(src_info.get("source") or existing_mp.get("root"), mp_dir)
+            )
+
+            self.stage("installing", f"Installing verified {plugin_id} ({new_version}) locally...")
+            try:
+                if not same_local_mp:
+                    if existing_mp is not None:
+                        self.cli("plugin", "marketplace", "remove", marketplace_name)
+                    self.cli("plugin", "marketplace", "add", str(mp_dir))
+                self.cli("plugin", "add", plugin_id)
+
+                verify_proc = self.cli("plugin", "list", "--marketplace", marketplace_name, "--json", check=True)
+                try:
+                    installed_list = _extract_json_list(json.loads(verify_proc.stdout), "installed", "plugins")
+                except ValueError:
+                    installed_list = None
+                if installed_list is None:
+                    raise UpdateError("`codex plugin list --json` returned invalid or unexpected JSON after install.")
+                matched = [
+                    e for e in installed_list
+                    if isinstance(e, dict)
+                    and e.get("pluginId") == plugin_id
+                    and e.get("version") == new_version
+                    and isinstance(e.get("marketplaceSource"), dict)
+                    and e["marketplaceSource"].get("sourceType") == "local"
+                ]
+                if not matched:
+                    raise UpdateError(
+                        f"Codex did not report {plugin_id} cached at verified local version {new_version}."
+                    )
+                self.finish(
+                    "succeeded",
+                    f"Updated {plugin_id} to {new_version}. Start a new Codex session to load it.",
+                    to_version=new_version,
+                    restart_required=True,
+                )
+            except Exception as exc:
+                if had_prev_mp and backup_mp.is_dir():
+                    shutil.rmtree(mp_dir, ignore_errors=True)
+                    shutil.copytree(backup_mp, mp_dir)
+                raise UpdateError(f"{exc}; previous local Codex marketplace state was restored.") from None
+            shutil.rmtree(backup_mp, ignore_errors=True)
 
     # -- agy ---------------------------------------------------------------
 

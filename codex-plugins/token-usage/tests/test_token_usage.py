@@ -3456,5 +3456,36 @@ class TestContextWindowWarnings(unittest.TestCase):
         self.assertEqual(ctx_node_high["props"]["color"], "status-limit")
 
 
+class TestCodexAdminCleanup(unittest.TestCase):
+    def test_prepare_uninstall_remove_state_imports_shutil_and_protects_scratch_override(self) -> None:
+        admin_script = Path(__file__).resolve().parents[1] / "scripts" / "token_usage_admin.py"
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / "home"
+            codex_home = home / ".codex"
+            live_mp = codex_home / "plugins" / "local-marketplaces" / "teds-token-usage"
+            live_mp.mkdir(parents=True)
+            (live_mp / "sentinel.txt").write_text("live", encoding="utf-8")
+            scratch_data = base / "scratch-data"
+            scratch_data.mkdir()
+            env = {**os.environ, "HOME": str(home), "CODEX_HOME": str(codex_home)}
+
+            proc1 = subprocess.run(
+                [sys.executable, str(admin_script), "--plugin-data", str(scratch_data), "prepare-uninstall", "--yes", "--remove-state", "--format", "json"],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(proc1.returncode, 0, proc1.stderr or proc1.stdout)
+            self.assertTrue((live_mp / "sentinel.txt").is_file())
+
+            proc2 = subprocess.run(
+                [sys.executable, str(admin_script), "prepare-uninstall", "--yes", "--remove-state", "--format", "json"],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr or proc2.stdout)
+            out2 = json.loads(proc2.stdout)
+            self.assertTrue(out2.get("local_marketplace_removed"))
+            self.assertFalse(live_mp.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

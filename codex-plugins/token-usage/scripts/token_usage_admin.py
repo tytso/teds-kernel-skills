@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -211,6 +212,14 @@ def _find_installed_admins_by_harness() -> Dict[str, List[Path]]:
                 _add("claude", child / "scripts" / "token_usage_admin.py")
         except OSError:
             pass
+    claude_local_mp = claude_base / "plugins" / "local-marketplaces" / "teds-token-usage" / "releases"
+    if claude_local_mp.is_dir():
+        try:
+            children = sorted((c for c in claude_local_mp.iterdir() if c.is_dir()), key=_semver_key, reverse=True)
+            for child in children:
+                _add("claude", child / "scripts" / "token_usage_admin.py")
+        except OSError:
+            pass
 
     codex_base = Path(os.environ.get("CODEX_HOME") or str(HOME / ".codex"))
     codex_cache = codex_base / "plugins" / "cache" / "teds-token-usage" / "token-usage"
@@ -221,6 +230,9 @@ def _find_installed_admins_by_harness() -> Dict[str, List[Path]]:
                 _add("codex", child / "scripts" / "token_usage_admin.py")
         except OSError:
             pass
+    codex_local_mp = codex_base / "plugins" / "local-marketplaces" / "teds-token-usage"
+    if codex_local_mp.is_dir():
+        _add("codex", codex_local_mp / "scripts" / "token_usage_admin.py")
 
     # 2. Fallback hint paths for the installing harness (e.g. dev/custom install).
     if DEFAULT_HARNESS in by_harness:
@@ -1504,6 +1516,32 @@ def _cmd_prepare_uninstall(args: argparse.Namespace, env: Dict[str, str]) -> int
         summary["state_dir_removed"] = removed_state
         if state_err:
             summary["errors"].append(f"state_dir: {state_err}")
+
+        import self_update
+        local_mp = self_update.local_marketplace_dir("codex", env)
+        if local_mp is not None and os.path.lexists(str(local_mp)):
+            # Never remove the live profile's local marketplace when TOKEN_USAGE_PLUGIN_DATA
+            # / --plugin-data points at a scratch directory outside the active Codex home.
+            codex_root = preferences.get_codex_home(env=env).resolve()
+            explicit_scratch = bool((env.get("TOKEN_USAGE_PLUGIN_DATA") or "").strip()) and not (
+                codex_root == state_dir.resolve() or codex_root in state_dir.resolve().parents
+            )
+            if explicit_scratch:
+                summary["warnings"].append(
+                    f"Skipping local marketplace removal ({local_mp}) because --plugin-data is outside {codex_root}."
+                )
+            else:
+                try:
+                    mst = os.lstat(str(local_mp))
+                    if unified_rollup._is_reparse_or_symlink(mst) or not stat.S_ISDIR(mst.st_mode):
+                        summary["errors"].append(f"local_marketplace: refusing unsafe path {local_mp}")
+                    elif hasattr(os, "getuid") and mst.st_uid != os.getuid():
+                        summary["errors"].append(f"local_marketplace: not owned by current user ({local_mp})")
+                    else:
+                        shutil.rmtree(local_mp)
+                        summary["local_marketplace_removed"] = True
+                except OSError as exc:
+                    summary["errors"].append(f"local_marketplace: {exc}")
 
     if getattr(args, "format", "text") == "json":
         print(json.dumps(summary, indent=2))
