@@ -154,7 +154,22 @@ or skills must therefore bump its version above the last published version on
 Check `git diff origin/main..HEAD` before bumping: if an unpushed commit on
 the current branch already bumped a variant's version above `origin/main`, do
 **not** bump it again for follow-up or amended commits, and do not add legacy
-migration code for unpublished intermediate versions.
+migration code for unpublished intermediate versions. (If an unpushed series
+starts with a patch bump and later adds a new feature before release, promote
+that bump to a minor bump instead.)
+
+Follow Semantic Versioning (`MAJOR.MINOR.PATCH`) when choosing the next
+version:
+
+- **Patch (`X.Y.Z` → `X.Y.(Z+1)`)**: bug fixes, security or hardening fixes,
+  small UI/UX polish, model-catalog or documentation updates, and behavioral
+  fixes that do not add a new user-facing feature or tool/CLI surface.
+- **Minor (`X.Y.Z` → `X.(Y+1).0`)**: backwards-compatible new user-facing
+  features, new MCP tools or CLI subcommands, or major architectural
+  additions (for example, cost attribution, unified cross-harness rollups, or
+  verified self-updates).
+- **Major (`X.Y.Z` → `(X+1).0.0`)**: breaking changes to user-facing
+  interfaces, configuration, or upgrade compatibility.
 
 Each variant records its version in three places, which must agree:
 
