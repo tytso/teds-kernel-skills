@@ -62,6 +62,9 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
 - **Optional prompt-free panel**: You can let the panel call the plugin's
   read-only tools without asking each time. This is off by default. See
   [Panel permissions](#panel-permissions).
+- **Self update**: When a new version of the plugin is available you can
+  easily upgrade to the latest version.  The update is digitally signed
+  using post-quantum cryptography.
 - **Zero extra dependencies**: Uses standard Python 3 (3.9+) only — nothing
   extra to install.
 

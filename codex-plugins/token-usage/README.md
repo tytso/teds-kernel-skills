@@ -49,6 +49,9 @@ Please send bug reports to [https://github.com/tytso/teds-kernel-skills/issues](
 - **Dashboards**: Get the report in chat, as a Markdown dashboard, or as a
   standalone HTML page. Hosts that render MCP Apps also get an interactive
   **Session | Breakdown | Leaderboard** panel.
+- **Self update**: When a new version of the plugin is available you can
+  easily upgrade to the latest version.  The update is digitally signed
+  using post-quantum cryptography.
 - **Zero extra dependencies**: Uses standard Python 3 (3.9+) only — nothing
   extra to install.
 
