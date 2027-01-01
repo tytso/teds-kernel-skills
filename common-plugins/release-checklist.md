@@ -1,89 +1,228 @@
 # token-usage Release & Verification Checklist
 
-This checklist separates **automated offline tests** from **real-host
-end-to-end rehearsal evidence** and enforces pre/post snapshots of real user
-data directories before any release is published.
+This runbook walks through cutting, signing, publishing, and verifying a
+`token-usage` release across all three harnesses (Antigravity, Claude Code,
+and Codex).
 
-## 1. Automated offline verification
+- For an overview of how publishing and client-side self-updates work, see
+  [release-flow.md](release-flow.md).
+- For signing key creation, planned key-epoch rotations, and lost-key
+  recovery, see [key-rotation.md](key-rotation.md).
 
-Run on every commit and before tagging a release:
+---
 
-1. `common-plugins/scripts/run_all_tests.sh`
-   - Requires zero skipped checks (`TOKEN_USAGE_REQUIRE_NODE=1` with Node.js
-     installed, `agy plugin validate --strict`, `claude plugin validate`,
-     model-catalog sync, byte-identical shared files, and untouched default
-     rollup canary).
-2. `git diff --check HEAD^ HEAD`
-3. Portable CI matrix (`.github/workflows/check-model-catalog.yaml`):
-   Windows, macOS, and Linux on Python 3.9 and 3.13 with Node.js installed
-   and `TOKEN_USAGE_REQUIRE_NODE=1`.
+## Prerequisites & one-time setup
 
-## 2. Real-host end-to-end rehearsal (disposable sandboxes)
+### 1. OpenSSL ≥ 3.5
 
-Before cutting a release, run the real-host rehearsal inside disposable
-`HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
-and `TOKEN_USAGE_ROLLUP_DIR` sandboxes:
+Required for ML-DSA-65 signing. `build_release.py` automatically checks
+`/opt/homebrew/opt/openssl@3/bin/openssl`,
+`/usr/local/opt/openssl@3/bin/openssl`, `/opt/local/bin/openssl`, and `PATH`.
+If yours is elsewhere, set `"openssl_bin"` in `release-config.json` or export
+`OPENSSL_BIN`.
 
-```sh
-python3 common-plugins/scripts/dev_test_release_signing.py
-python3 common-plugins/scripts/dev_rehearse_verified_updates.py
+### 2. Fine-grained GitHub Personal Access Token (PAT)
+
+Create a dedicated fine-grained PAT locked away alongside your private signing
+keys (for example, `~/token-usage-signing/github-pat.txt`, `chmod 600`):
+
+- **Repository access**: **Only select repositories**:
+  - `tytso/teds-kernel-skills`
+  - `tytso/agy-token-usage`
+  - `tytso/claude-token-usage`
+  - `tytso/codex-token-usage`
+- **Repository permissions**:
+  - **Contents: Read and write** (create tags, create/edit/publish releases,
+    upload release assets, read commits/trees)
+  - **Metadata: Read-only** (mandatory default)
+  - **Actions: Read-only** *(optional — only if you also use `gh run watch`)*
+- No other repository or account permissions are needed.
+
+### 3. External signing directory & `release-config.json`
+
+Keep all signing state in a private directory **outside** the Git checkout
+(for example, `~/token-usage-signing`, `chmod 700`). Every release script
+refuses paths inside the repository so secrets and release artifacts can never
+be committed by accident.
+
+Create `~/token-usage-signing/release-config.json` (relative paths resolve
+relative to `release-config.json`'s directory):
+
+```json
+{
+  "ed25519_key": "ed25519-epoch1.pem",
+  "ml_dsa_65_key": "mldsa65-epoch1.pem",
+  "sequence_ledger": "sequence-ledger.json",
+  "transitions_file": "",
+  "bootstrap_generation": 1,
+  "key_epoch": 1,
+  "output_base_dir": "releases",
+  "gh_token_file": "github-pat.txt",
+  "thunk_rsync_target": "thunk.org:/path/to/www/token-usage/",
+  "thunk_base_url": "https://thunk.org/token-usage"
+}
 ```
 
-The rehearsal enforces:
+- **`gh_token_file`** *(optional)*: path to a file containing your
+  fine-grained GitHub PAT. When present, `publish_release.py` reads its
+  contents and sets `GH_TOKEN` in its execution environment (and uses it for
+  all GitHub API calls). If omitted, `publish_release.py` uses an already-set
+  `GH_TOKEN` environment variable.
+- **`sequence_ledger`**: **you do not construct this file by hand.** On your
+  first release, `build_release.py` creates `sequence-ledger.json`
+  automatically along with a sibling `sequence-ledger.artifacts/` snapshot
+  directory and `.lock` file. `publish_release.py` reads it to automatically
+  choose the next `release_sequence` (`1` on first release, `max + 1` on each
+  new commit, or automatically reusing the existing sequence when resuming a
+  partially completed release for the exact same commit). Back up
+  `sequence-ledger.json` and `sequence-ledger.artifacts/`, and share the same
+  authoritative copy across any machine you sign releases from.
 
-- **Real user directory snapshots**: snapshots `~/.gemini/config/token-usage`,
-  `~/.gemini/config/plugins`, `~/.claude/plugins/data`,
-  `~/.codex/plugins/data`, and the default `token-usage/rollups` directory
-  before and after and asserts zero changes.
-- **Unmodified production rejection**: fixture keys are patched only into a
-  disposable copy; the unmodified production plugin must reject fixture
-  signatures.
-- **Successive signed upgrades + key transition**: upgrades v1 -> v2 -> v3
-  across an `epoch 1 -> epoch 2` key transition on Antigravity, Claude Code,
-  and Codex.
-- **Approval binding**: rejects a changed manifest (`--expected-manifest-sha256`
-  mismatch) before touching the installed plugin.
-- **Claude data preservation**: confirms `CLAUDE_PLUGIN_DATA/history_index.sqlite3`
-  survives across versioned subdirectories (`releases/<seq>-<ver>/`).
-- **Verification latency budget**: pure local verification (key transition +
-  Ed25519 + ML-DSA-65 + SHA-256 + `safe_extract_zip`) must stay well under
-  30 seconds.
+---
 
-### Recorded rehearsal evidence
+## 1. Automated tests and pre-release rehearsal
 
-- **Platform**: macOS (Apple Silicon), Python 3.13.7, Node.js v22.23.4, OpenSSL 3.6.5
-- **Host CLIs verified**:
-  - Antigravity `agy 1.6.7`: v1 (`1.7.0`) -> v2 (`1.7.1`) -> v3 (`1.7.2`, key transition) + mismatch abort: **PASS**
-  - Claude Code `claude 2.1.358`: v1 (`1.7.0`) -> v2 (`1.7.1`) -> v3 (`1.7.2`, key transition) + mismatch abort + `CLAUDE_PLUGIN_DATA` survival: **PASS**
-  - Codex `codex-cli 0.180.0`: v1 (`1.7.0`) -> v2 (`1.7.1`) -> v3 (`1.7.2`, key transition) + mismatch abort: **PASS**
-- **Measured pure local verification time**: ~30.7 ms (well under 30 s budget)
-- **Second-review fix series (`provenance-rewrite2`, `S-01`–`S-25`)**:
-  - `common-plugins/scripts/dev_test_release_signing.py` (real OpenSSL 3.5+ with SPKI DER checks, cross-generation monotonic ledger, non-destructive `--output-dir`, and archive preflight extraction): **PASS**
-  - `common-plugins/scripts/dev_rehearse_verified_updates.py` (detached `start_update()` across `agy`, `claude`, and `codex`, v1 `1.7.0` -> v2 `1.7.1` -> v3 `1.7.2` with key transition + mismatch abort): **PASS**
-  - `common-plugins/scripts/run_all_tests.sh` (all 3 suites, shared-file byte equality, model catalog sync, `agy plugin validate --strict`, `claude plugin validate`, zero skips): **PASS**
-- **Detached helper rehearsal**: executed via real `start_update()` launching
-  detached `python -I -B` subprocesses with outbound network blocked
-- **Real `$HOME` plugin & rollup directories**: untouched (pre/post snapshot match)
-- **Unverified host/platform pairings & follow-up manual checks**:
-  - Linux real host CLIs (`agy`, `claude`, `codex`): unverified locally (covered by automated offline tests in Linux CI matrix)
-  - Windows real host CLIs (`agy`, `claude`, `codex`): unverified locally (run native Windows CI for drive-qualified paths, `msvcrt` simultaneous init/empty-file locking, and NTFS reparse points before shipping)
-  - Real-host unsigned-predecessor -> `1.7.0` upgrade from Git/reviewed archives with legacy `0755` dirs, multi-scope Claude installs, and slow/hung network latency checks (Work 8 escalation indicators): verify in staging before cutting the `1.7.0` release tag
+### On every commit (offline verification)
 
-## 3. Release build, publication, and read-back
+```sh
+common-plugins/scripts/run_all_tests.sh
+```
 
-1. Build and dual-sign from one reviewed commit using `common-plugins/scripts/build_release.py`
-   with private keys, a fresh per-release `--output-dir`, and a single
-   explicit, backed-up authoritative `--sequence-ledger` shared across all
-   signing machines (all outside the Git checkout). Use
-   `build_release.py create-transition ...` for planned epoch rotations.
-2. Publish the source GitHub release tagged `token-usage-v<version>` with
-   `token-usage-release.json` and all three `.zip` archives.
-3. Verify `.github/workflows/mirror-token-usage-release.yaml` publishes
-   byte-identical assets to `tytso/agy-token-usage`, `tytso/claude-token-usage`,
-   and `tytso/codex-token-usage` under tag `v<version>` on the exact
-   `tree_sha` split commits.
-4. Upload the identical `token-usage-release.json` and `.zip` archives to
-   `https://thunk.org/token-usage/`.
-5. Read back all three mirrors and `https://thunk.org/token-usage/token-usage-release.json`,
-   confirming matching byte counts and SHA-256 digests, and run one ordinary
-   check plus one explicit `compare_thunk=true` check per host.
+Runs all unit and Node.js panel tests (`TOKEN_USAGE_REQUIRE_NODE=1`, zero
+skips), model-catalog sync, byte-identical shared-file checks, cross-variant
+unified version agreement, `agy plugin validate --strict`,
+`claude plugin validate`, the default rollup canary, and `git diff --check`.
+
+### Before cutting a release (real-host rehearsal)
+
+```sh
+common-plugins/scripts/run_all_tests.sh --release-rehearse
+```
+
+`--release-rehearse` is opt-in rather than part of the default run because it
+requires **OpenSSL ≥ 3.5** and all three real host CLIs (**`agy`**,
+**`claude`**, **`codex`**) installed locally, which standard CI runners do not
+have. In addition to all standard checks, it runs:
+
+- `common-plugins/scripts/dev_test_release_signing.py`: real OpenSSL ≥ 3.5 key
+  generation, SPKI DER checks, signing, and pure-Python round-trip
+  verification.
+- `common-plugins/scripts/dev_rehearse_verified_updates.py`: end-to-end
+  detached `start_update()` upgrades (`v1 -> v2 -> v3` with an
+  `epoch 1 -> epoch 2` key transition, approval-digest mismatch abort,
+  `CLAUDE_PLUGIN_DATA` preservation, and unmodified production-key rejection)
+  inside disposable `HOME` sandboxes while asserting your real plugin and
+  rollup directories remain untouched.
+
+### Portable CI matrix
+
+Before tagging, confirm `.github/workflows/check-model-catalog.yaml` is green
+on the release commit across Windows, macOS, and Linux (Python 3.9 and 3.13,
+Node.js installed, `TOKEN_USAGE_REQUIRE_NODE=1`).
+
+---
+
+## 2. Bump version and push `main`
+
+`run_all_tests.sh` already enforces that all three variants agree on one
+unified version across their manifests, `PLUGIN_VERSION`, and `APP_VERSION`.
+Make sure that unified version has been bumped above the last published
+release on `origin/main`, commit, and push:
+
+```sh
+git push origin main
+```
+
+Pushing `main` triggers `.github/workflows/mirror-token-usage.yaml` to push
+the `git subtree split` commits to `tytso/{agy,claude,codex}-token-usage`.
+`publish_release.py` automatically polls for those split commits (up to ~2
+minutes), so you can run it right after pushing.
+
+---
+
+## 3. Build, sign, publish, mirror, upload, and verify
+
+First, do a quick dry run to confirm the commit, unified version, and
+auto-selected `release_sequence` without writing or publishing anything
+(`--config` defaults to `~/token-usage-signing/release-config.json`):
+
+```sh
+./common-plugins/scripts/publish_release.py --dry-run
+```
+
+When the summary looks right, run the full release:
+
+```sh
+./common-plugins/scripts/publish_release.py
+```
+
+`publish_release.py` prints progress through six steps and aborts with a clear
+error message if anything fails:
+
+1. **`[1/6]` Validate** clean working tree, config paths (all outside
+   checkout), unified version, and next `release_sequence` from
+   `sequence-ledger.json`.
+2. **`[2/6]` Build & dual-sign** into `<output_base_dir>/token-usage-v<version>/`:
+   - `token-usage-release.json`
+   - `agy-token-usage-<version>.zip`
+   - `claude-token-usage-<version>.zip`
+   - `codex-token-usage-<version>.zip`
+   (round-trip verified with the bundled pure-Python verifier).
+3. **`[3/6]` Publish source release `token-usage-v<version>` on
+   `tytso/teds-kernel-skills` atomically**:
+   - Creates a private **draft** GitHub release targeting `$COMMIT` (`draft:
+     true`, invisible to users, no public Git tag yet).
+   - Uploads all four files (`token-usage-release.json` and the three `.zip`
+     archives) to that draft.
+   - Reads back the uploaded assets from GitHub and verifies every file's
+     byte count and SHA-256 digest against the local build output.
+   - Only after all four uploads verify cleanly, flips the release from draft
+     to **published** (`draft: false`), which atomically creates the
+     `token-usage-v<version>` Git tag on `$COMMIT` and makes the complete
+     release public all at once (so nobody ever sees a half-uploaded release).
+4. **`[4/6]` Mirror** the exact signed assets to `tytso/agy-token-usage`,
+   `tytso/claude-token-usage`, and `tytso/codex-token-usage` under tag
+   `v<version>` on each mirror's matching `tree_sha` split commit (using the
+   same atomic draft → upload → verify → publish flow).
+5. **`[5/6]` Upload** all four files verbatim to `thunk_rsync_target`.
+6. **`[6/6]` Read-back verify** all three GitHub mirrors (`tree_sha` + asset
+   digests) and all four HTTPS URLs on `https://thunk.org/token-usage/`.
+
+**Resuming after an error:** every step is idempotent. If publication aborts
+mid-way (for example, a transient network error or `rsync` failure), fix the
+cause and re-run the exact same command — `publish_release.py` automatically
+reuses the recorded `release_sequence` and signed artifacts for that commit,
+verifies already-published assets, and finishes the remaining steps. Useful
+flags: `--build-only`, `--skip-thunk`, `--commit <sha>`,
+`--release-sequence <N>`.
+
+---
+
+## 4. Trigger and verify self-update on each host
+
+`token-usage` **never** auto-updates on its own in the background — checking
+for updates only reports that the new version is available, and the upgrade
+only starts when you explicitly trigger it.
+
+On each harness (**Antigravity**, **Claude Code**, and **Codex**):
+
+1. **Check GitHub and compare against `thunk.org`**:
+   - **In the UI panel** (Settings → **Plugin Updates**): click **Check**,
+     then click **Compare thunk.org**.
+   - **In chat**: ask *"Check for a token-usage plugin update"* (calls
+     `check_token_usage_plugin_update` with `force: true`), then ask
+     *"Compare the token-usage release on GitHub against thunk.org"* (calls
+     `check_token_usage_plugin_update` with `compare_thunk: true`).
+   - Confirm both checks succeed and report GitHub and `thunk.org` in
+     agreement on the new version, sequence number, and manifest SHA-256.
+2. **Trigger the self-update and verify it completes**:
+   - **In the UI panel**: click **Update to v\<version\>**. While the detached
+     updater is running, the buttons disable and **Plugin Updates** displays
+     the live progress message (`last_update.message` or
+     `"Update in progress..."`), polling automatically until it finishes.
+   - **In chat**: ask *"Update the token-usage plugin"*. The agent launches
+     the detached updater and polls `check_token_usage_plugin_update` until
+     `update_running` becomes `false`, then reports `last_update.message`.
+   - Confirm the update succeeds cleanly, and restart
+     `token-usage_token-usage-mcp` (or the host app) if `restart_required` is
+     reported.

@@ -347,18 +347,10 @@ class TestMirrorReleaseAssets(unittest.TestCase):
         with self.assertRaisesRegex(mra.MirrorReleaseError, "exceeds maximum size"):
             mra._read_bounded(io.BytesIO(b"x" * 100), 50, "test asset")
 
-    def test_workflow_hardening_and_ci_path_filter(self) -> None:
-        wf = (REPO_ROOT / ".github" / "workflows" / "mirror-token-usage-release.yaml").read_text(encoding="utf-8")
-        self.assertIn("contents: read", wf)
-        self.assertIn("concurrency:", wf)
-        self.assertIn("github.event.release.draft == false", wf)
-        self.assertIn("github.event.release.prerelease == false", wf)
-        self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", wf)
-        self.assertIn("actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97", wf)
-        self.assertIn("MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}", wf)
-        self.assertNotIn("x-access-token:${MIRROR_TOKEN}", wf)
+    def test_ci_path_filter_covers_common_scripts(self) -> None:
         ci_wf = (REPO_ROOT / ".github" / "workflows" / "check-model-catalog.yaml").read_text(encoding="utf-8")
-        self.assertIn(".github/workflows/mirror-token-usage-release.yaml", ci_wf)
+        self.assertIn("common-plugins/scripts/**", ci_wf)
+        self.assertFalse((REPO_ROOT / ".github" / "workflows" / "mirror-token-usage-release.yaml").exists())
 
     def test_draft_pagination_ambiguity_wrong_target_reconcile_and_predecessor_bound_promotion(self) -> None:
         p1, p2 = _verified_sigs()

@@ -10,16 +10,23 @@
 # TOKEN_USAGE_REQUIRE_NODE=1 so that tests which honor it fail instead of
 # skipping.
 #
-# Usage: common-plugins/scripts/run_all_tests.sh [--allow-missing-node]
+# Usage: common-plugins/scripts/run_all_tests.sh [--allow-missing-node] [--release-rehearse]
+#
+#   --allow-missing-node  Allow skipping panel JavaScript tests when Node is absent.
+#   --release-rehearse    Also run developer signing round-trip and real-host
+#                         end-to-end update rehearsal (requires OpenSSL >= 3.5
+#                         and local agy, claude, and codex CLIs).
 
 set -u
 
 allow_missing_node=0
+release_rehearse=0
 for arg in "$@"; do
     case "$arg" in
         --allow-missing-node) allow_missing_node=1 ;;
+        --release-rehearse) release_rehearse=1 ;;
         -h|--help)
-            sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -247,6 +254,13 @@ if command -v claude >/dev/null 2>&1; then
     run_step "claude plugin validate" claude plugin validate claude-plugins/token-usage
 else
     skip_step "claude plugin validate" "claude not installed"
+fi
+
+if [ "$release_rehearse" -eq 1 ]; then
+    run_step "release signing round-trip (OpenSSL 3.5+)" \
+        python3 common-plugins/scripts/dev_test_release_signing.py
+    run_step "real-host verified update rehearsal" \
+        python3 common-plugins/scripts/dev_rehearse_verified_updates.py
 fi
 
 # Verify no test modified the real default rollup directory.
