@@ -672,6 +672,13 @@ UPDATE_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
                     "when no explicit thread name exists."
                 ),
             },
+            "dismiss_update_reminder": {
+                "type": "boolean",
+                "description": (
+                    "Dismiss the in-panel plugin update reminder banner for 24 hours "
+                    "(stored in MCP server memory)."
+                ),
+            },
             "format": PANEL_FORMAT_PROPERTY,
         },
         "additionalProperties": False,
@@ -1430,7 +1437,7 @@ def _handle_update_prefs_tool(params: Mapping[str, Any], arguments: Mapping[str,
     bad_format = _format_error(fmt)
     if bad_format:
         return bad_format
-    unknown = sorted(set(arguments) - preferences.ALLOWED_PREF_KEYS)
+    unknown = sorted(set(arguments) - (set(preferences.ALLOWED_PREF_KEYS) | {"dismiss_update_reminder"}))
     if unknown:
         return _tool_error(f"Unknown argument(s): {', '.join(unknown)}")
     if not arguments:
@@ -1438,10 +1445,22 @@ def _handle_update_prefs_tool(params: Mapping[str, Any], arguments: Mapping[str,
     for key, val in arguments.items():
         if not isinstance(val, bool):
             return _tool_error(f"{key} must be a boolean.")
-    try:
-        result = preferences.save_preferences(dict(arguments))
-    except (ValueError, PermissionError, OSError) as exc:
-        return _tool_error(str(exc))
+    dismiss_reminder = bool(arguments.pop("dismiss_update_reminder", False))
+    reminder_info: Optional[Dict[str, Any]] = None
+    if dismiss_reminder:
+        reminder_info = self_update.dismiss_update_reminder(
+            SELF_UPDATE_HOST,
+            env=preferences.host_config_env(),
+        )
+    if arguments:
+        try:
+            result = preferences.save_preferences(dict(arguments))
+        except (ValueError, PermissionError, OSError) as exc:
+            return _tool_error(str(exc))
+    else:
+        result = preferences.load_preferences()
+    if reminder_info:
+        result.update(reminder_info)
     sync = result.pop("statusline_sync", None) or {}
     if sync.get("error"):
         return _tool_error(f"Could not update {sync.get('settings_path')}: {sync['error']}")
@@ -1459,6 +1478,8 @@ def _handle_update_prefs_tool(params: Mapping[str, Any], arguments: Mapping[str,
             note = f"Token-usage status line deselected in {sync.get('settings_path')}."
         else:
             note = "The token-usage status line was not selected; nothing changed."
+    elif reminder_info:
+        note = f"Plugin update reminder dismissed until {reminder_info['reminder_dismissed_until']}."
     return _prefs_result(params, result, fmt, note)
 
 

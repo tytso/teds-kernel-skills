@@ -97,6 +97,7 @@ DEFAULT_REF = "main"
 # The cache lives in memory, so each harness start checks afresh, and the
 # panel's Check button (force=True) bypasses it.
 CHECK_CACHE_TTL_SECONDS = 24 * 60 * 60
+REMINDER_DISMISS_TTL_SECONDS = 24 * 60 * 60
 MANAGED_CACHE_TTL_SECONDS = 60
 HTTP_TIMEOUT_SECONDS = 15
 CHECK_HTTP_TIMEOUT_SECONDS = 6
@@ -154,6 +155,7 @@ HOSTS: Dict[str, Dict[str, Any]] = {
 
 _check_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _managed_cache: Dict[str, Tuple[float, Tuple[bool, str, Dict[str, Any]]]] = {}
+_reminder_dismissed_until: Dict[str, Tuple[float, float]] = {}
 _FG_SLOT_LOCK = threading.Lock()
 _fg_slot_busy = False
 
@@ -234,9 +236,52 @@ def enroll_bootstrap_generation_on_startup(
 
 
 def clear_check_cache() -> None:
-    """Forget cached update checks and managed-install checks (useful in tests)."""
+    """Forget cached update checks, managed-install checks, and reminder snoozes (useful in tests)."""
     _check_cache.clear()
     _managed_cache.clear()
+    _reminder_dismissed_until.clear()
+
+
+def _reminder_cache_key(host: str, env: Optional[Mapping[str, str]] = None) -> str:
+    environ = _env(env)
+    _host_config(host)
+    return f"{host}|{state_dir(host, environ)}"
+
+
+def dismiss_update_reminder(
+    host: str,
+    env: Optional[Mapping[str, str]] = None,
+    duration_seconds: float = REMINDER_DISMISS_TTL_SECONDS,
+) -> Dict[str, Any]:
+    """Suppress in-panel update reminders in MCP server memory for ``duration_seconds``."""
+    ttl = float(duration_seconds)
+    if ttl <= 0:
+        raise ValueError("duration_seconds must be positive.")
+    key = _reminder_cache_key(host, env)
+    mono_deadline = time.monotonic() + ttl
+    wall_deadline = time.time() + ttl
+    _reminder_dismissed_until[key] = (mono_deadline, wall_deadline)
+    until_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wall_deadline))
+    return {
+        "reminder_suppressed": True,
+        "reminder_dismissed_until": until_iso,
+    }
+
+
+def reminder_dismissed_until(
+    host: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Return the ISO-8601 UTC deadline while an in-memory reminder snooze is active, else None."""
+    key = _reminder_cache_key(host, env)
+    entry = _reminder_dismissed_until.get(key)
+    if entry is None:
+        return None
+    mono_deadline, wall_deadline = entry
+    if time.monotonic() >= mono_deadline:
+        _reminder_dismissed_until.pop(key, None)
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wall_deadline))
 
 
 def _host_config(host: str) -> Dict[str, Any]:
@@ -2129,6 +2174,9 @@ def check_for_update(
         result["last_update"] = early_status
         result["update_running"] = True
         result["restart_required"] = False
+        dismissed_until = reminder_dismissed_until(host, environ)
+        result["reminder_dismissed_until"] = dismissed_until
+        result["reminder_suppressed"] = dismissed_until is not None
         return result
 
     try:
@@ -2321,6 +2369,9 @@ def check_for_update(
         if running_v is None or (to_v is not None and to_v > running_v):
             restart_needed = True
     result["restart_required"] = restart_needed
+    dismissed_until = reminder_dismissed_until(host, environ)
+    result["reminder_dismissed_until"] = dismissed_until
+    result["reminder_suppressed"] = dismissed_until is not None
     return result
 
 

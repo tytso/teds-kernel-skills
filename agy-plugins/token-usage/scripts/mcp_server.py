@@ -749,6 +749,13 @@ UPDATE_PREFS_TOOL_DEFINITION: Dict[str, Any] = {
                     "previously configured statusLine)."
                 ),
             },
+            "dismiss_update_reminder": {
+                "type": "boolean",
+                "description": (
+                    "Dismiss the in-panel plugin update reminder banner for 24 hours "
+                    "(stored in MCP server memory)."
+                ),
+            },
         },
         "additionalProperties": False,
     },
@@ -1170,9 +1177,16 @@ def _handle_update_prefs_tool(
     if _env_flag("TOKEN_USAGE_DISABLE_PREFS_WRITE"):
         return _tool_error("Preference writes are disabled by TOKEN_USAGE_DISABLE_PREFS_WRITE."), []
     allowed_keys = set(preferences.ALLOWED_PREF_KEYS)
-    unknown = sorted(set(arguments.keys()) - allowed_keys)
+    unknown = sorted(set(arguments.keys()) - (allowed_keys | {"dismiss_update_reminder"}))
     if unknown:
         return _tool_error(f"Unknown argument(s): {', '.join(unknown)}"), []
+
+    dismiss_reminder = False
+    if "dismiss_update_reminder" in arguments:
+        raw_dismiss = arguments["dismiss_update_reminder"]
+        if not isinstance(raw_dismiss, bool):
+            return _tool_error("dismiss_update_reminder must be a boolean."), []
+        dismiss_reminder = raw_dismiss
 
     before = preferences.load_preferences()
     updates: Dict[str, bool] = {}
@@ -1183,10 +1197,20 @@ def _handle_update_prefs_tool(
                 return _tool_error(f"{key} must be a boolean."), []
             updates[key] = val
 
+    reminder_info: Optional[Dict[str, Any]] = None
+    if dismiss_reminder:
+        reminder_info = self_update.dismiss_update_reminder(
+            SELF_UPDATE_HOST,
+            env=preferences.host_config_env(),
+        )
+
     if not updates:
+        payload = dict(before)
+        if reminder_info:
+            payload.update(reminder_info)
         return {
-            "content": [{"type": "text", "text": json.dumps(before, indent=2)}],
-            "structuredContent": before,
+            "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+            "structuredContent": payload,
             "isError": False,
         }, []
 
@@ -1194,6 +1218,8 @@ def _handle_update_prefs_tool(
         updated = preferences.save_preferences(updates)
     except (ValueError, OSError) as exc:
         return _tool_error(str(exc)), []
+    if reminder_info:
+        updated.update(reminder_info)
 
     notifications: List[Dict[str, Any]] = []
     sidebar_changed = before.get("show_sidebar_entrypoint") != updated.get("show_sidebar_entrypoint")

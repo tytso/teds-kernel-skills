@@ -634,6 +634,34 @@
       border-radius: 6px;
       padding: 6px 9px;
     }
+
+    .update-alert {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      background: var(--bg-info);
+      border: 1px solid var(--border-secondary);
+      border-radius: 8px;
+      font-size: 12px;
+      color: var(--text-info);
+    }
+
+    .update-alert-text {
+      min-width: 0;
+      flex: 1 1 200px;
+      overflow-wrap: anywhere;
+    }
+
+    .update-alert-actions {
+      display: flex;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
     .back-bar {
       display: flex;
       flex-wrap: wrap;
@@ -899,6 +927,7 @@
     </div>
 
     <div id="settings-panel" class="settings-panel" hidden></div>
+    <div id="update-alert" class="update-alert" role="status" hidden></div>
     <div id="notice" class="muted-notice" hidden></div>
     <div id="banner" class="error-banner" hidden></div>
     <div id="content">
@@ -917,7 +946,7 @@
 
       var PROTOCOL_VERSION = "2026-01-26";
       var APP_NAME = "Token Usage";
-      var APP_VERSION = "1.7.0";
+      var APP_VERSION = "1.7.1";
       var PROFILE_LABEL_RE = /^[0-9A-Za-z ._-]{1,32}$/;
       var TOOL_NAME = "get_conversation_token_usage";
       var TOOL_BREAKDOWN = "get_token_usage_breakdown";
@@ -950,6 +979,7 @@
       var elLiveBtn = document.getElementById("live-btn");
       var elSettingsBtn = document.getElementById("settings-btn");
       var elSettingsPanel = document.getElementById("settings-panel");
+      var elUpdateAlert = document.getElementById("update-alert");
       var elFooterNote = document.getElementById("footer-note");
       var elNotice = document.getElementById("notice");
       var elBanner = document.getElementById("banner");
@@ -1015,6 +1045,7 @@
         updatePollTimer: 0,
         updatePollErrors: 0,
         updateWatching: false,
+        updateReminderDismissed: false,
         loading: false,
         nextId: 1,
         initRequestId: null,
@@ -1728,9 +1759,66 @@
         }
       }
 
-      function checkForPluginUpdate(force, compareThunk) {
+      function renderUpdateAlert() {
+        if (!elUpdateAlert) return;
+        clearChildren(elUpdateAlert);
+        var u = state.update;
+        if (!u || !u.update_available || u.update_running || u.reminder_suppressed || state.updateReminderDismissed) {
+          elUpdateAlert.hidden = true;
+          return;
+        }
+        elUpdateAlert.hidden = false;
+        var msg = "Token Usage " + versionLabel(u.latest_version) + " is available (installed " + versionLabel(u.installed_version) + ").";
+        elUpdateAlert.appendChild(makeEl("span", "update-alert-text", msg));
+        var actions = makeEl("div", "update-alert-actions");
+        if (u.can_update) {
+          var updBtn = makeEl("button", "btn", "Update to " + versionLabel(u.latest_version));
+          updBtn.type = "button";
+          updBtn.disabled = state.updateBusy;
+          updBtn.addEventListener("click", function () {
+            if (!u.source_overridden) {
+              runPluginUpdate();
+              return;
+            }
+            state.prefsOpen = true;
+            state.updateConfirm = true;
+            state.updateMessage =
+              "This downloads a signed release from github.com/" + u.repo + " (GitHub Releases), set by " +
+              "TOKEN_USAGE_UPDATE_REPO instead of the default mirror. Pinned production signatures " +
+              "still apply. Click Confirm update to continue, or Cancel.";
+            renderSettingsPanel();
+            renderUpdateAlert();
+          });
+          actions.appendChild(updBtn);
+        }
+        var dismissBtn = makeEl("button", "btn", "Dismiss");
+        dismissBtn.type = "button";
+        dismissBtn.title = "Hide this reminder for 24 hours";
+        dismissBtn.setAttribute("aria-label", "Dismiss update reminder for 24 hours");
+        dismissBtn.addEventListener("click", dismissUpdateReminder);
+        actions.appendChild(dismissBtn);
+        elUpdateAlert.appendChild(actions);
+        notifySizeChanged();
+      }
+
+      function dismissUpdateReminder() {
+        state.updateReminderDismissed = true;
+        if (state.update) state.update.reminder_suppressed = true;
+        renderUpdateAlert();
+        notifySizeChanged();
+        if (!canCallTools()) return;
+        sendRequest("tools/call", {
+          name: TOOL_UPDATE_PREFS,
+          arguments: { dismiss_update_reminder: true, format: "json" }
+        }, UPDATE_REQUEST_TIMEOUT_MS).catch(function () {
+          // Best-effort snooze; already hidden for this pane.
+        });
+      }
+
+      function checkForPluginUpdate(force, compareThunk, opts) {
         if (!canCallTools()) return Promise.resolve();
         if (state.updateBusy) return Promise.resolve();
+        var silent = Boolean(opts && opts.silent);
         state.updateBusy = true;
         renderSettingsPanel();
         var checkArgs = { force: Boolean(force), format: "json" };
@@ -1752,10 +1840,11 @@
               if (state.update) state.update.update_running = false;
               state.updateMessage = "Update check failed while polling status.";
             }
-          } else {
+          } else if (!silent) {
             state.updateMessage = "Update check failed.";
           }
           renderSettingsPanel();
+          renderUpdateAlert();
         }).catch(function (err) {
           state.updateBusy = false;
           if (state.updateWatching) {
@@ -1769,10 +1858,11 @@
               state.updateMessage =
                 "Lost contact with the MCP server. Start a new Codex session, then reopen Preferences to confirm the new version.";
             }
-          } else {
+          } else if (!silent) {
             state.updateMessage = "Update check error: " + (err && err.message ? err.message : String(err));
           }
           renderSettingsPanel();
+          renderUpdateAlert();
         });
       }
 
@@ -1816,6 +1906,7 @@
             state.update.last_update = sc.status || { state: "running", message: "Update in progress..." };
           }
           renderSettingsPanel();
+          renderUpdateAlert();
           scheduleUpdatePoll();
         }).catch(function (err) {
           state.updateBusy = false;
@@ -4784,6 +4875,7 @@
         updateRefreshControl();
         sendNotification("ui/notifications/initialized", {});
         notifySizeChanged();
+        checkForPluginUpdate(false, false, { silent: true });
       }).catch(function (err) {
         showBanner("Initialization error: " + (err && err.message ? err.message : String(err)));
       });

@@ -124,9 +124,12 @@ plugin self-updates with `TOKEN_USAGE_DISABLE_SELF_UPDATE=1` or
 
 ### Updating
 
-Open the **⚙** Preferences popover in the side panel. The **Plugin Updates** row
-shows your installed version and checks GitHub for a newer dual-signed release;
-click **Compare thunk.org** to compare GitHub against
+Opening the Token Usage panel runs a cached (once-per-day) GitHub check and
+shows a dismissible update banner if a newer dual-signed release is available
+(dismissing hides the reminder for 24 hours in the MCP server's memory). You
+can also open the **⚙** Preferences popover in the side panel: the **Plugin
+Updates** row shows your installed version and checks GitHub for a newer
+dual-signed release; click **Compare thunk.org** to compare GitHub against
 `https://thunk.org/token-usage/token-usage-release.json` on demand, or click
 **Update to vX.Y.Z** to install a verified release. You can also ask in chat:
 

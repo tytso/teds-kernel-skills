@@ -202,12 +202,13 @@ The panel calls the latter whenever ⚙ Preferences is open.
     `use_cache` *(default `true`)*, and `format` *(as above)*.
 
 - **`get_token_usage_preferences`** / **`update_token_usage_preferences`**
-  *(`statusline`, `prompt_titles`: boolean; `format`: `text` or `json`)*:
-  Inspect or change the plugin's preferences. `get_token_usage_preferences`
-  also returns `admin_commands`, `host_config`, `unified_rollup`,
-  `profile_label`, and `rollup_dir`. The update tool installs or removes the
-  status line. The skill does not pre-approve it, so Claude Code asks before it
-  runs.
+  *(`statusline`, `prompt_titles`, `dismiss_update_reminder`: boolean; `format`:
+  `text` or `json`)*: Inspect or change the plugin's preferences, or snooze the
+  in-panel update alert banner for 24 hours in MCP server memory.
+  `get_token_usage_preferences` also returns `admin_commands`, `host_config`,
+  `unified_rollup`, `profile_label`, and `rollup_dir`. The update tool installs
+  or removes the status line. The skill does not pre-approve it, so Claude Code
+  asks before it runs.
 
 - **`update_token_usage_security`** *(`prompt_excerpt_policy`: object;
   `panel_permissions`, `detailed_panel_permissions`, `unified_rollup`: boolean;

@@ -3836,6 +3836,125 @@ const findAll = (n, pred, acc = []) => { if (!n) return acc; if (pred(n)) acc.pu
         self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
         self.assertIn("CODEX_QUOTA_CARD_GUARD_OK", proc.stdout)
 
+    def test_update_prefs_dismiss_update_reminder_in_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "HOME": td,
+                "CODEX_HOME": str(Path(td) / "codex"),
+                "TOKEN_USAGE_PLUGIN_DATA": str(Path(td) / "codex" / "plugins" / "data" / "token-usage"),
+            }
+            mcp_server.self_update.clear_check_cache()
+            try:
+                with mock.patch.dict(os.environ, env, clear=False):
+                    prefs_path = preferences.get_preferences_path()
+                    self.assertFalse(prefs_path.exists())
+                    res = mcp_server._handle_update_prefs_tool(
+                        {"_meta": {}},
+                        {"dismiss_update_reminder": True, "format": "json"},
+                    )
+                    self.assertFalse(res.get("isError"), res)
+                    payload = json.loads(res["content"][0]["text"])
+                    self.assertTrue(payload.get("reminder_suppressed"))
+                    self.assertTrue(payload.get("reminder_dismissed_until"))
+                    self.assertFalse(prefs_path.exists())
+                    self.assertIsNotNone(mcp_server.self_update.reminder_dismissed_until("codex", env=preferences.host_config_env()))
+            finally:
+                mcp_server.self_update.clear_check_cache()
+
+    def test_ui_update_alert_banner_auto_check_and_dismiss_in_node(self) -> None:
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            if os.environ.get("TOKEN_USAGE_REQUIRE_NODE") == "1":
+                self.fail("node is required when TOKEN_USAGE_REQUIRE_NODE=1")
+            self.skipTest("node is not installed")
+        app_html = Path(__file__).resolve().parent.parent / "ui" / "app.html"
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const js = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]).join('\n');
+function mkEl(tag) {
+  return {
+    tagName: String(tag || 'DIV').toUpperCase(), className: '', textContent: '', value: '', checked: false,
+    disabled: false, hidden: false, readOnly: false, style: { setProperty() {} }, attrs: {}, children: [], listeners: {}, parentElement: null,
+    classList: { _s: new Set(), toggle(c, f) { if (f === undefined) { this._s.has(c) ? this._s.delete(c) : this._s.add(c); } else if (f) this._s.add(c); else this._s.delete(c); }, contains(c) { return this._s.has(c); } },
+    appendChild(ch) { if (ch && typeof ch === 'object') ch.parentElement = this; this.children.push(ch); return ch; },
+    removeChild(ch) { const i = this.children.indexOf(ch); if (i >= 0) this.children.splice(i, 1); },
+    get firstChild() { return this.children[0] || null; },
+    setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; },
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+    click() { (this.listeners.click || []).forEach(fn => fn({ stopPropagation() {}, preventDefault() {} })); },
+    focus() {}, select() {}, getBoundingClientRect() { return { width: 800, height: 600 }; }
+  };
+}
+const flush = () => new Promise(r => setImmediate(r));
+const findAll = (n, pred, out = []) => { if (!n) return out; if (pred(n)) out.push(n); (n.children || []).forEach(c => findAll(c, pred, out)); return out; };
+function mountPane() {
+  const ids = ['conv-chip','subagents-toggle','subagents-label','expand-btn','refresh-btn','view-tabs','tab-session','tab-breakdown','tab-leaderboard','live-btn','settings-btn','settings-panel','update-alert','footer-note','notice','banner','content','updated-at'];
+  const byId = {}; ids.forEach(id => { byId[id] = mkEl(id === 'subagents-toggle' ? 'INPUT' : 'DIV'); });
+  byId['update-alert'].hidden = true;
+  byId['banner'].hidden = true;
+  const sent = []; let onMsg = null;
+  const win = { innerWidth: 800, parent: { postMessage(msg) { sent.push(msg); } }, addEventListener(ev, fn) { if (ev === 'message') onMsg = fn; }, requestAnimationFrame(fn) { fn(); return 1; } };
+  const doc = { documentElement: mkEl('HTML'), body: mkEl('BODY'), hidden: false, visibilityState: 'visible', getElementById(id) { return byId[id] || null; }, createElement(t) { return mkEl(t); }, createElementNS(_ns, t) { return mkEl(t); }, createTextNode(t) { return { textContent: String(t), children: [] }; }, addEventListener() {} };
+  vm.runInNewContext(js, { window: win, document: doc, navigator: {}, console, Date, Math, Number, String, Array, Object, Boolean, JSON, Map, Set, Promise, RegExp, isNaN, isFinite, setTimeout, clearTimeout, setInterval, clearInterval });
+  return { byId, sent, win, send(data) { onMsg({ source: win.parent, origin: 'https://host', data }); } };
+}
+(async () => {
+  const p1 = mountPane();
+  const init1 = p1.sent.find(m => m.method === 'ui/initialize');
+  p1.send({ jsonrpc: '2.0', id: init1.id, result: { hostCapabilities: { serverTools: {} }, hostContext: {} } });
+  await flush();
+  const chk1 = p1.sent.find(m => m.method === 'tools/call' && m.params.name === 'check_token_usage_plugin_update');
+  assert(chk1, 'opening pane must trigger check_token_usage_plugin_update');
+  assert.strictEqual(chk1.params.arguments.force, false);
+  p1.send({ jsonrpc: '2.0', id: chk1.id, result: { structuredContent: {
+    installed_version: '1.7.1', latest_version: '1.8.0', update_available: true,
+    can_update: true, update_running: false, reminder_suppressed: false
+  }, isError: false } });
+  await flush();
+  assert.strictEqual(p1.byId['update-alert'].hidden, false);
+  const btns = findAll(p1.byId['update-alert'], n => n.tagName === 'BUTTON');
+  assert.deepStrictEqual(btns.map(b => b.textContent), ['Update to v1.8.0', 'Dismiss']);
+  btns[1].click();
+  await flush();
+  assert.strictEqual(p1.byId['update-alert'].hidden, true);
+  const dismissReq = p1.sent.find(m => m.method === 'tools/call' && m.params.name === 'update_token_usage_preferences');
+  assert(dismissReq, 'dismiss must call update_token_usage_preferences');
+  assert.strictEqual(dismissReq.params.arguments.dismiss_update_reminder, true);
+
+  const p2 = mountPane();
+  const init2 = p2.sent.find(m => m.method === 'ui/initialize');
+  p2.send({ jsonrpc: '2.0', id: init2.id, result: { hostCapabilities: { serverTools: {} }, hostContext: {} } });
+  await flush();
+  const chk2 = p2.sent.find(m => m.method === 'tools/call' && m.params.name === 'check_token_usage_plugin_update');
+  p2.send({ jsonrpc: '2.0', id: chk2.id, result: { structuredContent: {
+    installed_version: '1.7.1', latest_version: '1.8.0', update_available: true,
+    can_update: true, update_running: false, reminder_suppressed: true
+  }, isError: false } });
+  await flush();
+  assert.strictEqual(p2.byId['update-alert'].hidden, true);
+
+  const p3 = mountPane();
+  const init3 = p3.sent.find(m => m.method === 'ui/initialize');
+  p3.send({ jsonrpc: '2.0', id: init3.id, result: { hostCapabilities: { serverTools: {} }, hostContext: {} } });
+  await flush();
+  const chk3 = p3.sent.find(m => m.method === 'tools/call' && m.params.name === 'check_token_usage_plugin_update');
+  p3.send({ jsonrpc: '2.0', id: chk3.id, result: { isError: true, content: [{ type: 'text', text: 'offline' }] } });
+  await flush();
+  assert.strictEqual(p3.byId['update-alert'].hidden, true);
+  assert.strictEqual(p3.byId['banner'].hidden, true);
+  assert.strictEqual(p3.win.__TOKEN_USAGE_APP__.getState().updateMessage, '');
+  console.log('CODEX_UPDATE_ALERT_UI_OK');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-e", script, str(app_html)], capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        self.assertIn("CODEX_UPDATE_ALERT_UI_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

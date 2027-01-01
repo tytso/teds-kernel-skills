@@ -164,9 +164,10 @@ below); the panel calls it whenever ⚙ Preferences is open.
   toggle on), `include_quota`,
   `force_refresh_quota`, `use_cache`, `format`.
 - **`get_token_usage_preferences`** / **`update_token_usage_preferences`**
-  *(`statusline`, `prompt_titles`: boolean)* (`get_token_usage_preferences` also
-  returns `admin_commands`, `host_config`, `unified_rollup`, `profile_label`,
-  and `rollup_dir`).
+  *(`statusline`, `prompt_titles`, `dismiss_update_reminder`: boolean)*
+  (`get_token_usage_preferences` also returns `admin_commands`, `host_config`,
+  `unified_rollup`, `profile_label`, and `rollup_dir`; `dismiss_update_reminder`
+  snoozes the in-panel update alert banner for 24 hours in MCP server memory).
 - **`update_token_usage_security`**: `prompt_excerpt_policy`, `unified_rollup`
   (boolean; disabling removes active and archived rollup files), `profile_label`
   (1–32 safe ASCII chars or `""` to clear), and `delete_stale_source`

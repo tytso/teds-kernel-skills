@@ -126,11 +126,15 @@ shows the plugin and `codex mcp list` shows its `token-usage-mcp` server.
 
 ### Updating
 
-In the panel, open **⚙** Preferences: the **Plugin Updates** row shows your
-installed version and checks GitHub for a newer dual-signed release. Click
-**Compare thunk.org** to compare GitHub against
-`https://thunk.org/token-usage/token-usage-release.json` on demand, or click
-**Update to vX.Y.Z** to install a verified release. You can also ask in chat:
+In hosts that show the interactive panel, opening the panel runs a cached
+(once-per-day) GitHub check and displays a dismissible update banner when a
+newer dual-signed release is available (dismissing hides the reminder for 24
+hours in the MCP server's memory). You can also open **⚙** Preferences: the
+**Plugin Updates** row shows your installed version and checks GitHub for a
+newer dual-signed release. Click **Compare thunk.org** to compare GitHub
+against `https://thunk.org/token-usage/token-usage-release.json` on demand, or
+click **Update to vX.Y.Z** to install a verified release. You can also ask in
+chat:
 
 > Check whether there is a newer version of the token-usage plugin, and update it.
 

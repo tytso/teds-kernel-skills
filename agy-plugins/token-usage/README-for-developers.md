@@ -198,9 +198,11 @@ The local stdio server exposes nine tools and one UI resource:
 - **`get_token_usage_preferences`** / **`update_token_usage_preferences`**
   - Available to both chat/agent callers and the App UI for reading and
     updating `show_sidebar_entrypoint`, `precision_speed_hooks`, and
-    `agy_statusline`. `get_token_usage_preferences` also returns
-    `admin_commands` (pre-resolved terminal commands), `host_config`,
-    `unified_rollup`, `profile_label`, and `rollup_dir`.
+    `agy_statusline`, as well as `dismiss_update_reminder` (boolean; snoozes
+    the in-panel update alert banner for 24 hours in MCP server memory).
+    `get_token_usage_preferences` also returns `admin_commands` (pre-resolved
+    terminal commands), `host_config`, `unified_rollup`, `profile_label`, and
+    `rollup_dir`.
 
 - **`update_token_usage_security`**
   - Manages `prompt_excerpt_policy`, `unified_rollup` (boolean; disabling

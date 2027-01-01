@@ -158,7 +158,10 @@ Run `claude plugin list` to check the installation.
 
 ### Updating
 
-In hosts that show the interactive panel, open **⚙** Preferences: the
+In hosts that show the interactive panel, opening the panel runs a cached
+(once-per-day) GitHub check and displays a dismissible update banner when a
+newer dual-signed release is available (dismissing hides the reminder for 24
+hours in the MCP server's memory). You can also open **⚙** Preferences: the
 **Plugin Updates** row shows your installed version and checks GitHub for a
 newer dual-signed release. Click **Compare thunk.org** to compare GitHub
 against `https://thunk.org/token-usage/token-usage-release.json` on demand, or

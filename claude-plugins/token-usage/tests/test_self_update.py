@@ -3430,5 +3430,65 @@ class TestPollingAndTimeouts(SelfUpdateTestBase):
         self.assertEqual(lock_acquired_during_cli, [True])
 
 
+class TestUpdateReminderSnooze(TestCheckForUpdate):
+    def test_dismiss_update_reminder_suppresses_for_24h_in_memory(self) -> None:
+        runner = FakeRunner(self.listed)
+        now_mono = [1000.0]
+        now_wall = [1798761600.0]
+        with (
+            mock.patch.object(self_update.time, "monotonic", side_effect=lambda: now_mono[0]),
+            mock.patch.object(self_update.time, "time", side_effect=lambda: now_wall[0]),
+        ):
+            rep1 = self_update.check_for_update(
+                HOST, self.root, env=self.env, fetch=self.fetch_manifest(), runner=runner
+            )
+            self.assertTrue(rep1["update_available"])
+            self.assertFalse(rep1["reminder_suppressed"])
+            self.assertIsNone(rep1["reminder_dismissed_until"])
+
+            snooze = self_update.dismiss_update_reminder(HOST, env=self.env)
+            self.assertTrue(snooze["reminder_suppressed"])
+            self.assertIsNotNone(snooze["reminder_dismissed_until"])
+
+            # Cached check immediately reflects the in-memory snooze without re-fetching.
+            fetch_calls = []
+
+            def counting_fetch(url: str, max_bytes: int) -> bytes:
+                fetch_calls.append(url)
+                return self.fetch_manifest()(url, max_bytes)
+
+            rep2 = self_update.check_for_update(
+                HOST, self.root, env=self.env, fetch=counting_fetch, runner=runner
+            )
+            self.assertEqual(fetch_calls, [])
+            self.assertTrue(rep2["update_available"])
+            self.assertTrue(rep2["reminder_suppressed"])
+            self.assertEqual(rep2["reminder_dismissed_until"], snooze["reminder_dismissed_until"])
+
+            # Still suppressed just before 24 hours elapse.
+            now_mono[0] += self_update.REMINDER_DISMISS_TTL_SECONDS - 1.0
+            now_wall[0] += self_update.REMINDER_DISMISS_TTL_SECONDS - 1.0
+            self.assertIsNotNone(self_update.reminder_dismissed_until(HOST, env=self.env))
+
+            # Expires once 24 hours have elapsed.
+            now_mono[0] += 2.0
+            now_wall[0] += 2.0
+            self.assertIsNone(self_update.reminder_dismissed_until(HOST, env=self.env))
+            rep3 = self_update.check_for_update(
+                HOST, self.root, force=True, env=self.env, fetch=self.fetch_manifest(), runner=runner
+            )
+            self.assertTrue(rep3["update_available"])
+            self.assertFalse(rep3["reminder_suppressed"])
+            self.assertIsNone(rep3["reminder_dismissed_until"])
+
+    def test_clear_check_cache_resets_reminder_snooze_and_rejects_nonpositive_ttl(self) -> None:
+        self_update.dismiss_update_reminder(HOST, env=self.env)
+        self.assertIsNotNone(self_update.reminder_dismissed_until(HOST, env=self.env))
+        self_update.clear_check_cache()
+        self.assertIsNone(self_update.reminder_dismissed_until(HOST, env=self.env))
+        with self.assertRaises(ValueError):
+            self_update.dismiss_update_reminder(HOST, env=self.env, duration_seconds=0)
+
+
 if __name__ == "__main__":
     unittest.main()
